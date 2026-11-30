@@ -17,8 +17,14 @@ variables:
   steps-start-postgresql: &steps-start-postgresql
     - . ci/start-postgresql.sh
     - psql -c 'select version()' template1
+  check-regress-gate: &check-regress-gate |
+    case "$$(cat "$${CI_WORKSPACE}/.regress-gate")" in
+      0) ;;
+      78) echo "SKIP: see the regress gate verdict in autogen"; exit 0 ;;
+      *) echo "Missing or invalid regress gate verdict" >&2; exit 1 ;;
+    esac
   steps-pg-build: &steps-pg-build
-    - gate_status=0; python3 $${SRCDIR}/ci/ci_need_suite.py "$${REGRESS_SUITE}" --target "$${REGRESS_TARGET}" --extension "$${UPGRADE_EXTENSION}" --upgrade-surface || gate_status=$$?; if test "$${gate_status}" = 78; then exit 0; elif test "$${gate_status}" != 0; then exit "$${gate_status}"; fi
+    - *check-regress-gate
     - mkdir -p "$${BUILDDIR}"
     - cd "$${BUILDDIR}"
     - $${SRCDIR}/configure
@@ -30,7 +36,6 @@ variables:
     # make graph can otherwise race generation of files such as postgis.control.
     - make -j1
   steps-pg-test-all-upgrades: &steps-pg-test-all-upgrades
-    - gate_status=0; python3 $${SRCDIR}/ci/ci_need_suite.py "$${REGRESS_SUITE}" --target "$${REGRESS_TARGET}" --extension "$${UPGRADE_EXTENSION}" --upgrade-surface || gate_status=$$?; if test "$${gate_status}" = 78; then exit 0; elif test "$${gate_status}" != 0; then exit "$${gate_status}"; fi
     - cd "$${BUILDDIR}"
     - export CHECK_FIFO=check-$${UPGRADE_EXTENSION}.fifo
     - export CHECK_LOG=check-$${UPGRADE_EXTENSION}.log
@@ -46,8 +51,27 @@ variables:
     - egrep '(PASS|FAIL|SKIP|INFO|ERROR)' "$${CHECK_LOG}"
 
 clone:
-  git:
-    image: woodpeckerci/plugin-git
+  # Seed public objects from the mirror. The next step fetches the exact SHA from Gitea.
+  - name: seed-git
+    image: woodpeckerci/plugin-git:2.11.0
+    when:
+      - repo: postgis/postgis
+    failure: ignore
+    environment:
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: url.https://github.com/postgis/postgis.git.insteadOf
+      GIT_CONFIG_VALUE_0: https://gitea.osgeo.org/postgis/postgis.git
+      GIT_TERMINAL_PROMPT: "0"
+      GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+      GIT_HTTP_LOW_SPEED_TIME: "30"
+      PLUGIN_REF: refs/heads/master
+      PLUGIN_DEPTH: "50"
+      PLUGIN_TAGS: "false"
+      PLUGIN_PARTIAL: "false"
+      PLUGIN_LFS: "false"
+      PLUGIN_RECURSIVE: "false"
+  - name: git
+    image: woodpeckerci/plugin-git:2.11.0
     settings:
       depth: 50
       partial: false
@@ -58,6 +82,15 @@ steps:
     pull: true
     commands:
       - ./autogen.sh
+      # Share the verdict across containers so a later fetch cannot change it.
+      - |
+        export PATH=/usr/lib/postgresql/$${PGVER}/bin:$${PATH}
+        gate_status=0
+        python3 ci/ci_need_suite.py "$${REGRESS_SUITE}" --target "$${REGRESS_TARGET}" --extension "$${UPGRADE_EXTENSION}" --upgrade-surface || gate_status=$$?
+        case "$${gate_status}" in
+          0|78) printf '%s\n' "$${gate_status}" > "$${CI_WORKSPACE}/.regress-gate" ;;
+          *) exit "$${gate_status}" ;;
+        esac
 
   build:
     image: *test-image
@@ -84,9 +117,10 @@ steps:
       - matrix:
           REGRESS_SUITE: preinstall
     commands:
+      - *check-regress-gate
       - <<: *steps-env
-      - gate_status=0; python3 $${SRCDIR}/ci/ci_need_suite.py "$${REGRESS_SUITE}" --target "$${REGRESS_TARGET}" --extension "$${UPGRADE_EXTENSION}" || gate_status=$$?; if test "$${gate_status}" = 78; then exit 0; elif test "$${gate_status}" != 0; then exit "$${gate_status}"; fi
       - <<: *steps-start-postgresql
+      - if test "$${PGIS_GML_MEMORY_TESTS:-0}" = 1; then export PGIS_GML_MEMORY_TESTS=1; fi
       - make -C "$${BUILDDIR}" $${REGRESS_TARGET}
 
   test-install:
@@ -96,8 +130,8 @@ steps:
       - matrix:
           REGRESS_SUITE: install
     commands:
+      - *check-regress-gate
       - <<: *steps-env
-      - gate_status=0; python3 $${SRCDIR}/ci/ci_need_suite.py "$${REGRESS_SUITE}" --target "$${REGRESS_TARGET}" --extension "$${UPGRADE_EXTENSION}" --upgrade-surface || gate_status=$$?; if test "$${gate_status}" = 78; then exit 0; elif test "$${gate_status}" != 0; then exit "$${gate_status}"; fi
       - <<: *steps-start-postgresql
       - make -C "$${BUILDDIR}" install
       - make -C "$${BUILDDIR}" $${REGRESS_TARGET}
@@ -109,8 +143,7 @@ steps:
       - matrix:
           REGRESS_SUITE: extension-upgrade
     commands:
-      - export SRCDIR=$${CI_WORKSPACE}
-      - gate_status=0; python3 $${SRCDIR}/ci/ci_need_suite.py "$${REGRESS_SUITE}" --target "$${REGRESS_TARGET}" --extension "$${UPGRADE_EXTENSION}" --upgrade-surface || gate_status=$$?; if test "$${gate_status}" = 78; then exit 0; elif test "$${gate_status}" != 0; then exit "$${gate_status}"; fi
+      - *check-regress-gate
       - <<: *steps-env
       - <<: *steps-start-postgresql
       - make -C "$${BUILDDIR}" staged-install
@@ -124,8 +157,7 @@ steps:
       - matrix:
           REGRESS_SUITE: cluster-upgrade
     commands:
-      - export SRCDIR=$${CI_WORKSPACE}
-      - gate_status=0; python3 $${SRCDIR}/ci/ci_need_suite.py "$${REGRESS_SUITE}" --target "$${REGRESS_TARGET}" --extension "$${UPGRADE_EXTENSION}" --upgrade-surface || gate_status=$$?; if test "$${gate_status}" = 78; then exit 0; elif test "$${gate_status}" != 0; then exit "$${gate_status}"; fi
+      - *check-regress-gate
       - make -C build/pg$${PGVER} install
       - make -C build/pg$${SECOND_PGVER} install
       - export PGPORT=$$((20000 + ($${CI_PIPELINE_NUMBER:-0} % 1000) * 32 + ($${CI_WORKFLOW_NUMBER:-30} % 32)))
@@ -156,6 +188,7 @@ matrix:
       REGRESS_SUITE: preinstall
       REGRESS_TARGET: check
       UPGRADE_EXTENSION: none
+      PGIS_GML_MEMORY_TESTS: "1"
     - PGVER: "18"
       SECOND_PGVER: "0"
       REGRESS_SUITE: preinstall

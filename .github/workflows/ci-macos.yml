@@ -59,8 +59,14 @@ jobs:
             gdal geos icu4c json-c libpq libxml2 \
             proj protobuf-c sfcgal cunit \
             docbook docbook-xsl \
-            postgresql@${PG} gettext
+            gettext
           brew link --force gettext
+          HOMEBREW_GITHUB_ACTIONS=1 brew install "postgresql@${PG}"
+          pg_version="$(brew info --json=v2 "postgresql@${PG}" | python3 -c 'import json,sys; data=json.load(sys.stdin); print(data["formulae"][0]["installed"][0]["version"])')"
+          ln -sfn "${HOMEBREW_PREFIX}/Cellar/postgresql@${PG}/${pg_version}/share/postgresql@${PG}" "${HOMEBREW_PREFIX}/share/postgresql@${PG}"
+          if [ ! -f "${HOMEBREW_PREFIX}/var/postgresql@${PG}/PG_VERSION" ]; then
+            "${HOMEBREW_PREFIX}/opt/postgresql@${PG}/bin/initdb" --locale=en_US.UTF-8 -E UTF-8 "${HOMEBREW_PREFIX}/var/postgresql@${PG}"
+          fi
           ccache --max-size="${CCACHE_MAXSIZE}"
           sudo ln -sfn "${HOMEBREW_PREFIX}/opt/postgresql@${PG}/bin/postgres" /usr/local/bin/postgres
 
@@ -77,7 +83,7 @@ jobs:
           export CXXFLAGS="-std=c++17"
 
           show_regression_diffs() {
-            local tmpdir="${PGIS_REG_TMPDIR:-/tmp/pgis_reg}"
+            local tmpdir="${PGIS_REG_TMPDIR}"
             local found=0
             for f in "${tmpdir}"/*_diff; do
               [ -f "${f}" ] || continue
@@ -110,9 +116,18 @@ jobs:
           jobs=$(sh ci/parallel-jobs.sh)
           make -j"${jobs}" || { brew services stop "postgresql@${PG}"; exit 1; }
           sudo make install || { brew services stop "postgresql@${PG}"; exit 1; }
+          ci_tmpdir=
+          if [ -z "${PGIS_REG_TMPDIR:-}" ]; then
+            ci_tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/pgis_reg_XXXXXX") || exit 1
+            chmod 0711 "${ci_tmpdir}" || exit 1
+            export PGIS_REG_TMPDIR="${ci_tmpdir}"
+          fi
           make -j"${jobs}" check RUNTESTFLAGS="-v --extension --dumprestore" || {
             show_regression_diffs
             brew services stop "postgresql@${PG}"
             exit 1
           }
+          if [ -n "${ci_tmpdir}" ]; then
+            rm -rf "${ci_tmpdir}"
+          fi
           brew services stop "postgresql@${PG}"

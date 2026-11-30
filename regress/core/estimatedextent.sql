@@ -5,6 +5,19 @@ analyze t;
 select '#877.2', ST_EstimatedExtent('public', 't','g');
 SET client_min_messages TO NOTICE;
 insert into t(g) values ('LINESTRING(-10 -50, 20 30)');
+select '#1689.1', ST_FindExtent('t','g');
+select '#1689.2', ST_FindExtent('public','t','g');
+
+-- Identifiers may contain embedded double quotes.
+CREATE SCHEMA "s""q";
+CREATE TABLE "s""q"."t""q" ("g""q" geometry);
+INSERT INTO "s""q"."t""q" VALUES (ST_GeomFromText('POINT(1 2)'));
+SELECT '#1689.3', ST_FindExtent('s"q', 't"q', 'g"q');
+SET search_path TO "s""q", public;
+SELECT '#1689.4', ST_FindExtent('t"q', 'g"q');
+RESET search_path;
+DROP TABLE "s""q"."t""q";
+DROP SCHEMA "s""q";
 
 -- #877.3
 select '#877.3', round(st_xmin(e.e)::numeric, 5), round(st_xmax(e.e)::numeric, 5),
@@ -228,6 +241,15 @@ select '4.b box',_postgis_index_extent('test', 'geom2');
 -- select '6.a null', _postgis_index_extent('test', 'geom1');
 -- select '6.b null', _postgis_index_extent('test', 'geom2');
 drop table test cascade;
+
+BEGIN;
+CREATE TABLE extent_include (key_geom geometry, included_geom geometry);
+INSERT INTO extent_include VALUES (ST_MakePoint(1, 2), ST_MakePoint(3, 4));
+CREATE INDEX ON extent_include USING GiST (key_geom) INCLUDE (included_geom);
+SELECT 'GT-968.' || col, _postgis_index_extent('extent_include', col)
+FROM (VALUES ('key_geom'), ('included_geom')) AS cases(col)
+ORDER BY col;
+ROLLBACK;
 
 -- Check NOTICE message
 create table test (id serial primary key, geom1 geometry, geom2 geometry);

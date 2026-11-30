@@ -19,11 +19,13 @@
  **********************************************************************
  *
  * Copyright (C) 2016-2017 Björn Harrtell <bjorn@wololo.org>
+ * Copyright (C) 2026 Darafei Praliaskouski <me@komzpa.net>
  *
  **********************************************************************/
 
 #include <math.h>
 #include "geobuf.h"
+#include "catalog/pg_type.h" /* for INT2OID, INT4OID, INT8OID, FLOAT4OID, FLOAT8OID */
 
 #if defined HAVE_LIBPROTOBUF
 
@@ -51,14 +53,36 @@ get_tuple_desc(struct geobuf_agg_context *ctx)
 	return tupdesc;
 }
 
+/*
+ * The key list and geom_index are taken from the first row, but a record
+ * argument can change shape between rows (UNION ALL of differently shaped
+ * ROW()s), which would read a later row's columns as the wrong types.
+ *
+ * Rows whose row types differ only in a column's typmod or collation are the
+ * same layout and are accepted: that is what a UNION ALL of a typed and an
+ * untyped geometry column looks like, and it is the ordinary shape of a tile
+ * query.
+ */
+static void
+check_tuple_desc(struct geobuf_agg_context *ctx)
+{
+	if (!pg_rowtype_layout_matches(
+		ctx->tuptype, ctx->tuptypmod, HeapTupleHeaderGetTypeId(ctx->row), HeapTupleHeaderGetTypMod(ctx->row)))
+		elog(ERROR, "geobuf_agg_transfn: all rows must share the same column layout");
+}
+
 static void
 encode_keys(struct geobuf_agg_context *ctx)
 {
 	TupleDesc tupdesc = get_tuple_desc(ctx);
 	uint32_t natts = (uint32_t)tupdesc->natts;
-	char **keys = palloc(natts * sizeof(*keys));
+	char **keys;
 	uint32_t i, k = 0;
 	bool geom_found = false;
+	/* remember the row type the keys and geom_index below are taken from */
+	ctx->tuptype = HeapTupleHeaderGetTypeId(ctx->row);
+	ctx->tuptypmod = HeapTupleHeaderGetTypMod(ctx->row);
+	keys = palloc(natts * sizeof(*keys));
 	for (i = 0; i < natts; i++)
 	{
 		Oid typoid = getBaseType(TupleDescAttr(tupdesc, i)->atttypid);
@@ -122,7 +146,7 @@ encode_properties(struct geobuf_agg_context *ctx, Data__Feature *feature)
 	for (i = 0; i < natts; i++)
 	{
 		Data__Value *value;
-		char *type, *string_value;
+		char *string_value;
 		Datum datum;
 		bool isnull;
 		Oid typoid;
@@ -134,31 +158,33 @@ encode_properties(struct geobuf_agg_context *ctx, Data__Feature *feature)
 		value = palloc(sizeof(*value));
 		data__value__init(value);
 
-		type = SPI_gettype(tupdesc, i + 1);
 		datum = GetAttributeByNum(ctx->row, i + 1, &isnull);
 		if (isnull)
 			continue;
 
+		/* Dispatch on the base type OID, not the type name: a domain named
+		 * e.g. "int8" over text would otherwise be read with DatumGetInt64,
+		 * emitting a heap pointer. */
 		typoid = getBaseType(TupleDescAttr(tupdesc, i)->atttypid);
 
-		if (strcmp(type, "int2") == 0)
+		if (typoid == INT2OID)
 		{
 			set_int_value(value, DatumGetInt16(datum));
 		}
-		else if (strcmp(type, "int4") == 0)
+		else if (typoid == INT4OID)
 		{
 			set_int_value(value, DatumGetInt32(datum));
 		}
-		else if (strcmp(type, "int8") == 0)
+		else if (typoid == INT8OID)
 		{
 			set_int_value(value, DatumGetInt64(datum));
 		}
-		else if (strcmp(type, "float4") == 0)
+		else if (typoid == FLOAT4OID)
 		{
 			value->value_type_case = DATA__VALUE__VALUE_TYPE_DOUBLE_VALUE;
 			value->double_value = DatumGetFloat4(datum);
 		}
-		else if (strcmp(type, "float8") == 0)
+		else if (typoid == FLOAT8OID)
 		{
 			value->value_type_case = DATA__VALUE__VALUE_TYPE_DOUBLE_VALUE;
 			value->double_value = DatumGetFloat8(datum);
@@ -358,7 +384,7 @@ encode_poly(struct geobuf_agg_context *ctx, LWPOLY *lwpoly)
 	for (i = 0; i < nrings; i++)
 	{
 		pa = lwpoly->rings[i];
-		len = pa->npoints - 1;
+		len = pa->npoints > 0 ? pa->npoints - 1 : 0;
 		coords = encode_coords(ctx, pa, coords, len, offset);
 		offset += len * ctx->dimensions;
 		lengths[i] = len;
@@ -413,7 +439,7 @@ encode_mpoly(struct geobuf_agg_context *ctx, LWMPOLY *lwmpoly)
 		for (j = 0; j < nrings; j++)
 		{
 			pa = lwmpoly->geoms[i]->rings[j];
-			len = pa->npoints - 1;
+			len = pa->npoints > 0 ? pa->npoints - 1 : 0;
 			coords = encode_coords(ctx, pa, coords, len, offset);
 			offset += len * ctx->dimensions;
 			lengths[c++] = len;
@@ -634,6 +660,8 @@ geobuf_agg_transfn(struct geobuf_agg_context *ctx)
 	/* inspect row and encode keys assuming static schema */
 	if (fc->n_features == 0)
 		encode_keys(ctx);
+	else
+		check_tuple_desc(ctx);
 
 	datum = GetAttributeByNum(ctx->row, ctx->geom_index + 1, &isnull);
 	if (isnull)

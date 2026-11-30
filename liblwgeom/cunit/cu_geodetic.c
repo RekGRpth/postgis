@@ -3,6 +3,7 @@
  * PostGIS - Spatial Types for PostgreSQL
  * http://postgis.net
  * Copyright 2009 Paul Ramsey <pramsey@cleverelephant.ca>
+ * Copyright 2026 Darafei Praliaskouski <me@komzpa.net>
  *
  * This is free software; you can redistribute and/or modify it under
  * the terms of the GNU General Public Licence. See the COPYING file.
@@ -90,6 +91,15 @@ test_sphere_direction(void)
 	/* GeodSolve -i -E -p 16 -e 1 0 --input-string "0 0 1 0" */
 	CU_ASSERT_DOUBLE_EQUAL(dir, 0.0, 1e-14);
 	CU_ASSERT_DOUBLE_EQUAL(dist, 0.0174532925199433, 1e-14);
+	/* Two points on one meridian, where the cosine of the heading rounds
+	 * outside [-1, 1] */
+	geographic_point_init(0, -79.269, &s);
+	geographic_point_init(0, -79.239, &e);
+	dist = sphere_distance(&s, &e);
+	dir = sphere_direction(&s, &e, dist);
+	CU_ASSERT_DOUBLE_EQUAL(dir, 0.0, 1e-14);
+	dir = sphere_direction(&e, &s, dist);
+	CU_ASSERT_DOUBLE_EQUAL(dir, M_PI, 1e-14);
 }
 
 static void
@@ -171,6 +181,19 @@ test_sphere_project(void)
 	/* GeodSolve -i -E -p 16 -e 1 0 --input-string "1 0 0 -1" */
 	CU_ASSERT_DOUBLE_EQUAL(dir2, -134.995636455344851488216 * M_PI / 180.0, 1e-14);
 	CU_ASSERT_DOUBLE_EQUAL(dist2, 0.0246820563917664, 1e-14);
+
+	/* Due north from 88N over the pole: 3 degrees along the meridian lands
+	 * at 89N on the opposite meridian */
+	geographic_point_init(0, 88, &s);
+	sphere_project(&s, 3.0 * M_PI / 180.0, 0.0, &e);
+	CU_ASSERT_DOUBLE_EQUAL(fabs(e.lon), M_PI, 1e-14);
+	CU_ASSERT_DOUBLE_EQUAL(e.lat, 89.0 * M_PI / 180.0, 1e-14);
+
+	/* Keep a small offset from the pole when projecting due south. */
+	geographic_point_init(0, -88, &s);
+	sphere_project(&s, 2.00000001 * M_PI / 180.0, -M_PI, &e);
+	CU_ASSERT_DOUBLE_EQUAL(fabs(e.lon), M_PI, 1e-14);
+	CU_ASSERT_DOUBLE_EQUAL(e.lat, -89.99999999 * M_PI / 180.0, 1e-14);
 }
 
 #if 0
@@ -1745,6 +1768,33 @@ test_gbox_geocentric_get_gbox_cartesian(void)
 	BOX3D_BOXLL_TEST(-100, 10, 120, 10);
 }
 
+/* #6130 */
+static void
+test_edge_intersects_antipodal_endpoints(void)
+{
+	POINT3D a1, a2, b1, b2;
+	line2pts("LINESTRING(-90 0,0 0)", &a1, &a2);
+	line2pts("LINESTRING(90 0,0 60)", &b1, &b2);
+	CU_ASSERT_EQUAL(edge_intersects(&a1, &a2, &b1, &b2), PIR_NO_INTERACT);
+	CU_ASSERT_EQUAL(edge_intersects(&b2, &b1, &a2, &a1), PIR_NO_INTERACT);
+	line2pts("LINESTRING(-90 0,0 60)", &b1, &b2);
+	CU_ASSERT(edge_intersects(&a1, &a2, &b1, &b2) & PIR_INTERSECTS);
+
+	line2pts("LINESTRING(1 3,-178.9999999 -3)", &a1, &a2);
+	line2pts("LINESTRING(1 3,-179 -2.9999999)", &b1, &b2);
+	CU_ASSERT_EQUAL(edge_intersects(&a1, &a2, &b1, &b2), PIR_INTERSECTS | PIR_A_TOUCH_LEFT | PIR_B_TOUCH_RIGHT);
+}
+
+/* #6128 */
+static void
+test_edge_intersects_antimeridian_stabline(void)
+{
+	POINT3D a1, a2, b1, b2;
+	line2pts("LINESTRING(0 25,179.982736583 -30.9837014313)", &a1, &a2);
+	line2pts("LINESTRING(180 -15.1725999559,180 -35.4101725284)", &b1, &b2);
+	CU_ASSERT_EQUAL(edge_intersects(&a1, &a2, &b1, &b2), PIR_NO_INTERACT);
+}
+
 /*
 ** Used by test harness to register the tests in this file.
 */
@@ -1778,4 +1828,6 @@ geodetic_suite_setup(void)
 	PG_ADD_TEST(suite, test_gbox_to_string_truncated);
 	PG_ADD_TEST(suite, test_gbox_geocentric_get_gbox_cartesian);
 	PG_ADD_TEST(suite, test_geography_substring);
+	PG_ADD_TEST(suite, test_edge_intersects_antipodal_endpoints);
+	PG_ADD_TEST(suite, test_edge_intersects_antimeridian_stabline);
 }

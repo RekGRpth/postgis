@@ -20,7 +20,7 @@
  *
  * Copyright 2011-2020 Sandro Santilli <strk@kbt.io>
  * Copyright 2015-2018 Daniel Baston <dbaston@gmail.com>
- * Copyright 2017-2018 Darafei Praliaskouski <me@komzpa.net>
+ * Copyright 2017-2026 Darafei Praliaskouski <me@komzpa.net>
  *
  **********************************************************************/
 
@@ -809,6 +809,95 @@ lwgeom_intersection(const LWGEOM *g1, const LWGEOM *g2)
 	return lwgeom_intersection_prec(g1, g2, -1.0);
 }
 
+/**
+ * Get the exact bounds of an axis-aligned, two-dimensional rectangle.
+ */
+static bool
+lwpoly_get_rectangle_box(const LWPOLY *poly, GBOX *box)
+{
+	if (poly->nrings != 1 || FLAGS_GET_Z(poly->flags))
+		return false;
+
+	const POINTARRAY *ring = poly->rings[0];
+	if (ring->npoints != 5 || !ptarray_is_closed_2d(ring))
+		return false;
+
+	const POINT2D *corners[4];
+	for (uint32_t i = 0; i < 4; i++)
+		corners[i] = getPoint2d_cp(ring, i);
+
+	const POINT2D *first = corners[0];
+	const POINT2D *opposite = corners[2];
+	const uint32_t horizontal = first->x == corners[1]->x ? 3 : 1;
+	const uint32_t vertical = 4 - horizontal;
+
+	if (first->x == opposite->x || first->y == opposite->y || corners[horizontal]->x != opposite->x ||
+	    corners[horizontal]->y != first->y || corners[vertical]->x != first->x ||
+	    corners[vertical]->y != opposite->y || !lwgeom_isfinite((const LWGEOM *)poly))
+		return false;
+
+	box->xmin = FP_MIN(first->x, opposite->x);
+	box->xmax = FP_MAX(first->x, opposite->x);
+	box->ymin = FP_MIN(first->y, opposite->y);
+	box->ymax = FP_MAX(first->y, opposite->y);
+	return true;
+}
+
+/**
+ * A covered line can be copied only if overlay would preserve its vertices.
+ */
+static bool
+lwline_keeps_vertices_in_rectangle(const LWLINE *line, const GBOX *line_box, const GBOX *rect_box)
+{
+	/* Overlay can split a line at a boundary vertex or reorder a closed line. */
+	const POINTARRAY *points = line->points;
+	if (points->npoints < 2 || line_box->xmin == rect_box->xmin || line_box->xmax == rect_box->xmax ||
+	    line_box->ymin == rect_box->ymin || line_box->ymax == rect_box->ymax ||
+	    P2D_SAME_STRICT(getPoint2d_cp(points, 0), getPoint2d_cp(points, points->npoints - 1)))
+		return false;
+
+	if (points->npoints == 2)
+		return true;
+
+	for (uint32_t i = 1; i < points->npoints; i++)
+	{
+		if (P2D_SAME_STRICT(getPoint2d_cp(points, i - 1), getPoint2d_cp(points, i)))
+			return false;
+	}
+
+	return lwgeom_is_simple((const LWGEOM *)line) == LW_TRUE;
+}
+
+/**
+ * Skip overlay for covered points and lines whose coordinates it would keep.
+ */
+static LWGEOM *
+lwgeom_intersection_rectangle_shortcut(const LWGEOM *geom, const LWGEOM *rect)
+{
+	if (geom->type == POLYGONTYPE)
+	{
+		const LWGEOM *swap = geom;
+		geom = rect;
+		rect = swap;
+	}
+
+	if (rect->type != POLYGONTYPE || (geom->type != POINTTYPE && geom->type != LINETYPE) ||
+	    FLAGS_GET_GEODETIC(rect->flags) || FLAGS_GET_GEODETIC(geom->flags))
+		return NULL;
+
+	GBOX rect_box, geom_box;
+	if (!lwpoly_get_rectangle_box(lwgeom_as_lwpoly(rect), &rect_box) ||
+	    lwgeom_calculate_gbox_cartesian(geom, &geom_box) == LW_FAILURE || !gbox_contains_2d(&rect_box, &geom_box) ||
+	    !lwgeom_isfinite(geom))
+		return NULL;
+
+	if (geom->type == LINETYPE && !lwline_keeps_vertices_in_rectangle(lwgeom_as_lwline(geom), &geom_box, &rect_box))
+		return NULL;
+
+	/* GEOS2LWGEOM drops M from overlay results. */
+	return lwgeom_force_dims(geom, FLAGS_GET_Z(geom->flags), 0, 0, 0);
+}
+
 LWGEOM *
 lwgeom_intersection_prec(const LWGEOM *geom1, const LWGEOM *geom2, double prec)
 {
@@ -829,6 +918,13 @@ lwgeom_intersection_prec(const LWGEOM *geom1, const LWGEOM *geom2, double prec)
 	/* Empty.Intersection(A) == Empty */
 	if (lwgeom_is_empty(geom1))
 		return lwgeom_clone_deep(geom1); /* match empty type? */
+
+	if (prec < 0)
+	{
+		result = lwgeom_intersection_rectangle_shortcut(geom1, geom2);
+		if (result)
+			return result;
+	}
 
 	initGEOS(lwnotice, lwgeom_geos_error);
 
@@ -1807,14 +1903,39 @@ lwpoly_to_points(const LWPOLY *lwpoly, uint32_t npoints, int32_t seed)
 	return mpt;
 }
 
-/* Allocate points to sub-geometries by area, then call lwgeom_poly_to_points and bundle up final result in a single
+typedef struct {
+	double remainder;
+	uint32_t index;
+} LWPOINT_REMAINDER;
+
+static int
+compare_point_remainders(const void *a, const void *b)
+{
+	const LWPOINT_REMAINDER *ra = a;
+	const LWPOINT_REMAINDER *rb = b;
+	if (ra->remainder > rb->remainder)
+		return -1;
+	if (ra->remainder < rb->remainder)
+		return 1;
+	if (ra->index < rb->index)
+		return -1;
+	if (ra->index > rb->index)
+		return 1;
+	return 0;
+}
+
+/* Allocate points to sub-geometries by area, then call lwpoly_to_points and bundle up final result in a single
  * multipoint. */
 LWMPOINT *
 lwmpoly_to_points(const LWMPOLY *lwmpoly, uint32_t npoints, int32_t seed)
 {
 	const LWGEOM *lwgeom = (LWGEOM *)lwmpoly;
 	double area;
-	uint32_t i;
+	uint32_t eligible = 0;
+	uint32_t allocated = 0;
+	int valid = 1;
+	uint32_t *sub_npoints;
+	LWPOINT_REMAINDER *remainders;
 	LWMPOINT *mpt = NULL;
 
 	if (lwgeom_get_type(lwgeom) != MULTIPOLYGONTYPE)
@@ -1826,14 +1947,51 @@ lwmpoly_to_points(const LWMPOLY *lwmpoly, uint32_t npoints, int32_t seed)
 		return NULL;
 
 	area = lwgeom_area(lwgeom);
+	if (!isfinite(area) || area <= 0.0)
+		return NULL;
+	sub_npoints = lwalloc(sizeof(uint32_t) * lwmpoly->ngeoms);
+	remainders = lwalloc(sizeof(LWPOINT_REMAINDER) * lwmpoly->ngeoms);
 
-	for (i = 0; i < lwmpoly->ngeoms; i++)
+	for (uint32_t i = 0; i < lwmpoly->ngeoms; i++)
 	{
 		double sub_area = lwpoly_area(lwmpoly->geoms[i]);
-		int sub_npoints = lround(npoints * sub_area / area);
-		if (sub_npoints > 0)
+		double ratio;
+		double share;
+		double whole_share;
+		ratio = sub_area / area;
+		share = ratio * npoints;
+		whole_share = floor(share);
+		valid = isfinite(sub_area) && sub_area >= 0.0 && isfinite(share) && share >= 0.0 && share <= npoints &&
+			whole_share <= npoints - allocated;
+		if (!valid)
+			break;
+		sub_npoints[i] = whole_share;
+		allocated += sub_npoints[i];
+		if (sub_area > 0.0)
 		{
-			LWMPOINT *sub_mpt = lwpoly_to_points(lwmpoly->geoms[i], sub_npoints, seed);
+			remainders[eligible].remainder = share - whole_share;
+			remainders[eligible].index = i;
+			eligible++;
+		}
+	}
+
+	/* Independent rounding can lose or add points. Allocate the remainder to the
+	 * parts with the largest fractional shares so the requested total is exact. */
+	if (!valid || npoints - allocated > eligible)
+	{
+		lwfree(sub_npoints);
+		lwfree(remainders);
+		return NULL;
+	}
+	qsort(remainders, eligible, sizeof(LWPOINT_REMAINDER), compare_point_remainders);
+	for (uint32_t i = 0; i < npoints - allocated; i++)
+		sub_npoints[remainders[i].index]++;
+
+	for (uint32_t i = 0; i < lwmpoly->ngeoms; i++)
+	{
+		if (sub_npoints[i] > 0)
+		{
+			LWMPOINT *sub_mpt = lwpoly_to_points(lwmpoly->geoms[i], sub_npoints[i], seed);
 			if (!mpt)
 				mpt = sub_mpt;
 			else
@@ -1848,6 +2006,8 @@ lwmpoly_to_points(const LWMPOLY *lwmpoly, uint32_t npoints, int32_t seed)
 			}
 		}
 	}
+	lwfree(sub_npoints);
+	lwfree(remainders);
 	return mpt;
 }
 

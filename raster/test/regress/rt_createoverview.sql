@@ -286,6 +286,47 @@ EXCEPTION WHEN OTHERS THEN
 END;
 $$;
 
+-- ST_CreateOverview must forward the requested resampling algorithm.
+CREATE TABLE overview_algo AS SELECT
+  :schema ST_SetValues(
+    :schema ST_AddBand(:schema ST_MakeEmptyRaster(4,4,0,4,1,-1,0,0,0),1,'32BF',0),
+    1,1,1,ARRAY[[0,0,0,0],[0,100,0,0],[0,0,0,0],[0,0,0,0]]::float8[][]
+  ) AS rast;
+SELECT :schema AddRasterConstraints('overview_algo','rast');
+SELECT :schema ST_CreateOverview('overview_algo','rast',2,'NearestNeighbour') IS NOT NULL;
+CREATE TEMP TABLE overview_nearest AS SELECT :schema ST_DumpValues(rast,1) AS v FROM o_2_overview_algo;
+DROP TABLE o_2_overview_algo;
+SELECT :schema ST_CreateOverview('overview_algo','rast',2,'Bilinear') IS NOT NULL;
+SELECT 'overview-algorithm', (SELECT v FROM overview_nearest) IS DISTINCT FROM
+  (SELECT :schema ST_DumpValues(rast,1) FROM o_2_overview_algo);
+DROP TABLE o_2_overview_algo;
+DROP TABLE overview_algo;
+
+-- ST_CreateOverview must reject a missing tile-height constraint.
+CREATE TABLE overview_missing_height (rast raster);
+INSERT INTO overview_missing_height VALUES
+  (ST_AddBand(ST_MakeEmptyRaster(4,4,0,4,1,-1,0,0,0), '8BUI'::text, 0, 0)),
+  (ST_AddBand(ST_MakeEmptyRaster(4,2,0,4,1,-1,0,0,0), '8BUI'::text, 0, 0));
+SELECT :schema AddRasterConstraints('overview_missing_height', 'rast');
+ALTER TABLE overview_missing_height DROP CONSTRAINT enforce_height_rast;
+SELECT blocksize_x, blocksize_y FROM raster_columns
+WHERE r_table_name = 'overview_missing_height';
+DO $$
+DECLARE
+  error_text text;
+BEGIN
+  BEGIN
+    PERFORM ST_CreateOverview('overview_missing_height', 'rast', 2);
+  EXCEPTION WHEN OTHERS THEN
+    error_text := SQLERRM;
+  END;
+  IF error_text IS NULL OR error_text NOT LIKE 'cannot create overview without tilesize constraint%' THEN
+    RAISE EXCEPTION 'Unexpected result for missing tile-height constraint: %', error_text;
+  END IF;
+END;
+$$;
+DROP TABLE overview_missing_height;
+
 -- Reset the session environment
 -- possibly a bit harsh, but we had to set the search_path
 -- and need to reset it back to default.

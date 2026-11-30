@@ -631,6 +631,15 @@ SELECT '#1596.7', srid FROM geometry_columns
   WHERE f_table_name = 'road_pg' AND f_geometry_column = 'roads_geom';
 DROP TABLE road_pg;
 
+-- #2630 --
+SELECT '#2630', p.proargnames::text
+FROM pg_catalog.pg_proc p
+WHERE p.proname = 'updategeometrysrid'
+  AND p.pronamespace = COALESCE(
+    (SELECT extnamespace FROM pg_catalog.pg_extension WHERE extname = 'postgis'),
+    pg_catalog.rtrim(:'schema', '.')::pg_catalog.regnamespace)
+  AND p.proargtypes = '1043 1043 1043 1043 23'::oidvector;
+
 -- #1596
 WITH inp AS ( SELECT
  'POLYGON((-176 -22,-176 -21,-175 -21,-175 -22,-176 -22))'::geography as a,
@@ -819,6 +828,23 @@ SELECT '#2424', ST_AsText(ST_SnapToGrid(ST_CurveToLine(
 2),1));
 
 SELECT '#2427', st_astext(st_pointn(ST_CurveToLine('CIRCULARSTRING(-1 0,0 1,0 -1)'),1));
+
+SELECT '#3472.1', ST_AsX3D(
+  'GEOMETRYCOLLECTION(POINT(0 1 3),LINESTRING(2 3 3,4 5 3))'::geometry, 0);
+SELECT '#3472.2', ST_AsX3D(
+  'GEOMETRYCOLLECTION(POINT(0 1 3),LINESTRING(2 3 3,4 5 3))'::geometry, 0, 4);
+SELECT '#3472.3', ST_AsX3D(
+  'GEOMETRYCOLLECTION(POINT(0 1 3),POINT(2 3 4))'::geometry, 0, 4);
+SELECT '#3472.4', ST_AsX3D(
+  'GEOMETRYCOLLECTION(POINT(0 1 3),POLYGON((2 3 3,4 5 3,6 7 3,2 3 3)))'::geometry, 0, 4);
+SELECT '#3472.5', ST_AsX3D(
+  'GEOMETRYCOLLECTION(POINT(0 1),POLYGON((2 3,4 5,6 7,2 3)))'::geometry, 0, 4);
+SELECT '#3472.6', ST_AsX3D(
+  'GEOMETRYCOLLECTION(POINT(0 1),LINESTRING(2 3,4 5))'::geometry, 0, 4);
+SELECT '#3472.7', ST_AsX3D(
+  'GEOMETRYCOLLECTION(POINT(0 1 3),GEOMETRYCOLLECTION(LINESTRING(2 3 3,4 5 3)))'::geometry, 0, 4);
+SELECT '#3472.8', ST_AsX3D(
+  'POLYHEDRALSURFACE(((0 0,0 1,1 1,0 0)))'::geometry, 0);
 
 SELECT '#2168',  ST_Distance(g1,g2)::numeric(16,8)  As dist_g1_g2, ST_Distance(g2,g1)::numeric(16,8) AS dist_g2_g1,ST_Distance(g1,g2) - ST_Distance(g2,g1)
   FROM (SELECT 'POINT(18.5107234 54.7587757)'::geography As g1, 'POINT(18.58218 54.7344227)'::geography As g2) As a;
@@ -1924,3 +1950,41 @@ INSERT INTO t6146 VALUES (NULL);
 SELECT '#6146.a', ST_CombineBBox(CASE WHEN x IS NULL THEN box3d(x) END, NULL::geometry) IS NULL FROM t6146;
 SELECT '#6146.b', ST_AsText(ST_CombineBBox(CASE WHEN x IS NULL THEN box3d(x) END, 'POINT(1 2 3)'::geometry)) FROM t6146;
 DROP TABLE t6146;
+
+-- #5772: order crossings along the second line, split or unsplit.
+WITH lines AS (
+  SELECT 'LINESTRING(-1 -1, 1 -1, 1 1, -1 1)'::geometry AS a,
+         'LINESTRING(0 2, 0 -2)'::geometry AS b,
+         'LINESTRING(0 2, 0 0, 0 -2)'::geometry AS b_split
+)
+SELECT '#5772', ST_LineCrossingDirection(a, b),
+       ST_LineCrossingDirection(a, b_split),
+       ST_LineCrossingDirection(ST_Reverse(a), ST_Reverse(b))
+FROM lines;
+
+-- https://trac.osgeo.org/postgis/ticket/6157
+SELECT '#6157.a', ST_AsText(ST_Split(
+  'LINESTRING(0 0,0 10,10 10,0 10,0 20)'::geometry,
+  'LINESTRING(100 100,101 101)'::geometry));
+SELECT '#6157.b', ST_AsText(ST_Split(
+  'LINESTRING(0 0,10 10,10 0,0 10)'::geometry,
+  'LINESTRING(100 100,101 101)'::geometry));
+-- A simple line isolates splitting at the blade from GEOS-version-dependent
+-- noding at a self-intersection of the input line.
+SELECT '#6157.c', ST_AsText(ST_Split(
+  'LINESTRING(0 0,10 10)'::geometry,
+  'LINESTRING(0 2,10 2)'::geometry));
+-- Two lines with antipodal endpoints but no common point.
+WITH lines(a, b) AS (VALUES (geography 'LINESTRING(-90 0,0 0)', geography 'LINESTRING(90 0,0 60)'))
+SELECT '#6130', round(ST_Distance(a, b)::numeric, 1),
+  round(ST_Distance(a, b, false)::numeric, 1), ST_Intersects(a, b),
+  ST_DWithin(a, b, 1000), ST_AsText(ST_ShortestLine(a, b), 3)
+FROM lines;
+
+-- #6128: only the northern polygon contains the prime-meridian point.
+WITH polygons(name, geog) AS (VALUES
+  ('north', geography 'POLYGON((-10 10,-5 10,5 20,5 30,-5 40,-10 40,-10 10))'),
+  ('west', geography 'POLYGON((-180 -35.4101725284,-175 -30,-175 -20,-180 -15.1725999559,-180 -35.4101725284))'),
+  ('east', geography 'POLYGON((180 -15.1725999559,175 -10,170 -10,170 -40,175 -40,180 -35.4101725284,180 -15.1725999559))')
+)
+SELECT '#6128', name, ST_Intersects(geog, geography 'POINT(0 25)') FROM polygons;

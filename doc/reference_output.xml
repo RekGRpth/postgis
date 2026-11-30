@@ -247,8 +247,10 @@
       <para role="enhanced" conformance="2.0.0">Enhanced: 2.0.0 support for higher coordinate dimensions was introduced.</para>
       <para role="enhanced" conformance="2.0.0">Enhanced: 2.0.0 support for specifying endian with geography was introduced.</para>
       <para role="availability" conformance="1.5.0">Availability: 1.5.0 geography support was introduced.</para>
-      <para role="changed" conformance="2.0.0">Changed: 2.0.0 Inputs to this function can not be unknown -- must be geometry.  Constructs such as <code>ST_AsBinary('POINT(1 2)')</code> are no longer valid and you will get an <code>n ST_AsBinary(unknown)  is not unique error</code>.  Code like that
-      needs to be changed to <code>ST_AsBinary('POINT(1 2)'::geometry);</code>.  If that is not possible, then install <filename>legacy.sql</filename>.</para>
+      <para role="changed" conformance="2.0.0">Changed: 2.0.0 WKT literals require an explicit input type.</para>
+      <para>Cast a WKT literal to <type>geometry</type> or <type>geography</type>
+        before passing it to the function. An untyped literal is ambiguous because both
+        types have an overload.</para>
       <para>&sfs_compliant; s2.1.1.1</para>
       <para>&sqlmm_compliant; SQL-MM 3: 5.1.37</para>
       <para>&curve_support;</para>
@@ -279,6 +281,13 @@
     'hex'
 ) AS wkb_hex;</programlisting>
 <screen role="text-primary">0101000000e5d022dbf93e2e40dbf97e6abc743540</screen>
+      <para>For geography, the first byte is 1 for little-endian WKB and 0 for big-endian WKB.</para>
+      <programlisting language="sql">SELECT get_byte(ST_AsBinary('POINT(1 2)'::geography, 'NDR'), 0) AS ndr,
+       get_byte(ST_AsBinary('POINT(1 2)'::geography, 'XDR'), 0) AS xdr;</programlisting>
+<screen role="text-primary"> ndr | xdr
+-----+-----
+   1 |   0
+(1 row)</screen>
       </refsection>
 
       <!-- Optionally add a "See Also" section -->
@@ -522,6 +531,11 @@ SELECT ST_AsEWKT(ST_LineFromEncodedPolyline(
       Return a FlatGeobuf representation (<link xlink:href="http://flatgeobuf.org">http://flatgeobuf.org</link>)
       of a set of rows corresponding to a FeatureCollection.
 
+      Property values support boolean, integer, floating-point, text, varchar,
+      and finite timestamp with time zone columns. Other property types,
+      including date, time, timestamp without time zone, jsonb, and bytea, are
+      rejected.
+
       NOTE: PostgreSQL bytea cannot exceed 1GB.
     </para>
 
@@ -739,6 +753,18 @@ FROM (VALUES (1, 'one', 'POINT(1 1)'::geometry)) AS t(id, name, geom);</programl
 <screen role="text-primary">
 {"type":"Point","crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:EPSG::4326"}},"bbox":[1.000000000,1.000000000,1.000000000,1.000000000],"coordinates":[1,1]}
 </screen>
+
+<para>To write a feature with attributes from projected data, transform
+the geometry in the input row before passing the row to ST_AsGeoJSON.</para>
+<programlisting language="sql">WITH source(id, name, geom) AS (
+  VALUES (1, 'trailhead', ST_Transform(ST_Point(-73, 40, 4326), 3857))
+), features AS (
+  SELECT id, name, ST_Transform(geom, 4326) AS geom
+  FROM source
+)
+SELECT ST_AsGeoJSON(features.*, id_column => 'id') AS feature
+FROM features;</programlisting>
+<screen>{"type": "Feature", "geometry": {"type":"Point","coordinates":[-73,40]}, "id": 1, "properties": {"name": "trailhead"}}</screen>
     </refsection>
   <refsection>
     <title>See Also</title>
@@ -1594,7 +1620,7 @@ M 7 -8 L 10 -10 6 -14 4 -11 Z</screen>
         <para>Below is how we currently map PostGIS 2D/3D types to X3D types</para>
     </note>
 
-        <para>The 'options' argument is a bitfield that denotes whether to represent coordinates with the X3D GeoCoordinates geospatial node and whether to flip the x/y axis.  By default, <code>ST_AsX3D</code> outputs in database form (long,lat or X,Y), but the X3D default of lat/lon, y/x may be preferred.</para>
+        <para>The 'options' argument is a bitfield that denotes whether to represent coordinates with the X3D GeoCoordinates geospatial node, whether to flip the x/y axis, and whether GeometryCollection members should be emitted as geometry nodes without enclosing Shape tags.  By default, <code>ST_AsX3D</code> outputs in database form (long,lat or X,Y), but the X3D default of lat/lon, y/x may be preferred.</para>
 
         <itemizedlist>
             <listitem>
@@ -1608,6 +1634,10 @@ M 7 -8 L 10 -10 6 -14 4 -11 Z</screen>
             <listitem>
               <para>2: Output coordinates in GeoSpatial GeoCoordinates.  This option will throw an error if geometries are not in WGS 84 long lat (srid: 4326). This is currently the only GeoCoordinate type supported.  <link xlink:href="http://www.web3d.org/documents/specifications/19775-1/V3.2/Part01/components/geodata.html#Specifyingaspatialreference">Refer to X3D specs specifying a spatial reference system.</link>. Default output will be <code>GeoCoordinate geoSystem='"GD" "WE" "longitude_first"'</code>.  If
               you prefer the X3D default of  <code>GeoCoordinate geoSystem='"GD" "WE" "latitude_first"'</code> use <code>(2 + 1)</code> = <code>3</code> </para>
+            </listitem>
+
+            <listitem>
+              <para>4: For GeometryCollection output, omit the default Shape wrappers around child geometry nodes.</para>
             </listitem>
         </itemizedlist>
 
@@ -1644,7 +1674,7 @@ M 7 -8 L 10 -10 6 -14 4 -11 Z</screen>
             </row>
             <row>
             <entry>(MULTI) POLYGON, POLYHEDRALSURFACE</entry>
-            <entry>IndexedFaceSet (coordinates are promoted to 3D; inner rings currently output as another faceset)</entry>
+            <entry>IndexedFaceSet (2D coordinates are promoted to 3D with Z set to 0; inner rings currently output as another faceset)</entry>
             <entry>IndexedFaceSet (inner rings currently output as another faceset)</entry>
             </row>
             <row>
@@ -1672,7 +1702,7 @@ M 7 -8 L 10 -10 6 -14 4 -11 Z</screen>
     <para>Also check out <link xlink:href="https://git.osgeo.org/gitea/robe/postgis_x3d_viewer">PostGIS minimalist X3D viewer</link>  that utilizes this function and <link xlink:href="http://www.x3dom.org/">x3dDom html/js open source toolkit</link>.</para>
     <para role="availability" conformance="2.0.0">Availability: 2.0.0: ISO-IEC-19776-1.2-X3DEncodings-XML</para>
     <para role="enhanced" conformance="2.2.0">Enhanced: 2.2.0: Support for GeoCoordinates and axis (x/y, long/lat) flipping.  Look at options for details.</para>
-    <para role="enhanced" conformance="3.7.0">Enhanced: 3.7.0: Support for curve geometries. NURBSCURVE is emitted as X3D NurbsCurve; other curve types are linearized before output.</para>
+    <para role="enhanced" conformance="3.7.0">Enhanced: 3.7.0: Support for curve geometries. NURBSCURVE is emitted as X3D NurbsCurve; other curve types are linearized before output. Option 4 can emit GeometryCollection child geometry nodes without Shape wrappers.</para>
     <!-- Optionally mention 3d support -->
     <para>&Z_support;</para>
         <!-- Optionally mention supports Polyhedral Surface  -->

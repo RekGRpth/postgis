@@ -82,6 +82,35 @@ Keep style-only commits separate from logic changes and add their full SHA to
 `.git-blame-ignore-revs` on master and every stable branch; the file is kept
 identical on all of them.
 
+Declare loop counters in the for statement when they are not needed after the loop.
+
+Types and return values in new and changed code:
+
+- A yes/no answer is `bool` with `true`/`false`: not `int`, `char`,
+  `LW_TRUE`/`LW_FALSE` or GDAL's `TRUE`/`FALSE`.
+- An answer and an error never share one return value (no "1, 0, or -1 on
+  error"). Return a pointer that is `NULL` on failure, or return `bool` for
+  "it worked" and pass the answer through an out parameter. Return the failure
+  value after `lwerror()` or `rterror()` too: unit tests, and `rterror()` in
+  raster2pgsql, continue past them.
+- Raster functions that return `rt_errorstate` are compared by name
+  (`!= ES_NONE`) and never tested as a truth value: there zero means success.
+- A size in bytes is `size_t`. PostgreSQL stores and allocates at most
+  1 GB - 1 byte: compute sizes with overflow-checked arithmetic and check that
+  limit before allocating or setting a varlena size. Do not narrow a `size_t`
+  without a range check.
+- A count, an index and a loop counter have the type of what they count or of
+  their bound: `uint32_t` for points, rings and geometries (print with `%u`),
+  `uint16_t` for raster dimensions and bands. A signed value from SQL, GDAL or
+  GEOS is checked for being non-negative once, where it enters.
+- Spell fixed-width types as in `<stdint.h>` (`int64_t`, not `int64`); avoid
+  `long` and bare `unsigned`. `uint8_t` is for bytes and flags.
+
+Prefer `!ptr` to `ptr == NULL` and `if (ptr)` to `if (ptr != NULL)` in new
+and reformatted code, including code produced by formatting tools or AI
+assistants. Both forms remain acceptable in contributions; review does not
+ask contributors to rewrite one into the other.
+
 Macros should be ALL_UPPERCASE.
 Enumerations should be ALL_UPPERCASE.
 

@@ -804,3 +804,47 @@ DROP TABLE mvt_null_row;
 
 -- NULL values of a non-row type are still rejected
 SELECT '#6148.d', ST_AsMVT(NULL::int);
+
+-- Empty points have no encoded geometry commands.
+SELECT 'POINT EMPTY', encode(ST_AsMVT(q, 'test', 4096, 'geom'), 'hex')
+FROM (SELECT 'POINT EMPTY'::geometry AS geom) AS q;
+
+-- Reject rows with a different record layout instead of deforming them
+-- through the first row's cached descriptor.
+DO $$
+DECLARE
+    error_message text;
+BEGIN
+    BEGIN
+        PERFORM ST_AsMVT(v.r)
+        FROM (
+            SELECT ROW('POINT(0 0)'::geometry, 1::integer) AS r
+            UNION ALL
+            SELECT ROW(1::integer, 'POINT(1 1)'::geometry)
+        ) AS v;
+    EXCEPTION WHEN SQLSTATE 'XX000' THEN
+        GET STACKED DIAGNOSTICS error_message = MESSAGE_TEXT;
+        IF error_message <> 'mvt_agg_transfn: all rows must share the same column layout' THEN
+            RAISE;
+        END IF;
+        RETURN;
+    END;
+    RAISE EXCEPTION 'MVT accepted rows with different record layouts';
+END;
+$$;
+
+-- Repeated cstring values must not free memory owned by the input tuple.
+SELECT 'cstring ownership', length(ST_AsMVT(q, 'test', 4096, 'geom'))
+FROM (
+	SELECT 'same'::varchar::cstring AS value,
+		ST_AsMVTGeom(ST_Point(g, 1), ST_MakeEnvelope(0, 0, 10, 10, 0), 4096) AS geom
+	FROM generate_series(1, 100) AS g
+) AS q;
+
+-- Empty line components contribute no MVT geometry commands.
+WITH q(geom) AS (
+    VALUES
+        ('MULTILINESTRING((0 0,1 1),(2 2,3 3),(4 4,5 5))'::geometry),
+        ('MULTILINESTRING((0 0,1 1),EMPTY)'::geometry)
+)
+SELECT 'EL1', octet_length(ST_AsMVT(q)) > 0 FROM q;

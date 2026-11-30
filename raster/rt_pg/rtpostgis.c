@@ -9,6 +9,7 @@
  * Copyright (C) 2009-2011 Pierre Racine <pierre.racine@sbf.ulaval.ca>
  * Copyright (C) 2009-2011 Mateusz Loskot <mateusz@loskot.net>
  * Copyright (C) 2008-2009 Sandro Santilli <strk@kbt.io>
+ * Copyright (C) 2026 Darafei Praliaskouski <me@komzpa.net>
  *
  * This program is free software; you can redistribute it and/or
  * modify it under the terms of the GNU General Public License
@@ -393,7 +394,7 @@ rt_pg_vsi_load_options(const char *vsiname, stringlist_t *s)
 			   of options before storing them in the stringlist. */
 			while (*ptr)
 			{
-				*ptr = tolower(*ptr);
+				*ptr = pg_ascii_tolower(*ptr);
 				ptr++;
 			}
 			elog(DEBUG4, "GDAL %s option: %s", vsiname, optionstr);
@@ -430,6 +431,31 @@ rt_pg_vsi_load_all_options(void)
 
 #endif /* POSTGIS_GDAL_VERSION < 20300 */
 
+/*
+ * Some of the options GDAL advertises for its network file systems name a
+ * file for libcurl to read or write. They are applied process wide with
+ * CPLSetConfigOption(), so allowing them here would let any user make the
+ * backend read a local file into an outgoing request, or drop one on disk.
+ * Credential and tuning options, which is what this GUC exists for, are not
+ * affected.
+ */
+static bool
+rt_pg_vsi_option_is_path(const char *option)
+{
+	static const char *const path_markers[] = {
+	    "file", "path", "jar", "bundle", "credentials", "sslcert", "sslkey", NULL};
+	const char *const *marker;
+
+	/* option_list_parse() has already lowercased the keys */
+	for (marker = path_markers; *marker; marker++)
+	{
+		if (strstr(option, *marker) != NULL)
+			return true;
+	}
+
+	return false;
+}
+
 static bool
 rt_pg_vsi_check_options(char **newval, void **extra, GucSource source)
 {
@@ -451,7 +477,10 @@ rt_pg_vsi_check_options(char **newval, void **extra, GucSource source)
 	option_list_parse(newoptions, olist);
 	olist_sz = option_list_length(olist);
 	if (olist_sz % 2 != 0)
+	{
+		pfree(newoptions);
 		return false;
+	}
 
 	for (i = 0; i < olist_sz; i += 2)
 	{
@@ -462,7 +491,15 @@ rt_pg_vsi_check_options(char **newval, void **extra, GucSource source)
 			pfree(newoptions);
 			return false;
 		}
+
+		if (rt_pg_vsi_option_is_path(olist[i]))
+		{
+			elog(WARNING, "'%s' names a file and cannot be set here", olist[i]);
+			pfree(newoptions);
+			return false;
+		}
 	}
+	pfree(newoptions);
 	return true;
 }
 
@@ -653,6 +690,13 @@ rtpg_assignHookGDALEnabledDrivers(const char *enabled_drivers, void *extra)
 
 	if (vsicurl)
 		elog(WARNING, "%s set.", GDAL_VSICURL);
+
+	/*
+	 * Tell rt_core whether network paths may be used. The stat calls in
+	 * rt_band.c and the URL test in rt_util_gdal_open() read this flag, so
+	 * the driver list is parsed in one place: here.
+	 */
+	rt_util_gdal_set_vsi_enabled(enable_all || vsicurl);
 
 	/* destroy the driver manager */
 	/* this is the only way to ensure GDAL_SKIP is recognized */

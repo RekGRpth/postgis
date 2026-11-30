@@ -68,7 +68,7 @@ For the maintained commit-message, branch-target, authorship, and post-push
 rules distilled from RFC-5, see [Commit and branch guidelines](commit-guidelines.md).
 For `NEWS` wording, prerelease sections, release cleanup, and checker rules,
 see [NEWS entries](news.md). For supported-branch fix propagation, provenance,
-branch-local `NEWS`, and Trac follow-up rules, see
+branch-local `NEWS`, and milestone updates, see
 [Backpatching fixes](backpatching.md).
 For labels, milestones, draft state, and mirror metadata on pull requests, see
 [Pull request metadata](pull-request-metadata.md).
@@ -123,10 +123,23 @@ step log before changing credits. The workflow runs:
 make check-contributor-credits
 ```
 
+The `Core Contributors Present` and `Core Contributors Past` lists are rosters
+of project committers, not general acknowledgments. Credit non-committer
+reporters and patch authors under `Other Contributors` → `Individual
+Contributors`; keep organizations under `Corporate Sponsors`.
+
 The check compares `doc/credits.xml` with Git authors, co-authors, and
-unreleased `NEWS` attributions after applying `.mailmap`. If it reports a
-missing person, either add that person's canonical display name to
-`doc/credits.xml` or normalize an alias in `.mailmap`.
+unreleased `NEWS` attributions after applying `.mailmap`. It checks that every
+Git author and `NEWS` name is credited, that people and organizations are not
+duplicated, and that the Individual Contributors and Corporate Sponsors lists
+are sorted (the curated GitHub-handle prefix and core-team lists are exempt).
+Run `make check-contributor-credits` to check the current tree. To apply the
+checker’s supported ordering and duplicate fixes, run
+`make fix-contributor-credits`, or
+`python3 utils/docs/check_contributor_credits.py --repo . --fix`.
+
+If it reports a missing person, either add that person's canonical display
+name to `doc/credits.xml` or normalize an alias in `.mailmap`.
 
 Keep `.mailmap` canonical names to person names only. In `NEWS` attribution
 parentheses, comma-separated affiliations such as `Name, Organization` are
@@ -147,17 +160,24 @@ branch, land one normal single-parent commit with the original author. Use a
 descriptive subject taken from the user-visible change, ticket scope, or `NEWS`
 wording.
 
-Use parser-friendly tracker trailers in the body:
+Use parser-friendly tracker trailers in the pull request body:
 
 ```text
 Closes #5638
 Closes https://github.com/postgis/postgis/pull/925
 ```
 
-Use `Closes #NNNN` for Trac tickets only when the branch fully resolves the
-ticket on the target branch. Use `References #NNNN` for partial work,
-investigation, related branches, or one part of a larger fix. Use full URLs for
-GitHub or Gitea pull requests and issues.
+Use a separate `Closes #NNNN` line for each Trac ticket whose reported defect
+the pull request fixes, including on `master`. Close the ticket when that pull
+request merges, even if backpatches are pending. Use `References #NNNN` when
+the change leaves part or all of the reported defect unfixed. Use full URLs
+for GitHub or Gitea pull requests and issues.
+
+When the landing method does not copy the pull request body into the resulting
+commit message, preserve the applicable bare Trac trailers in that commit
+message. Keep one `Closes #NNNN` line per fixed ticket in the pull request body,
+and close each ticket when the change merges to `master`, even when backpatches
+are still pending.
 
 Do not add a redundant merge commit only to say `Merge PR #NNN` when the pull
 request URL is already recorded in a `Closes` trailer. Use merge commits only
@@ -170,9 +190,9 @@ messages. Report them in the pull request or maintainer handoff instead.
 ## Trac and Public Text
 
 In pull request bodies and forge comments, write Trac ticket references as
-clickable links such as <https://trac.osgeo.org/postgis/ticket/5638>. Bare
-`#NNNN` is a useful shorthand in commits and `NEWS`, but public review text is
-easier to inspect when the ticket URL is explicit.
+clickable links such as <https://trac.osgeo.org/postgis/ticket/5638>. In tracker
+trailers, use bare `#NNNN` so Trac can act on the reference when the pull
+request merges.
 
 Draft public comments, pull request descriptions, and ticket updates before
 posting. Re-read the posted text after editing so formatting, links, and tracker
@@ -189,14 +209,15 @@ In `NEWS`, use `#NNNN` for Trac tickets, `GH-NNN` for GitHub pull requests, and
 `GT-NNN` for Gitea merge requests. Outside `NEWS`, prefer full forge URLs for
 GitHub and Gitea references so they cannot be confused with Trac ticket numbers.
 
-Before backpatching, confirm the target release line is open in `Version.config`
-and `NEWS`. Stable branches normally receive bug fixes, not new features. End of
-life branches should not receive new work without explicit release-manager
-direction.
+Collect bug fixes merged to `master` in one backpatch pull request per
+supported stable branch where they apply. Before backpatching, confirm the
+target release line is open in `Version.config` and `NEWS`. Stable branches
+normally receive bug fixes, not new features. End of life branches should not
+receive new work without explicit release-manager direction.
 Use [NEWS entries](news.md) for wording, credit, release cleanup, and checker
 rules. Use [Backpatching fixes](backpatching.md) for the two-pass branch scan,
-one-to-one commit provenance, branch-local `NEWS`, and per-ticket Trac
-follow-up wording.
+one-to-one commit provenance, branch-local `NEWS`, and ticket milestone
+updates.
 
 During pre-release code freeze, restrict commits to bug fixes unless the PSC or
 release manager approves otherwise. Significant changes, especially backward
