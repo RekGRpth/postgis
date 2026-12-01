@@ -27,13 +27,11 @@
 
 #include "raster2pgsql.h"
 #include "lwascii.h"
+#include "rtloader_encoding.h"
 #include "raster2pgsql_cache.h"
 #include "cpl_vsi.h"
 #include "gdal_vrt.h"
 #include "ogr_srs_api.h"
-#ifdef POSTGIS_PGSQL_VERSION
-#include <libpq-fe.h>
-#endif
 #include <assert.h>
 #include <stdarg.h>
 
@@ -94,30 +92,6 @@ rt_init_allocators(void)
 }
 
 static char *rtloader_alloc_sprintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-
-static void
-rtloader_ascii_strtolower(char *str)
-{
-#ifdef POSTGIS_PGSQL_VERSION
-	int encoding = PQenv2encoding();
-
-	while (*str)
-	{
-		int width = PQmblenBounded(str, encoding);
-		if (width == 1)
-			*str = lw_ascii_tolower(*str);
-		str += width;
-	}
-#else
-	/* Without PostgreSQL support, preserve non-ASCII bytes unchanged. */
-	while (*str)
-	{
-		if ((unsigned char)*str < 0x80)
-			*str = lw_ascii_tolower(*str);
-		str++;
-	}
-#endif
-}
 
 static char *
 rtloader_alloc_sprintf(const char *fmt, ...)
@@ -1884,9 +1858,12 @@ build_overview(int idx,
 			double offset = (origin[axis] - snapped[axis]) / factor;
 			if (offset > alignment_epsilon)
 			{
-				dst_offset[axis] = offset;
-				dst_size[axis] = info->dim[axis] / (double)factor;
-				dimOv[axis] = (int)floor(offset + dst_size[axis] + 0.5 - alignment_epsilon);
+				/* VRT windows are integer-valued: round the start and derive
+				 * width from the rounded extent to avoid shifting pixels. */
+				dimOv[axis] =
+				    (int)floor(offset + info->dim[axis] / (double)factor + 0.5 - alignment_epsilon);
+				dst_offset[axis] = floor(offset + 0.5);
+				dst_size[axis] = dimOv[axis] - dst_offset[axis];
 			}
 		}
 		GDALApplyGeoTransform(refinfo->gt, snapped[0], snapped[1], &gtOv[0], &gtOv[3]);
