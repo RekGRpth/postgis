@@ -105,8 +105,13 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Bug Fixes *
 
+ - GT-1145, OSSFuzz testcases 6225511880392704 and 6343047384989696, [raster]
+          ST_AsBinary and ST_AsHexWKB with outasin no longer crash when out-db
+          raster data cannot be read (Darafei Praliaskouski)
  - GT-1133, Keep libxml2 parser state alive between GML, KML and MARC21 calls
           (Darafei Praliaskouski)
+ - #6105, Render manual figures from query examples and typeset formulae
+          (reported by Regina Obe; fixed by Darafei Praliaskouski)
  - GT-1136, [srs] Allow extension upgrades to widen spatial_ref_sys.srtext with
           dependent user views (Darafei Praliaskouski)
  - GT-1137, OSSFuzz testcase 5971201128988672, Reject GSERIALIZED polygon
@@ -124,6 +129,10 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (Darafei Praliaskouski)
  - GT-1095, [raster] Check pixel-search and band-operation results (Darafei
           Praliaskouski)
+ - #5786, #6122, GT-1107, [topology] Split nearby edges at input vertices in
+          TopoGeo_AddLineString (reported by Lars Aksel Opsahl / Norwegian
+          Institute of Bioeconomy Research (NIBIO), Sandro Santilli; fixed by
+          Darafei Praliaskouski)
  - #5772, GT-891, GH-904, [geometry] ST_LineCrossingDirection orders crossings
           along the second line, fixing the sign when crossings share a segment
           (reported by fkcheng; fixed by Darafei Praliaskouski)
