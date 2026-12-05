@@ -30,6 +30,7 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Breaking Changes *
 
+ - #4666, shp2pgsql-gui removed (Darafei Praliaskouski)
  - GT-591, #2630, Rename the misspelled UpdateGeometrySRID argument
           catalogn_name to catalog_name; calls that name it must follow
           (Darafei Praliaskouski; Sandro Santilli)
@@ -96,8 +97,6 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           Tiger Data, Darafei Praliaskouski)
  - GT-799, [srs] Allow custom WKT2 definitions longer than 2048 characters in
           spatial_ref_sys (Darafei Praliaskouski)
- - #2940, GT-1055, [shp2pgsql-gui] Allow reprojection with explicit SRID pair
-          (requested by Regina Obe; implemented by Darafei Praliaskouski)
  - #1558, GT-419, Document RETURNS TABLE signatures with returned columns
           (Darafei Praliaskouski)
  - GT-593, GH-913, #1689, Document ST_FindExtent (reported by Mike Taves;
@@ -105,6 +104,14 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Bug Fixes *
 
+ - #5310, TopoGeo_AddPolygon accepts valid polygons near existing edges
+          (reported by Björn Harrtell; fixed by Darafei Praliaskouski)
+ - #6098, [mvt] Merge overlapping polygon parts in ST_AsMVTGeom; do not drop
+          them (reported by Paul Norman; fixed by Darafei Praliaskouski)
+ - #6150, Build with -Werror no longer fails in mvt.c on PostgreSQL 19
+          (reported by Regina Obe; fixed by Darafei Praliaskouski)
+ - GT-1155, [raster] Build with -Werror no longer fails on PostgreSQL 19
+          against GDAL headers (Darafei Praliaskouski)
  - GT-1145, OSSFuzz testcases 6225511880392704 and 6343047384989696, [raster]
           ST_AsBinary and ST_AsHexWKB with outasin no longer crash when out-db
           raster data cannot be read (Darafei Praliaskouski)
