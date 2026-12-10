@@ -125,7 +125,9 @@ topology_upgrade.sql: ../postgis/common_before_upgrade.sql topology_before_upgra
 	echo "COMMIT;" >> $@
 
 topology.sql: \
+	sql/cleanup/DropOrphanedTopoGeometries.sql.in \
 	sql/cleanup/RemoveUnusedPrimitives.sql.in \
+	sql/cleanup/RecomputeEdgeLinking.sql.in \
 	sql/sqlmm.sql.in \
 	sql/populate.sql.in \
 	sql/polygonize.sql.in \
@@ -135,6 +137,7 @@ topology.sql: \
 	sql/query/getedgebypoint.sql.in \
 	sql/query/getfacebypoint.sql.in \
 	sql/query/GetFaceContainingPoint.sql.in \
+	sql/query/PointOnFace.sql.in \
 	sql/query/getnodebypoint.sql.in \
 	sql/query/GetNodeEdges.sql.in \
 	sql/query/GetRingEdges.sql.in \
@@ -151,11 +154,13 @@ topology.sql: \
 	sql/manage/RenameTopology.sql.in \
 	sql/manage/TopologySummary.sql.in \
 	sql/manage/UpgradeTopology.sql.in \
+	sql/manage/UpdateTopologySRID.sql.in \
 	sql/manage/ValidateTopologyRelation.sql.in \
 	sql/manage/ValidateTopologyPrecision.sql.in \
 	sql/manage/ValidateTopology.sql.in \
 	sql/topoelement/topoelement_agg.sql.in \
 	sql/topogeometry/type.sql.in \
+	sql/topogeometry/extent.sql.in \
 	sql/topogeometry/totopogeom.sql.in \
 	sql/topogeometry/cleartopogeom.sql.in \
 	sql/topogeometry/topogeom_edit.sql.in \

@@ -4,6 +4,8 @@ ERROR:  Invalid geometry type (MULTILINESTRING) passed to TopoGeo_AddLinestring,
 ERROR:  Invalid geometry type (POINT) passed to TopoGeo_AddLinestring, expected LINESTRING
 ERROR:  No topology with name "invalid" in topology.topology
 empty|
+ERROR:  Geometry SRID (0) does not match topology SRID (4326)
+ERROR:  Geometry SRID (0) does not match topology SRID (4326)
 iso_uni|27
 iso_uni|N||POINT(36 26)
 iso_uni|N||POINT(38 30)
@@ -233,6 +235,135 @@ gh1151.endpoint-zero-edge.end-exact|1
 gh1151.endpoint-zero-edge.end-projected|0
 t5568|invalidities at start|
 t5568|invalidities at end|
+ERROR:  No topology with name "invalid" in topology.topology
+ERROR:  SQL/MM Spatial exception - null argument
+#5848.empty|0
+#5848.1|input||1|1
+#5848.reverse|input||1|-1
+#5848.2|input||3|3
+#5848.2|input||4|4
+#5848.2|split|1|1|
+#5848.2|split|1|2|
+#5848.3|valid|0
+ERROR:  Adding line to topology requires creating more edges than the requested limit of 1
+#5848.after_max_edges|input||8|8
+#5848.after_max_edges|input||9|9
+#5848.after_max_edges|split|1|1|
+#5848.after_max_edges|split|1|7|
+#5848.endpoint|input||3|3
+#5848.endpoint|input||4|4
+#5848.endpoint|split|1|1|
+#5848.endpoint|split|1|2|
+#5848.overlap|input||2|2
+#5848.overlap|input||3|3
+#5848.overlap|split|1|1|
+#5848.overlap|split|1|2|
+#5848.neighbor|input||4|4
+#5848.neighbor|input||5|5
+#5848.neighbor|split|1|1|
+#5848.neighbor|split|1|3|
+#5848.buf|input||2|2
+#5848.buf|input||4|4
+#5848.buf|input||5|5
+#5848.buf|split|1|1|
+#5848.buf|split|1|3|
+#5848.multi|input||3|3
+#5848.multi|input||5|5
+#5848.multi|input||6|6
+#5848.multi|split|1|1|
+#5848.multi|split|1|2|
+#5848.multi|split|1|4|
+#5848.multi_valid|0
+#5848.prepare|input||1|1
+#5848.prepare|input||3|3
+#5848.prepare|input||4|4
+#5848.prepare|split|1|1|
+#5848.prepare|split|1|2|
+#5848.tlist.1|input||1|1
+#5848.tlist.2|input||3|3
+#5848.tlist.2|input||4|4
+#5848.tlist.2|split|1|1|
+#5848.tlist.2|split|1|2|
+#5848.retrace.1|t|t|0
+#5848.retrace.1.valid|0
+#5848.retrace.2|t|t|0
+#5848.retrace.2.valid|0
+#5848.chain|input||3|3
+#5848.chain|input||5|5
+#5848.chain|input||7|7
+#5848.chain|input||9|9
+#5848.chain|input||11|11
+#5848.chain|input||12|12
+#5848.chain|split|1|1|
+#5848.chain|split|1|2|
+#5848.chain|split|1|4|
+#5848.chain|split|1|6|
+#5848.chain|split|1|8|
+#5848.chain|split|1|10|
+#5848.chain_valid|0
+#5848.multi_edge|input||6|6
+#5848.multi_edge|input||8|8
+#5848.multi_edge|input||10|10
+#5848.multi_edge|input||12|12
+#5848.multi_edge|input||14|14
+#5848.multi_edge|input||16|16
+#5848.multi_edge|input||18|18
+#5848.multi_edge|input||20|20
+#5848.multi_edge|input||21|21
+#5848.multi_edge|split|1|1|
+#5848.multi_edge|split|1|5|
+#5848.multi_edge|split|1|19|
+#5848.multi_edge|split|2|2|
+#5848.multi_edge|split|2|7|
+#5848.multi_edge|split|2|17|
+#5848.multi_edge|split|3|3|
+#5848.multi_edge|split|3|9|
+#5848.multi_edge|split|3|15|
+#5848.multi_edge|split|4|4|
+#5848.multi_edge|split|4|11|
+#5848.multi_edge|split|4|13|
+#5848.multi_edge_valid|0
+#5848.limit1|1
+#5848.limit1_after|input||6|6
+#5848.limit1_after|input||7|7
+#5848.limit1_after|split|1|1|
+#5848.limit1_after|split|1|5|
+#5848.after_subxact_err|input||5|5
+#5848.after_subxact_err|input||6|6
+#5848.after_subxact_err|split|1|1|
+#5848.after_subxact_err|split|1|4|
+#5848.trigger_modedgesplit|input||1|1
+#5848.trigger_modedgesplit_inner_edges|2
+#5848.trigger_nested_outer|input||3|3
+#5848.trigger_nested_outer|input||4|4
+#5848.trigger_nested_outer|split|1|1|
+#5848.trigger_nested_outer|split|1|2|
+#5848.trigger_nested_inner|input||4|4
+#5848.trigger_nested_inner|input||6|6
+#5848.trigger_nested_inner|input||7|7
+#5848.trigger_nested_inner|split|1|1|
+#5848.trigger_nested_inner|split|1|3|
+#5848.trigger_nested_inner|split|2|2|
+#5848.trigger_nested_inner|split|2|5|
+ERROR:  Backend error: Re-entrant modification of topology "same373" during TopoGeo_AddLineStringDetails is not supported
+#5848.trigger_reentrant_after_err_edges|1
+#5848.trigger_reentrant_caught|input||4|4
+#5848.trigger_reentrant_caught|input||5|5
+#5848.trigger_reentrant_caught|split|1|1|
+#5848.trigger_reentrant_caught|split|1|3|
+#5848.trigger_reentrant_caught_exists|t
+#5848.trigger_reentrant_caught_valid|0
+ERROR:  Topology "rup373" edge 2 was removed during TopoGeo_AddLineStringDetails
+#5848.rup373_edges|{1}
+#5848.rup373_valid|0
+#5848.rup373_other_details|input||2|2
+#5848.rup373_other_exists|t
+#5848.rup373_other_edges|{2}
+#5848.rup373_other_valid|0
+#5848.rup373_quoted_ok|input||2|2
+ERROR:  Topology "rup "373"" edge 3 was removed during TopoGeo_AddLineStringDetails
+#5848.rup373_quoted_edges|{1,2}
+#5848.rup373_quoted_valid|0
 #5993.0|existing-data|1
 ERROR:  Adding line to topology requires creating more edges than the requested limit of 0
 ERROR:  Adding line to topology requires creating more edges than the requested limit of 1
@@ -242,6 +373,31 @@ ERROR:  Adding line to topology requires creating more edges than the requested 
 #5864.2|{2}
 #5864.3|t
 #5864.valid|0
+#5990.0|nodes|20
+#5990.1|line-pieces|21|{21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41}
+#5990.2|valid|0
+#5990.3|edges|41
+#5990.4|node|1
+#5990.5|node|2
+#5990.6|closed-line-pieces|3|{1,2,3}
+#5990.7|closed-line-geoms|{"LINESTRING(0 0,1 0)","LINESTRING(1 0,2 0,2 1,1 1)","LINESTRING(1 1,0 1,0 0)"}
+#5990.8|valid|0
+#5990.9|snapped-start|1
+#5990.10|split-node|2
+#5990.11|snap-closed-pieces|2|{1,2}
+#5990.12|snap-closed-geoms|{"LINESTRING(0.1 0,1 0)","LINESTRING(1 0,2 0,2 1,0 1,0.1 0)"}
+#5990.13|valid|0
+#5990.14|snapped-start|1
+#5990.15|split-node|2
+#5990.16|snap-split-closed-pieces|3|{1,2,3}
+#5990.17|snap-split-closed-geoms|{"LINESTRING(1 1,2 2,0 2,1 1)","LINESTRING(1 1,2 0,0.1 0)","LINESTRING(0.1 0,1 1)"}
+#5990.18|valid|0
+#5990.19|z-pieces|4|{1,2,3,4}
+#5990.20|z-geoms|{"LINESTRING Z (0 0 0,2 0 10)","LINESTRING Z (2 0 10,4 0 20)","LINESTRING Z (4 0 20,6 0 30)","LINESTRING Z (6 0 30,10 0 50)"}
+#5990.21|valid|0
+#5990.22|multi-pieces|10|{5,6,1,3,7,8,2,4,9,10}
+#5990.23|multi-geoms|{"LINESTRING(2 0,3 0)","LINESTRING(6 0,7 0)","LINESTRING(3 0,4 0)","LINESTRING(7 0,8 0)","LINESTRING(0 0,1 0)","LINESTRING(1 0,2 0)","LINESTRING(4 0,5 0)","LINESTRING(5 0,6 0)","LINESTRING(8 0,9 0)","LINESTRING(9 0,10 0)"}
+#5990.24|valid|0
 t6023.1|errors|
 t6023.2|errors|
 t6062.edges|t
@@ -274,3 +430,79 @@ r2.limit.seed|1
 ERROR:  Adding line to topology requires creating more edges than the requested limit of 0
 r2.limit.edges|1|LINESTRING(0 0,10 0)
 Topology 'r2_limit' dropped
+ERROR:  Geometry SRID (3857) does not match topology SRID (4326)
+ERROR:  Geometry SRID (0) does not match topology SRID (4326)
+ERROR:  Geometry SRID (0) does not match topology SRID (4326)
+ERROR:  Geometry SRID (0) does not match topology SRID (4326)
+ERROR:  Geometry SRID (3857) does not match topology SRID (4326)
+t2994.line.prep|1
+ERROR:  Geometry SRID (0) does not match topology SRID (4326)
+ERROR:  Geometry SRID (0) does not match topology SRID (4326)
+t6034.default.nearby|0
+t6034.snap.edges|t
+t6034.snap.nearby|0
+t6034.vertex.false|LINESTRING(0 0,5 0.4)|LINESTRING(5 0.4,10 0)|LINESTRING(5 0.4,5 2)
+t6034.vertex.true|LINESTRING(0 0,5 1)|LINESTRING(5 1,10 0)|LINESTRING(5 1,5 2)
+t6034.hostile.null|LINESTRING(0 0,5 0.4)|LINESTRING(5 0.4,10 0)|LINESTRING(5 0.4,5 2)
+t6034.hostile.prep|t
+t6034.hostile.3d_2d|LINESTRING(0 0,5 1)|LINESTRING(5 1,10 0)|LINESTRING(5 1,5 2)
+t6034.snap.node_collision|t
+t6034.snap.motion_collision|t
+t6034.snap.edge_collision|t
+t6034.snap.swept_edge_collision|t
+t6034.snap.staged_collision|t
+t6034.snap.staged_swept_collision.edges|1|LINESTRING(0 0,5 3)
+t6034.snap.staged_swept_collision.edges|2|LINESTRING(0 0,5 -1)
+t6034.snap.staged_swept_collision.edges|3|LINESTRING(5 -1,10 0)
+t6034.snap.staged_swept_collision.edges|4|LINESTRING(5 3,10 0)
+t6034.snap.staged_swept_collision.edges|5|LINESTRING(5 -1,5 3)
+t6034.snap.staged_swept_collision.edges|6|LINESTRING(5 3,5 8)
+t6034.snap.staged_closed_swept_collision.edges|1|LINESTRING(-2 0,-4 5)
+t6034.snap.staged_closed_swept_collision.edges|2|LINESTRING(10 0,10 10,0 10,-1.6 5)
+t6034.snap.staged_closed_swept_collision.edges|3|LINESTRING(-1.6 5,0 0,10 0)
+t6034.snap.staged_closed_swept_collision.edges|4|LINESTRING(-4 5,-2 10)
+t6034.snap.staged_closed_swept_collision.edges|5|LINESTRING(-1.6 5,-4 5)
+t6034.snap.staged_closed_swept_collision.edges|6|LINESTRING(-4 5,-7 5)
+ERROR:  Adding line to topology requires creating more edges than the requested limit of 0
+t6034.snap.max_edges.rollback|t
+t6034.snap.adjacency_collision.edges|1|LINESTRING(0 0,4 0.5)
+t6034.snap.adjacency_collision.edges|2|LINESTRING(0 0,1 0.05,2 0.05,2 0.2,0 0)
+t6034.snap.adjacency_collision.edges|3|LINESTRING(4 0.5,4 4,0 4,0 0)
+t6034.snap.adjacency_collision.edges|4|LINESTRING(4 0.5,4 -3)
+t6034.snap.3d.edges|1|LINESTRING Z (0 0 10,5 0.4 15)
+t6034.snap.3d.edges|2|LINESTRING Z (5 0.4 15,10 0 20)
+t6034.snap.3d.edges|3|LINESTRING Z (5 0.4 15,5 2 15)
+t6034.snap.3d.edges|4|LINESTRING Z (20 0 10,25 1.25 15.75)
+t6034.snap.3d.edges|5|LINESTRING Z (25 1.25 15.75,25 2.5 17)
+t6034.snap.3d.edges|6|LINESTRING Z (25 2.5 17,25 4.5 19,20 5 25,20 0 10)
+t6034.snap.3d.edges|7|LINESTRING Z (40 0 10,45 1 99)
+t6034.snap.3d.edges|8|LINESTRING Z (45 1 99,50 0 20)
+t6034.snap.3d.edges|9|LINESTRING Z (45 1 99,45 2 99)
+t6034.snap.3d.edges|10|LINESTRING Z (60 0 10,65 0.3 15,70 0 20)
+t6034.snap.3d.edges|11|LINESTRING Z (60 0 10,65 2 50)
+t6034.snap.3d.nodes|1|POINT Z (0 0 10)
+t6034.snap.3d.nodes|2|POINT Z (10 0 20)
+t6034.snap.3d.nodes|3|POINT Z (5 0.4 15)
+t6034.snap.3d.nodes|4|POINT Z (5 2 15)
+t6034.snap.3d.nodes|5|POINT Z (20 0 10)
+t6034.snap.3d.nodes|6|POINT Z (25 1.25 15.75)
+t6034.snap.3d.nodes|7|POINT Z (25 2.5 17)
+t6034.snap.3d.nodes|8|POINT Z (40 0 10)
+t6034.snap.3d.nodes|9|POINT Z (50 0 20)
+t6034.snap.3d.nodes|10|POINT Z (45 1 99)
+t6034.snap.3d.nodes|11|POINT Z (45 2 99)
+t6034.snap.3d.nodes|12|POINT Z (60 0 10)
+t6034.snap.3d.nodes|13|POINT Z (70 0 20)
+t6034.snap.3d.nodes|14|POINT Z (65 2 50)
+t6034.snap.order_asc|t
+t6034.snap.order_desc|t
+t6034.snap.order.edges|1|LINESTRING(0 0,5 1)
+t6034.snap.order.edges|2|LINESTRING(0 2,5 1.6)
+t6034.snap.order.edges|3|LINESTRING(5 1,10 0)
+t6034.snap.order.edges|4|LINESTRING(5 1.6,10 2)
+t6034.snap.order.edges|5|LINESTRING(5 1,5 1.6)
+t6034.snap.order.edges|6|LINESTRING(5 1.6,6 3)
+t6034.snap.order.same|t
+noded_cache.fwd|41
+noded_cache.rev|41
+noded_cache.counts|t|t|t|t

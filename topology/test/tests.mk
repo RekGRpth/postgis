@@ -50,6 +50,8 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/createtopogeom.sql \
 	$(top_srcdir)/topology/test/regress/createtopology.sql \
 	$(top_srcdir)/topology/test/regress/droptopogeometrycolumn.sql \
+	$(top_srcdir)/topology/test/regress/droporphanedtopogeometries.sql \
+	$(top_srcdir)/topology/test/regress/droptopogeometrytable.sql \
 	$(top_srcdir)/topology/test/regress/droptopology.sql \
 	$(top_srcdir)/topology/test/regress/findlayer.sql \
 	$(top_srcdir)/topology/test/regress/findtopology.sql \
@@ -60,9 +62,11 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/getnodebypoint.sql \
 	$(top_srcdir)/topology/test/regress/getnodeedges.sql \
 	$(top_srcdir)/topology/test/regress/getringedges.sql \
+	$(top_srcdir)/topology/test/regress/getrelatedtopogeom.sql \
 	$(top_srcdir)/topology/test/regress/gettopogeomelements.sql \
 	$(top_srcdir)/topology/test/regress/gettopogeomelements_large.sql \
 	$(top_srcdir)/topology/test/regress/gml.sql \
+	$(top_srcdir)/topology/test/regress/interiorsintersect.sql \
 	$(top_srcdir)/topology/test/regress/layertrigger.sql \
 	$(top_srcdir)/topology/test/regress/legacy_invalid.sql \
 	$(top_srcdir)/topology/test/regress/legacy_predicate.sql \
@@ -70,9 +74,11 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/legacy_validate.sql \
 	$(top_srcdir)/topology/test/regress/maketopologyprecise.sql \
 	$(top_srcdir)/topology/test/regress/nextedge_signs.sql \
+	$(top_srcdir)/topology/test/regress/pointonface.sql \
 	$(top_srcdir)/topology/test/regress/polygonize.sql \
 	$(top_srcdir)/topology/test/regress/populate_topology_layer.sql \
 	$(top_srcdir)/topology/test/regress/removeunusedprimitives.sql \
+	$(top_srcdir)/topology/test/regress/recomputeedgelinking.sql \
 	$(top_srcdir)/topology/test/regress/renametopogeometrycolumn.sql \
 	$(top_srcdir)/topology/test/regress/renametopology.sql \
 	$(top_srcdir)/topology/test/regress/share_sequences.sql \
@@ -102,15 +108,19 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/topoelement.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addlinestring_robust.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addlinestring_6122.sql \
+	$(top_srcdir)/topology/test/regress/topogeo_addlinestring_5990_5840.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addlinestring_5786.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addlinestring.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addpoint_merge_edges.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addpoint.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addpolygon.sql \
+	$(top_srcdir)/topology/test/regress/topogeo_record_population.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_loadgeometry.sql \
 	$(top_srcdir)/topology/test/regress/topogeom_addtopogeom.sql \
 	$(top_srcdir)/topology/test/regress/topogeom_edit.sql \
 	$(top_srcdir)/topology/test/regress/topogeom_union.sql \
+	$(top_srcdir)/topology/test/regress/topogeometry_extent.sql \
+	$(top_srcdir)/topology/test/regress/topogeometry_overlap.sql \
 	$(top_srcdir)/topology/test/regress/topogeometry_srid.sql \
 	$(top_srcdir)/topology/test/regress/topogeometry_type.sql \
 	$(top_srcdir)/topology/test/regress/topojson.sql \
@@ -119,6 +129,7 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/topologysummary.sql \
 	$(top_srcdir)/topology/test/regress/totaltopologysize.sql \
 	$(top_srcdir)/topology/test/regress/totopogeom.sql \
+	$(top_srcdir)/topology/test/regress/updatetopologysrid.sql \
 	$(top_srcdir)/topology/test/regress/upgradetopology.sql \
 	$(top_srcdir)/topology/test/regress/validatetopologyprecision.sql \
 	$(top_srcdir)/topology/test/regress/validatetopologyrelation.sql \
@@ -127,4 +138,10 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/validatetopology_large.sql \
 	$(top_srcdir)/topology/test/regress/verifylargeids.sql \
 	$(top_srcdir)/topology/test/regress/fix_topogeometry_columns.sql \
-	$(top_srcdir)/topology/test/regress/findvertexsegmentpairsbelowdistance.sql
+	$(top_srcdir)/topology/test/regress/findvertexsegmentpairsbelowdistance.sql \
+	$(top_srcdir)/topology/test/regress/shp2pgsql_topology \
+	$(top_srcdir)/topology/test/regress/shp2pgsql_topology_prepare \
+	$(top_srcdir)/topology/test/regress/shp2pgsql_topology_append \
+	$(top_srcdir)/topology/test/regress/shp2pgsql_topology_drop \
+	$(top_srcdir)/topology/test/regress/shp2pgsql_topology_if_not_exists \
+	$(top_srcdir)/topology/test/regress/shp2pgsql_topology_if_not_exists_existing

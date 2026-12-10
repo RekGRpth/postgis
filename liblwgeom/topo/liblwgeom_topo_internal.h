@@ -118,6 +118,29 @@ int lwt_be_deleteEdges(LWT_TOPOLOGY *topo, const LWT_ISO_EDGE *sel_edge, int sel
 int
 lwt_be_updateTopoGeomEdgeSplit(LWT_TOPOLOGY *topo, LWT_ELEMID split_edge, LWT_ELEMID new_edge1, LWT_ELEMID new_edge2);
 
+LWT_ELEMID *_lwt_FindFacesCoveredByPolygon(LWT_TOPOLOGY *topo, const LWPOLY *poly, double tol, int *nfaces);
+int _lwt_EdgeMoveWillHitStagedEdges(LWLINE *oldedge, LWLINE *newedge, LWLINE **staged_edges, int staged_edge_count);
+LWGEOM *_lwt_node_line_with_edges(const LWGEOM *noded, LWGEOM **edges, int nedges);
+uint64_t _lwt_get_segment_dist_mpq_calls(void);
+void _lwt_reset_segment_dist_mpq_calls(void);
+
+typedef struct {
+	POINT2D pt;
+	LWT_ELEMID node;
+} LWT_NODED_ENDPOINT;
+
+typedef struct {
+	LWT_NODED_ENDPOINT *slots;
+	LWT_ELEMID *node_slots;
+	uint32_t count;
+	uint32_t capacity;
+} _lwt_NodedEndpoints;
+
+LWT_ELEMID _lwt_NodedEndpointsFind(const _lwt_NodedEndpoints *seen, const POINT2D *pt);
+bool _lwt_NodedEndpointsHasNode(const _lwt_NodedEndpoints *seen, LWT_ELEMID node);
+void _lwt_NodedEndpointsAdd(_lwt_NodedEndpoints *seen, const POINT2D *pt, LWT_ELEMID node);
+void _lwt_NodedEndpointsFree(_lwt_NodedEndpoints *seen);
+
 /************************************************************************
  *
  * Internal objects

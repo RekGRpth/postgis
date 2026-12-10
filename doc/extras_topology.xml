@@ -173,11 +173,11 @@ number and an edge number.
 		  <refsection>
 			<title>Description</title>
 			<para>
-A composite type that consists of a sequence number
-and an edge number.
-This is the return type for <varname>ST_GetFaceEdges</varname>
-and <varname>GetNodeEdges</varname> functions.
-			</para>
+				A composite type that consists of a sequence number
+				and an edge number.
+				This legacy type was used by <varname>ST_GetFaceEdges</varname>,
+				<varname>GetRingEdges</varname>, and <varname>GetNodeEdges</varname>.
+				</para>
 			<orderedlist>
 			  <listitem>
 				<para><varname>sequence</varname> is an integer:  Refers to a topology defined in the topology.topology table which defines the topology schema and srid.</para>
@@ -289,6 +289,145 @@ and <varname>GetNodeEdges</varname> functions.
 		</refentry>
 	</section>
 
+	<section xml:id="Topology_Metadata_Tables">
+		<title>Topology Metadata Tables</title><info>
+			<abstract>
+				<para>This section describes the catalog tables used by PostGIS Topology to register topology schemas and TopoGeometry layers.</para>
+			</abstract>
+		</info>
+
+			<para>PostGIS Topology keeps global metadata in the <varname>topology</varname> schema, and keeps primitive topology data in one schema per topology.  The global metadata tables identify which topology schemas exist, which feature-table columns store <xref linkend="topogeometry"/> values, and how those feature layers relate to primitive or child layers.</para>
+
+			<refentry xml:id="topology_topology">
+			  <refnamediv>
+				<refname>topology.topology</refname>
+				<refpurpose>A catalog table listing the topology schemas registered in the database.</refpurpose>
+			  </refnamediv>
+			  <refsection>
+				<title>Description</title>
+				<para>Each row represents one topology created by <xref linkend="CreateTopology"/>.  The <varname>id</varname> value is the stable identifier referenced by <varname>TopoGeometry.topology_id</varname> and by <varname>topology.layer.topology_id</varname>.  The <varname>name</varname> column is the name of the schema containing the topology's primitive tables (<varname>node</varname>, <varname>edge_data</varname>, <varname>face</varname>), the <varname>edge</varname> view, and the <varname>relation</varname> table.  <type>SELECT</type> privilege on <varname>topology.topology</varname> is granted to <varname>PUBLIC</varname>.</para>
+				<informaltable tabstyle="styledtable">
+					<tgroup cols="3">
+						<thead>
+							<row>
+								<entry>Column</entry>
+								<entry>Type</entry>
+								<entry>Description</entry>
+							</row>
+						</thead>
+						<tbody>
+							<row>
+								<entry><varname>id</varname></entry>
+								<entry><type>integer NOT NULL</type></entry>
+								<entry>Unique identifier of the topology (<type>serial</type>), allocated from <varname>topology.topology_id_seq</varname> unless an explicit identifier is passed to <xref linkend="CreateTopology"/>.</entry>
+							</row>
+							<row>
+								<entry><varname>name</varname></entry>
+								<entry><type>varchar NOT NULL</type></entry>
+								<entry>Unique name of the topology and of the PostgreSQL schema storing its tables, views, and sequences.</entry>
+							</row>
+							<row>
+								<entry><varname>srid</varname></entry>
+								<entry><type>integer NOT NULL</type></entry>
+								<entry>Spatial reference identifier for the topology (<literal>0</literal> for unknown; see <xref linkend="spatial_ref_sys"/>).</entry>
+							</row>
+							<row>
+								<entry><varname>precision</varname></entry>
+								<entry><type>double precision NOT NULL</type></entry>
+								<entry>Default snapping tolerance and precision grid size in units of the topology's spatial reference system. A value of <literal>0</literal> enforces no fixed precision grid (in <xref linkend="ValidateTopologyPrecision"/> and <xref linkend="MakeTopologyPrecise"/>) and causes operations using the default tolerance (<literal>-1</literal>) to derive an automatic minimal floating-point tolerance from coordinate magnitude; pass an explicit <literal>tolerance</literal> of <literal>0</literal> to an operation to disable snapping.</entry>
+							</row>
+							<row>
+								<entry><varname>hasz</varname></entry>
+								<entry><type>boolean NOT NULL DEFAULT false</type></entry>
+								<entry>Whether <varname>node</varname> and <varname>edge_data</varname> geometries include a Z coordinate.</entry>
+							</row>
+							<row>
+								<entry><varname>useslargeids</varname></entry>
+								<entry><type>boolean NOT NULL DEFAULT false</type></entry>
+								<entry>Whether primitive and <xref linkend="topogeometry"/> identifiers use 64-bit integers (<type>bigint</type> / <type>bigserial</type>) instead of 32-bit integers (<type>integer</type> / <type>serial</type>). Added in 3.6.0.</entry>
+							</row>
+						</tbody>
+					</tgroup>
+				</informaltable>
+				<para>Constraints and indexes: <varname>topology_pkey</varname> (<type>PRIMARY KEY (id)</type>) and <varname>topology_name_key</varname> (<type>UNIQUE (name)</type>).</para>
+			  </refsection>
+			  <refsection>
+				<title>See Also</title>
+				<para><xref linkend="CreateTopology"/>, <xref linkend="DropTopology"/>, <xref linkend="FindTopology"/>, <xref linkend="TopologySummary"/>, <xref linkend="UpgradeTopology"/>, <xref linkend="topology_layer"/></para>
+			  </refsection>
+			</refentry>
+
+			<refentry xml:id="topology_layer">
+			  <refnamediv>
+				<refname>topology.layer</refname>
+				<refpurpose>A catalog table listing the TopoGeometry layers registered for each topology.</refpurpose>
+			  </refnamediv>
+			  <refsection>
+				<title>Description</title>
+				<para>Each row describes one layer of <xref linkend="topogeometry"/> objects.  A layer usually corresponds to a feature-table column added by <xref linkend="AddTopoGeometryColumn"/>; the <varname>schema_name</varname>, <varname>table_name</varname>, and <varname>feature_column</varname> columns identify that table column.  The <varname>topology_id</varname> and <varname>layer_id</varname> columns form the layer primary key and are stored in every TopoGeometry value from the layer.  <type>SELECT</type> privilege on <varname>topology.layer</varname> is granted to <varname>PUBLIC</varname>.</para>
+				<para>The <varname>feature_type</varname> column records the geometry family of the layer: 1 for point or multipoint, 2 for line or multiline, 3 for polygon or multipolygon, and 4 for collection.  The <varname>level</varname> and <varname>child_id</varname> columns describe layer hierarchy.  A simple layer has <varname>level</varname> 0 and <varname>child_id</varname> <literal>NULL</literal>, and stores primitive node, edge, or face references in the topology <varname>relation</varname> table.  A hierarchical layer has <varname>level</varname> greater than 0 and a non-<literal>NULL</literal> <varname>child_id</varname>, and its <varname>relation</varname> rows reference <xref linkend="topogeometry"/> objects from the child layer in the same topology instead of referencing primitives directly.</para>
+				<informaltable tabstyle="styledtable">
+					<tgroup cols="3">
+						<thead>
+							<row>
+								<entry>Column</entry>
+								<entry>Type</entry>
+								<entry>Description</entry>
+							</row>
+						</thead>
+						<tbody>
+							<row>
+								<entry><varname>topology_id</varname></entry>
+								<entry><type>integer NOT NULL</type></entry>
+								<entry>Identifier of the topology in <xref linkend="topology_topology"/> (<type>FOREIGN KEY</type> referencing <varname>topology.topology(id)</varname>).</entry>
+							</row>
+							<row>
+								<entry><varname>layer_id</varname></entry>
+								<entry><type>integer NOT NULL</type></entry>
+								<entry>Identifier of the layer within the topology, allocated from the topology's <varname>layer_id_seq</varname> unless specified explicitly in <xref linkend="AddTopoGeometryColumn"/>.</entry>
+							</row>
+							<row>
+								<entry><varname>schema_name</varname></entry>
+								<entry><type>varchar NOT NULL</type></entry>
+								<entry>Name of the schema containing the registered feature table.</entry>
+							</row>
+							<row>
+								<entry><varname>table_name</varname></entry>
+								<entry><type>varchar NOT NULL</type></entry>
+								<entry>Name of the registered feature table.</entry>
+							</row>
+							<row>
+								<entry><varname>feature_column</varname></entry>
+								<entry><type>varchar NOT NULL</type></entry>
+								<entry>Name of the <xref linkend="topogeometry"/> column in that table.</entry>
+							</row>
+							<row>
+								<entry><varname>feature_type</varname></entry>
+								<entry><type>integer NOT NULL</type></entry>
+								<entry>Geometry family code: <literal>1</literal> (point/multipoint), <literal>2</literal> (line/multiline), <literal>3</literal> (polygon/multipolygon), or <literal>4</literal> (collection).</entry>
+							</row>
+							<row>
+								<entry><varname>level</varname></entry>
+								<entry><type>integer NOT NULL DEFAULT 0</type></entry>
+								<entry>Hierarchy level: <literal>0</literal> for simple layers built from primitives, or <varname>child.level + 1</varname> for hierarchical layers.</entry>
+							</row>
+							<row>
+								<entry><varname>child_id</varname></entry>
+								<entry><type>integer DEFAULT NULL</type></entry>
+								<entry>The <varname>layer_id</varname> of the child layer within the same topology for hierarchical layers, or <literal>NULL</literal> for simple layers.</entry>
+							</row>
+						</tbody>
+					</tgroup>
+				</informaltable>
+				<para>Constraints and triggers: <varname>layer_pkey</varname> (<type>PRIMARY KEY (topology_id, layer_id)</type>), <varname>layer_schema_name_table_name_feature_column_key</varname> (<type>UNIQUE (schema_name, table_name, feature_column)</type>), <varname>layer_topology_id_fkey</varname> (<type>FOREIGN KEY (topology_id) REFERENCES topology.topology(id)</type>), and the <type>BEFORE UPDATE OR DELETE</type> trigger <varname>layer_integrity_checks</varname> (<function>topology.LayerTrigger()</function>), which rejects direct updates and blocks deletion while any feature row or <varname>relation</varname> row still references the layer.</para>
+			  </refsection>
+			  <refsection>
+				<title>See Also</title>
+				<para><xref linkend="AddTopoGeometryColumn"/>, <xref linkend="DropTopoGeometryColumn"/>, <xref linkend="RenameTopoGeometryColumn"/>, <xref linkend="FindLayer"/>, <xref linkend="GetTopoGeomElements"/>, <xref linkend="topology_topology"/></para>
+			  </refsection>
+			</refentry>
+		</section>
+
 	<section xml:id="Topology_Domains">
         <title>Topology Domains</title><info>
             <abstract>
@@ -388,7 +527,8 @@ FROM generate_series(1, 4) As e CROSS JOIN generate_series(1, 3) As t;
                 <para>
 <xref linkend="topoelement"/>,
 <xref linkend="GetTopoGeomElementArray"/>,
-<xref linkend="TopoElementArray_Agg"/>
+<xref linkend="TopoElementArray_Agg"/>,
+<xref linkend="TopoElementArray_Constructor"/>
                 </para>
             </refsection>
 		</refentry>
@@ -442,6 +582,21 @@ FROM generate_series(1, 4) As e CROSS JOIN generate_series(1, 3) As t;
                         <paramdef><type>name </type>
                         <parameter>column_name</parameter></paramdef>
 
+                        <paramdef><type>varchar </type>
+                        <parameter>feature_type</parameter></paramdef>
+                    </funcprototype>
+                    <funcprototype>
+                        <funcdef>integer <function>AddTopoGeometryColumn</function></funcdef>
+
+                        <paramdef><type>name </type>
+                        <parameter>topology_name</parameter></paramdef>
+
+                        <paramdef><type>regclass </type>
+                        <parameter>tab</parameter></paramdef>
+
+                        <paramdef><type>name </type>
+                        <parameter>column_name</parameter></paramdef>
+
                         <paramdef><type>integer </type>
                         <parameter>layer_id</parameter></paramdef>
 
@@ -468,6 +623,7 @@ FROM generate_series(1, 4) As e CROSS JOIN generate_series(1, 3) As t;
 
                 <!-- use this format if new function -->
                 <para role="availability" conformance="1.1">Availability: 1.1</para>
+                <para role="changed" conformance="3.8.0">Changed: 3.8.0 This function accepts a <type>regclass</type> table argument without requiring schema and table names separately.</para>
 
 			</refsection>
 
@@ -482,6 +638,10 @@ SELECT topology.AddTopoGeometryColumn('ma_topo', 'ma', 'parcels', 'topo', 'POLYG
 CREATE SCHEMA ri;
 CREATE TABLE ri.roads(gid serial PRIMARY KEY, road_name text);
 SELECT topology.AddTopoGeometryColumn('ri_topo', 'ri', 'roads', 'topo', 'LINE');
+</programlisting>
+				<para>The table can also be passed as a <type>regclass</type> value. Hierarchical calls use the explicit layer-id signature; pass <literal>NULL</literal> when the next layer id should be assigned automatically.</para>
+<programlisting>SELECT topology.AddTopoGeometryColumn('ri_topo', 'ri.roads'::regclass, 'topo2', 'LINE');
+SELECT topology.AddTopoGeometryColumn('ri_topo', 'ri.roads'::regclass, 'topo3', NULL, 'COLLECTION', 1);
 </programlisting>
 			</refsection>
 
@@ -585,6 +745,52 @@ ensuring metadata information about it is updated accordingly.
 				<para><xref linkend="DropTopoGeometryColumn"/></para>
 			</refsection>
 		</refentry>
+		<refentry xml:id="UpdateTopologySRID">
+			<refnamediv>
+				<refname>UpdateTopologySRID</refname>
+				<refpurpose>Updates the SRID of a topology and its primitive geometry columns</refpurpose>
+			</refnamediv>
+
+			<refsynopsisdiv>
+				<funcsynopsis>
+					<funcprototype>
+						<funcdef>text <function>UpdateTopologySRID</function></funcdef>
+						<paramdef><type>name </type> <parameter>toponame</parameter></paramdef>
+						<paramdef><type>integer </type> <parameter>srid</parameter></paramdef>
+					</funcprototype>
+				</funcsynopsis>
+			</refsynopsisdiv>
+
+			<refsection>
+                <title>Description</title>
+
+                <para>
+Updates the spatial reference identifier recorded in <varname>topology.topology</varname> and relabels the geometry columns in the topology <varname>face</varname>, <varname>node</varname>, and <varname>edge_data</varname> primitive tables. Returns a status message. This changes the SRID metadata with <xref linkend="ST_SetSRID"/>; it does not transform coordinates.
+		</para>
+
+                <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+			</refsection>
+
+			<refsection>
+				<title>Examples</title>
+				<para>Relabel a topology from an unknown or incorrect SRID to WGS 84.</para>
+				<programlisting language="sql">SELECT topology.CreateTopology('ma_topo', 0) &gt; 0;
+SELECT topology.UpdateTopologySRID('ma_topo', 4326);
+SELECT topology.DropTopology('ma_topo');</programlisting>
+			</refsection>
+
+			<refsection>
+				<title>See Also</title>
+
+				<para>
+                    <xref linkend="CreateTopology"/>,
+                    <xref linkend="GetTopologySRID"/>,
+                    <xref linkend="ST_SetSRID"/>,
+                    <xref linkend="ST_Transform"/>,
+                    <xref linkend="UpdateGeometrySRID"/>
+                </para>
+			</refsection>
+		</refentry>
 		<refentry xml:id="RenameTopology">
 			<refnamediv>
 				<refname>RenameTopology</refname>
@@ -669,7 +875,73 @@ Rename a topology from <varname>topo_stage</varname> to <varname>topo_prod</varn
 			<!-- Optionally add a "See Also" section -->
 			<refsection>
 				<title>See Also</title>
-				<para><xref linkend="AddTopoGeometryColumn"/></para>
+				<para><xref linkend="AddTopoGeometryColumn"/>, <xref linkend="DropTopoGeometryTable"/></para>
+			</refsection>
+		</refentry>
+
+		<refentry xml:id="DropTopoGeometryTable">
+			<refnamediv>
+				<refname>DropTopoGeometryTable</refname>
+
+				<refpurpose>Drops a table and unregisters all associated topogeometry columns from topology.layer.</refpurpose>
+			</refnamediv>
+
+			<refsynopsisdiv>
+				<funcsynopsis>
+					<funcprototype>
+					<funcdef>text <function>DropTopoGeometryTable</function></funcdef>
+					<paramdef><type>varchar </type> <parameter>schema_name</parameter></paramdef>
+					<paramdef><type>varchar </type> <parameter>table_name</parameter></paramdef>
+					</funcprototype>
+
+					<funcprototype>
+					<funcdef>text <function>DropTopoGeometryTable</function></funcdef>
+					<paramdef><type>varchar </type> <parameter>table_name</parameter></paramdef>
+					</funcprototype>
+				</funcsynopsis>
+			</refsynopsisdiv>
+
+			<refsection>
+                <title>Description</title>
+
+                <para>Drops the table named <varname>table_name</varname> in schema <varname>schema_name</varname>, unregistering every associated topogeometry column from the <varname>topology.layer</varname> table and removing related records from the topology relation table.</para>
+
+                <para>If the schema is omitted, the current schema is used.</para>
+
+                <para>Partitioned tables are not supported, including partitioned roots without registered TopoGeometry columns. The function raises an error if another hierarchical layer refers to a layer registered on this table. To remove a registered TopoGeometry column while keeping its table, use <xref linkend="DropTopoGeometryColumn"/>.</para>
+
+                <!-- use this format if new function -->
+                <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+			</refsection>
+
+
+			<refsection>
+				<title>Examples</title>
+				<programlisting language="sql" role="requires-external-state">SELECT topology.CreateTopology('city_data');
+CREATE TABLE public.parcel_topo (id integer);
+SELECT topology.AddTopoGeometryColumn('city_data', 'public', 'parcel_topo', 'topo', 'POLYGON');
+SELECT topology.DropTopoGeometryTable('public', 'parcel_topo');</programlisting>
+				<screen> createtopology
+----------------
+              1
+(1 row)
+
+CREATE TABLE
+ addtopogeometrycolumn
+-----------------------
+                     1
+(1 row)
+
+    droptopogeometrytable
+-----------------------------
+ public.parcel_topo dropped.
+(1 row)</screen>
+			</refsection>
+
+			<!-- Optionally add a "See Also" section -->
+			<refsection>
+				<title>See Also</title>
+				<para><xref linkend="DropTopoGeometryColumn"/>, <xref linkend="AddTopoGeometryColumn"/></para>
 			</refsection>
 		</refentry>
 
@@ -845,6 +1117,45 @@ Layer 5, type Puntal (1), 1 topogeoms
  Deploy: features.big_signs.feature</screen>
 			</refsection>
 			<!-- Optionally add a "See Also" section -->
+		</refentry>
+
+		<refentry xml:id="DropOrphanedTopoGeometries">
+			<refnamediv>
+				<refname>DropOrphanedTopoGeometries</refname>
+
+				<refpurpose>Drops TopoGeometry relation rows no longer reachable from their layer tables.</refpurpose>
+			</refnamediv>
+
+			<refsynopsisdiv>
+				<funcsynopsis>
+					<funcprototype>
+					<funcdef>bigint <function>DropOrphanedTopoGeometries</function></funcdef>
+					<paramdef><type>text</type> <parameter>topology_name</parameter></paramdef>
+					</funcprototype>
+				</funcsynopsis>
+			</refsynopsisdiv>
+
+			<refsection>
+				<title>Description</title>
+
+				<para>Deletes rows from the topology <varname>relation</varname> table when their <varname>topogeo_id</varname> is not found in the registered TopoGeometry column for the layer. Such orphaned rows can be left behind by direct <command>DELETE</command> or <command>UPDATE</command> operations on the layer table.</para>
+				<para>Hierarchical layers are processed from top to bottom so orphaned parent and child TopoGeometries are cleaned in a single call, while child TopoGeometries still referenced by an existing parent layer row in <varname>relation</varname> are preserved.</para>
+				<para>The return value is the number of distinct TopoGeometry objects dropped. Layers with missing, detached, or otherwise invalid layer tables are skipped.</para>
+				<note><para>This function requires <literal>READ COMMITTED</literal> transaction isolation and acquires <literal>SHARE</literal> locks on deployed layer tables and a <literal>SHARE ROW EXCLUSIVE</literal> lock on <varname>&lt;topology&gt;.relation</varname>, blocking concurrent writes to those layer tables and <varname>&lt;topology&gt;.relation</varname> until transaction end.</para></note>
+
+				<para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+			</refsection>
+
+			<refsection>
+				<title>Examples</title>
+				<programlisting>DELETE FROM features.traffic_signs WHERE feature_name = 'S1';
+SELECT topology.DropOrphanedTopoGeometries('city_data');</programlisting>
+			</refsection>
+
+			<refsection>
+				<title>See Also</title>
+				<para><xref linkend="TopologySummary"/>, <xref linkend="clearTopoGeom"/>, <xref linkend="TP_RemoveUnusedPrimitives"/></para>
+			</refsection>
 		</refentry>
 
 		<refentry xml:id="ValidateTopology">
@@ -1120,7 +1431,49 @@ face without edges |   1 |
 			<!-- Optionally add a "See Also" section -->
 			<refsection>
 				<title>See Also</title>
-				<para><xref linkend="validatetopology_returntype"/></para>
+				<para><xref linkend="ST_ValidateTopoGeo"/>, <xref linkend="validatetopology_returntype"/></para>
+			</refsection>
+		</refentry>
+
+		<refentry xml:id="ST_ValidateTopoGeo">
+			<refnamediv>
+				<refname>ST_ValidateTopoGeo</refname>
+
+				<refpurpose>Returns a set of validatetopology_returntype objects detailing issues with topology.</refpurpose>
+			</refnamediv>
+
+			<refsynopsisdiv>
+				<funcsynopsis>
+					<funcprototype>
+					<funcdef>setof validatetopology_returntype <function>ST_ValidateTopoGeo</function></funcdef>
+					<paramdef><type>varchar </type> <parameter>toponame</parameter></paramdef>
+					<paramdef choice="opt"><type>geometry</type> <parameter>bbox</parameter></paramdef>
+					</funcprototype>
+				</funcsynopsis>
+			</refsynopsisdiv>
+
+			<refsection>
+				<title>Description</title>
+
+				<para>Provides the SQL/MM entrypoint name (ISO/IEC 13249-3 Clause 11.3.19) as a wrapper delegating to <xref linkend="ValidateTopology"/>, optionally limiting the check to the area specified by the <varname>bbox</varname> parameter.</para>
+
+				<para>It returns the same checks and results as <xref linkend="ValidateTopology"/> (for example, returning zero rows on an empty topology rather than raising an empty-topology exception).</para>
+
+				<para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+			</refsection>
+
+			<refsection>
+				<title>Examples</title>
+				<programlisting>SELECT * FROM topology.ST_ValidateTopoGeo('ma_topo');</programlisting>
+<screen>      error        | id1 | id2
+-------------------+-----+-----
+face without edges |   1 |
+</screen>
+			</refsection>
+
+			<refsection>
+				<title>See Also</title>
+				<para><xref linkend="ValidateTopology"/>, <xref linkend="validatetopology_returntype"/></para>
 			</refsection>
 		</refentry>
 
@@ -1500,18 +1853,55 @@ are up-to-date.
 </para>
 
 <para>
-PostGIS Topology population and editing functions do not automatically
-update the statistics because a updating stats after each and every
-change in a topology would be overkill, so it is the caller's duty
-to take care of that.
+PostGIS Topology editing and incremental loading functions (such as
+<xref linkend="toTopoGeom"/>) do not automatically update the statistics
+because updating stats after each and every change in a topology would
+be overkill, so it is the caller's duty to take care of that.  The bulk
+<xref linkend="ST_CreateTopoGeo"/> constructor runs
+<command>ANALYZE</command> on the <literal>edge_data</literal>,
+<literal>node</literal>, and <literal>face</literal> primitive tables
+after populating a topology when the calling role has privilege to
+<command>ANALYZE</command> those tables (table owner, database owner,
+a role with <literal>MAINTAIN</literal> privilege on PostgreSQL 17+, or
+superuser); if the
+caller has write privileges without <command>ANALYZE</command> privileges,
+PostgreSQL skips <command>ANALYZE</command> with warnings while still
+completing the load.
+</para>
+
+<para>
+When loading or heavily editing a large topology, prefer working in
+shorter transactions or batches rather than one long transaction. After
+each batch commits, run <command>VACUUM ANALYZE</command> on the edited
+topology tables, or at least on the <varname>node</varname>,
+<varname>edge_data</varname>, <varname>face</varname>, and
+<varname>relation</varname> base tables of the topology schema (note
+that <varname>edge</varname> is a view over <varname>edge_data</varname>
+and cannot be vacuumed). This lets PostgreSQL remove dead tuples, clean
+up indexes to prevent index bloat, and refresh planner statistics for
+the next batch of topology operations.
 </para>
 
 <note>
 <para>
-That the statistics updated by autovacuum
-will NOT be visible to transactions which started before autovacuum
-process completed, so long-running transactions will need to run
-ANALYZE themselves, to use updated statistics.
+If a loader must keep a transaction open, do not run
+<command>VACUUM</command> inside that transaction block; PostgreSQL
+will reject it. You can still run <command>ANALYZE</command> on the
+edited topology tables inside the transaction to refresh planner
+statistics, including your uncommitted edits, for later statements in
+the same transaction. Autovacuum or <command>ANALYZE</command> run by
+another session cannot see uncommitted changes made inside an open
+transaction under any isolation level (<literal>READ COMMITTED</literal>,
+<literal>REPEATABLE READ</literal>, or <literal>SERIALIZABLE</literal>).
+In addition, while an open transaction holds a snapshot (for the
+duration of a statement under <literal>READ COMMITTED</literal>, or for
+the entire transaction under <literal>REPEATABLE READ</literal> or
+<literal>SERIALIZABLE</literal>), <command>VACUUM</command> and
+autovacuum cannot reclaim tuples that became dead after that snapshot
+started, and <literal>REPEATABLE READ</literal> or
+<literal>SERIALIZABLE</literal> transactions will not see concurrent
+data changes committed by other sessions (or updates queried from
+<varname>pg_stats</varname>) until a new transaction starts.
 </para>
 </note>
 
@@ -1621,7 +2011,7 @@ ROLLBACK;</programlisting>
 		<refentry xml:id="CopyTopology">
 			<refnamediv>
 				<refname>CopyTopology</refname>
-				<refpurpose>Makes a copy of a topology (nodes, edges, faces, layers and TopoGeometries) into a new schema</refpurpose>
+				<refpurpose>Makes a copy of a topology into a new schema, optionally without layers and TopoGeometries</refpurpose>
 			</refnamediv>
 
 			<refsynopsisdiv>
@@ -1630,6 +2020,7 @@ ROLLBACK;</programlisting>
 						<funcdef>integer <function>CopyTopology</function></funcdef>
 						<paramdef><type>varchar </type> <parameter>existing_topology_name</parameter></paramdef>
 						<paramdef><type>varchar </type> <parameter>new_name</parameter></paramdef>
+						<paramdef choice="opt"><type>boolean </type> <parameter>copy_layers=true</parameter></paramdef>
 					</funcprototype>
 				</funcsynopsis>
 			</refsynopsisdiv>
@@ -1640,7 +2031,7 @@ ROLLBACK;</programlisting>
                 <para>
 Creates a new topology with name <varname>new_name</varname>, with SRID and precision copied from <varname>existing_topology_name</varname>
 The nodes, edges and faces in <varname>existing_topology_name</varname> are copied into the new topology,
-as well as Layers and their associated TopoGeometries.
+as well as Layers and their associated TopoGeometries, unless <varname>copy_layers</varname> is false.
 		</para>
 
                 <note><para>
@@ -1650,6 +2041,7 @@ This is because the TopoGeometry objects exist only as a definition and are not 
 
                 <!-- use this format if new function -->
                 <para role="availability" conformance="2.0.0">Availability: 2.0.0</para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 added the optional <varname>copy_layers</varname> argument.</para>
 			</refsection>
 
 
@@ -1659,6 +2051,10 @@ This is because the TopoGeometry objects exist only as a definition and are not 
 Make a backup of a topology called <varname>ma_topo</varname>.
 				</para>
 				<programlisting>SELECT topology.CopyTopology('ma_topo', 'ma_topo_backup');</programlisting>
+				<para>
+Copy only the topology primitives, leaving layer metadata and TopoGeometry definitions out of the new topology.
+				</para>
+				<programlisting>SELECT topology.CopyTopology('ma_topo', 'ma_topo_primitives', false);</programlisting>
 
 			</refsection>
 
@@ -1743,8 +2139,20 @@ Adds a collection of geometries to a given empty topology and returns a message 
 Adds a collection of geometries to a given empty topology and returns a message detailing success.
                 </para>
 
-				<para>The input is loaded as nodes, edges and faces. To associate
-                existing primitives with a feature row, register its layer with
+				<para>The input is loaded as nodes, edges and faces, and
+                <command>ANALYZE</command> is run on the
+                <literal>edge_data</literal>, <literal>node</literal>, and
+                <literal>face</literal> primitive tables when the calling role
+                has privilege to <command>ANALYZE</command> those tables (table
+                owner, database owner, a role with <literal>MAINTAIN</literal>
+                privilege on PostgreSQL 17+, or superuser); if the caller has
+                write privileges without
+                <command>ANALYZE</command> privileges, PostgreSQL skips
+                <command>ANALYZE</command> with warnings while still completing
+                the load. Incremental loading paths such as
+                <xref linkend="toTopoGeom"/> do not automatically run
+                <command>ANALYZE</command>. To associate existing primitives with
+                a feature row, register its layer with
                 <xref linkend="AddTopoGeometryColumn"/> and use
                 <xref linkend="CreateTopoGeom"/> to create the feature's
                 <varname>TopoGeometry</varname>. Use <xref linkend="toTopoGeom"/>
@@ -1753,6 +2161,7 @@ Adds a collection of geometries to a given empty topology and returns a message 
 
                 <!-- use this format if new function -->
                 <para role="availability" conformance="2.0">Availability: 2.0 </para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 runs <command>ANALYZE</command> on the populated primitive tables when the calling role has <command>ANALYZE</command> privilege.</para>
 	<para>&sqlmm_compliant; SQL-MM: Topo-Geo and Topo-Net 3: Routine Details -- X.3.18</para>
 			</refsection>
 
@@ -1844,6 +2253,12 @@ Adds a point to an existing topology using a tolerance and possibly splitting an
 						<paramdef><type>geometry </type> <parameter>apoint</parameter></paramdef>
 						<paramdef choice="opt"><type>float8 </type> <parameter>tolerance</parameter></paramdef>
 					</funcprototype>
+					<funcprototype>
+						<funcdef>bigint <function>TopoGeo_AddPoint</function></funcdef>
+						<paramdef><type>topology.topology </type> <parameter>atopology</parameter></paramdef>
+						<paramdef><type>geometry </type> <parameter>apoint</parameter></paramdef>
+						<paramdef choice="opt"><type>float8 </type> <parameter>tolerance</parameter></paramdef>
+					</funcprototype>
 				</funcsynopsis>
 			</refsynopsisdiv>
 
@@ -1855,9 +2270,14 @@ Adds a point to an existing topology and returns its identifier.
 The given point will snap to existing nodes or edges within given tolerance.
 An existing edge may be split by the snapped point.
                 </para>
+                <para>
+The input point SRID must match the SRID of the topology.
+                </para>
 
                 <!-- use this format if new function -->
                 <para role="availability" conformance="2.0.0">Availability: 2.0.0</para>
+                <para role="changed" conformance="3.8.0">Changed: 3.8.0 requires the input point SRID to match the topology SRID.</para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 added support for passing a topology record.</para>
 			</refsection>
 
 			<refsection>
@@ -1918,6 +2338,15 @@ Adds a linestring to an existing topology using a tolerance and possibly splitti
 						<paramdef><type>geometry </type> <parameter>aline</parameter></paramdef>
 						<paramdef choice="opt"><type>float8 </type> <parameter>tolerance</parameter></paramdef>
 						<paramdef choice="opt"><type>int </type> <parameter>max_edges</parameter></paramdef>
+						<paramdef choice="opt"><type>boolean </type> <parameter>snap_edges</parameter></paramdef>
+					</funcprototype>
+					<funcprototype>
+						<funcdef>SETOF bigint <function>TopoGeo_AddLineString</function></funcdef>
+						<paramdef><type>topology.topology </type> <parameter>atopology</parameter></paramdef>
+						<paramdef><type>geometry </type> <parameter>aline</parameter></paramdef>
+						<paramdef choice="opt"><type>float8 </type> <parameter>tolerance</parameter></paramdef>
+						<paramdef choice="opt"><type>int </type> <parameter>max_edges</parameter></paramdef>
+						<paramdef choice="opt"><type>boolean </type> <parameter>snap_edges</parameter></paramdef>
 					</funcprototype>
 				</funcsynopsis>
 			</refsynopsisdiv>
@@ -1940,11 +2369,20 @@ The returned edge identifiers may be either existing edges or newly
 created edges as needed to fully represent the input line as closely
 as possible.
                 </para>
+                <para>
+The input line SRID must match the SRID of the topology.
+                </para>
 
 <para>
 The number of newly created edges (either covering space previously
 uncovered or resulting from split of existing edges) may be limited
 by the <varname>max_edges</varname> parameter.
+                </para>
+
+                <para>
+The <varname>snap_edges</varname> parameter may be set to true to
+snap existing edges to vertices of the input line before adding the
+line, provided the snap does not violate topology invariants.
                 </para>
 
                 <note><para>
@@ -1965,6 +2403,9 @@ up to caller, see <xref linkend="Topology_StatsManagement"/>.
                 <para role="availability" conformance="2.0.0">Availability: 2.0.0</para>
                 <para role="enhanced" conformance="3.2.0">Enhanced: 3.2.0 added support for returning signed identifier.</para>
                 <para role="enhanced" conformance="3.7.0">Enhanced: 3.7.0 added support for limiting the number of new edges created in the topology.</para>
+                <para role="changed" conformance="3.8.0">Changed: 3.8.0 requires the input line SRID to match the topology SRID.</para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 added support for snapping existing edges to input line vertices via <varname>snap_edges</varname>.</para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 added support for passing a topology record.</para>
 			</refsection>
 
 
@@ -1972,10 +2413,131 @@ up to caller, see <xref linkend="Topology_StatsManagement"/>.
 			<refsection>
 				<title>See Also</title>
 				<para>
+<xref linkend="TopoGeo_AddLineStringDetails"/>,
 <xref linkend="TopoGeo_AddPoint"/>,
 <xref linkend="TopoGeo_AddPolygon"/>,
 <xref linkend="TopoGeo_LoadGeometry"/>,
 <xref linkend="AddEdge"/>,
+<xref linkend="CreateTopology"/>
+				</para>
+			</refsection>
+		</refentry>
+
+		<refentry xml:id="TopoGeo_AddLineStringDetails">
+			<refnamediv>
+				<refname>TopoGeo_AddLineStringDetails</refname>
+
+				<refpurpose>
+Adds a linestring to an existing topology and reports inserted line edges
+and side-effect splits of pre-existing edges.
+				</refpurpose>
+			</refnamediv>
+
+			<refsynopsisdiv>
+				<funcsynopsis>
+					<funcprototype>
+						<funcdef>TABLE(event text, old_edge bigint, edge bigint,
+							signed_edge bigint) <function>TopoGeo_AddLineStringDetails</function></funcdef>
+						<paramdef><type>varchar </type> <parameter>atopology</parameter></paramdef>
+						<paramdef><type>geometry </type> <parameter>aline</parameter></paramdef>
+						<paramdef choice="opt"><type>float8 </type> <parameter>tolerance</parameter></paramdef>
+						<paramdef choice="opt"><type>int </type> <parameter>max_edges</parameter></paramdef>
+					</funcprototype>
+					<funcprototype>
+						<funcdef>TABLE(event text, old_edge bigint, edge bigint,
+							signed_edge bigint) <function>TopoGeo_AddLineStringDetails</function></funcdef>
+						<paramdef><type>topology.topology </type> <parameter>atopology</parameter></paramdef>
+						<paramdef><type>geometry </type> <parameter>aline</parameter></paramdef>
+						<paramdef choice="opt"><type>float8 </type> <parameter>tolerance</parameter></paramdef>
+						<paramdef choice="opt"><type>int </type> <parameter>max_edges</parameter></paramdef>
+						<paramdef choice="opt"><type>boolean </type> <parameter>snap_edges</parameter></paramdef>
+					</funcprototype>
+				</funcsynopsis>
+			</refsynopsisdiv>
+
+			<refsection>
+				<title>Description</title>
+
+				<para>
+Adds a linestring to an existing topology using the same snapping and edge-limit
+rules as <xref linkend="TopoGeo_AddLineString"/>, and returns detail rows
+describing the affected edges. Rows with <varname>event</varname> set to
+<varname>input</varname> return the signed edges produced by
+<xref linkend="TopoGeo_AddLineString"/> in the same order
+<xref linkend="TopoGeo_AddLineString"/> returns them (not guaranteed to follow
+input traversal order, e.g. on self-retracing or GEOS-noded lines, where folded
+overlapping segments may appear once or reordered), with
+<varname>edge</varname> set to the positive edge identifier,
+<varname>signed_edge</varname> set to the signed edge identifier, and
+<varname>old_edge</varname> set to <varname>NULL</varname>. Rows with
+<varname>event</varname> set to <varname>split</varname> describe pieces of a
+pre-existing edge that was split as a side effect, ordered by
+(<varname>old_edge</varname>, <varname>edge</varname>);
+<varname>old_edge</varname> contains the edge identifier before the call,
+<varname>edge</varname> contains one of the edge identifiers covering that
+former edge after the call, and <varname>signed_edge</varname> is
+<varname>NULL</varname>.
+				</para>
+
+				<para>
+The optional <varname>tolerance</varname> and <varname>max_edges</varname>
+parameters behave identically to <xref linkend="TopoGeo_AddLineString"/>.
+The <type>topology.topology</type> record overload also accepts the optional
+<varname>snap_edges</varname> parameter matching
+<xref linkend="TopoGeo_AddLineString"/>.
+This function is useful when loading multiple source datasets into one topology
+and keeping a source-to-edge mapping after later inserts split edges loaded
+from earlier sources.
+				</para>
+
+				<para>
+Before returning rows, <function>TopoGeo_AddLineStringDetails</function> checks
+that every reported edge still exists. If a trigger removed one of those edges
+(for example via <xref linkend="TP_RemoveUnusedPrimitives"/> or direct SQL
+deletes), the call raises an error identifying it. Re-entrant edits to the same
+topology through C-backed topology editing callbacks during the call are
+rejected; trigger modifications to other topologies are ignored by the split
+tracker.
+				</para>
+
+				<para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+			</refsection>
+
+			<refsection>
+				<title>Examples</title>
+				<para>Add an initial edge and then cross it with a second line,
+				returning both the new line edges and the split pieces of the
+				pre-existing edge.</para>
+<programlisting language="sql">BEGIN;
+DO $$ BEGIN PERFORM topology.CreateTopology('details_demo'); END $$;
+SELECT * FROM topology.TopoGeo_AddLineStringDetails(
+  'details_demo', 'LINESTRING(0 0,10 0)'::geometry
+);
+SELECT * FROM topology.TopoGeo_AddLineStringDetails(
+  'details_demo', 'LINESTRING(5 -5,5 5)'::geometry
+);
+DO $$ BEGIN PERFORM topology.DropTopology('details_demo'); END $$;
+ROLLBACK;</programlisting>
+<screen> event | old_edge | edge | signed_edge
+-------+----------+------+-------------
+ input |          |    1 |           1
+(1 row)
+
+ event | old_edge | edge | signed_edge
+-------+----------+------+-------------
+ input |          |    3 |           3
+ input |          |    4 |           4
+ split |        1 |    1 |
+ split |        1 |    2 |
+(4 rows)</screen>
+			</refsection>
+
+			<refsection>
+				<title>See Also</title>
+				<para>
+<xref linkend="TopoGeo_AddLineString"/>,
+<xref linkend="TopoGeo_AddPoint"/>,
+<xref linkend="TopoGeo_AddPolygon"/>,
 <xref linkend="CreateTopology"/>
 				</para>
 			</refsection>
@@ -1996,6 +2558,12 @@ up to caller, see <xref linkend="Topology_StatsManagement"/>.
 						<paramdef><type>geometry </type> <parameter>apoly</parameter></paramdef>
 						<paramdef choice="opt"><type>float8 </type> <parameter>tolerance</parameter></paramdef>
 					</funcprototype>
+					<funcprototype>
+						<funcdef>SETOF bigint <function>TopoGeo_AddPolygon</function></funcdef>
+						<paramdef><type>topology.topology </type> <parameter>atopology</parameter></paramdef>
+						<paramdef><type>geometry </type> <parameter>apoly</parameter></paramdef>
+						<paramdef choice="opt"><type>float8 </type> <parameter>tolerance</parameter></paramdef>
+					</funcprototype>
 				</funcsynopsis>
 			</refsynopsisdiv>
 
@@ -2007,6 +2575,9 @@ Adds a polygon to an existing topology and returns a set of face identifiers for
 The boundary of the given polygon will snap to existing nodes or edges within given tolerance.
 Existing edges and faces may be split by the boundary of the new polygon.
                 </para>
+                <para>
+The input polygon SRID must match the SRID of the topology.
+                </para>
 
                 <note><para>
 Updating statistics about topologies being loaded via this function is
@@ -2015,6 +2586,8 @@ up to caller, see <xref linkend="Topology_StatsManagement"/>.
 
                 <!-- use this format if new function -->
                 <para role="availability" conformance="2.0.0">Availability: 2.0.0</para>
+                <para role="changed" conformance="3.8.0">Changed: 3.8.0 requires the input polygon SRID to match the topology SRID.</para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 added support for passing a topology record.</para>
 			</refsection>
 
 
@@ -2046,6 +2619,12 @@ up to caller, see <xref linkend="Topology_StatsManagement"/>.
 						<paramdef><type>geometry </type> <parameter>ageom</parameter></paramdef>
 						<paramdef choice="opt"><type>float8 </type> <parameter>tolerance</parameter></paramdef>
 					</funcprototype>
+					<funcprototype>
+						<funcdef>void <function>TopoGeo_LoadGeometry</function></funcdef>
+						<paramdef><type>topology.topology </type> <parameter>atopology</parameter></paramdef>
+						<paramdef><type>geometry </type> <parameter>ageom</parameter></paramdef>
+						<paramdef choice="opt"><type>float8 </type> <parameter>tolerance</parameter></paramdef>
+					</funcprototype>
 				</funcsynopsis>
 			</refsynopsisdiv>
 
@@ -2057,6 +2636,9 @@ Loads a geometry into an existing topology.
 The given geometry will snap to existing nodes or edges within given tolerance.
 Existing edges and faces may be split as a consequence of the load.
                 </para>
+                <para>
+The input geometry SRID must match the SRID of the topology.
+                </para>
 
                 <note><para>
 Updating statistics about topologies being loaded via this function is
@@ -2065,6 +2647,8 @@ up to caller, see <xref linkend="Topology_StatsManagement"/>.
 
                 <!-- use this format if new function -->
                 <para role="availability" conformance="3.5.0">Availability: 3.5.0</para>
+                <para role="changed" conformance="3.8.0">Changed: 3.8.0 requires the input geometry SRID to match the topology SRID.</para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 added support for passing a topology record.</para>
 			</refsection>
 
 
@@ -2788,7 +3372,7 @@ Returns the id of the new node created that joins the new edges.
 Updates all existing joined edges and relationships accordingly.
 		</para>
 
-                <para>If the spatial reference system (srid) of the point geometry is not the same as the topology, the <varname>apoint</varname> is not a point geometry, the point is null, the point already exists as a node, the edge does not correspond to an existing edge or the point is not within the edge then an exception is thrown.</para>
+                <para>If the spatial reference system (srid) of the point geometry is not the same as the topology, the <varname>apoint</varname> is not a point geometry, the point is null, the point already exists as a node, the edge does not correspond to an existing edge or the point is not within the edge then an exception is thrown. If the topology has a non-zero precision, a point within that tolerance of the edge is snapped onto the edge before splitting, without moving the edge.</para>
 
 
 				<para>To load a nearby point feature into a registered layer, use
@@ -2798,6 +3382,7 @@ Updates all existing joined edges and relationships accordingly.
 
                 <!-- use this format if new function -->
                 <para role="availability" conformance="1.1">Availability: 1.1 </para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 support for splitting with a point within the topology precision of the edge.</para>
 	<para>&sqlmm_compliant; SQL-MM: Topo-Net Routines:  X.3.8</para>
 			</refsection>
 
@@ -2810,6 +3395,22 @@ Updates all existing joined edges and relationships accordingly.
 				<para>Split the new edge.</para>
 <programlisting>SELECT topology.ST_NewEdgesSplit('ma_topo', 2, ST_GeomFromText('POINT(227578.5 893913.5)', 26986)) AS newnodeid;</programlisting>
 <screen>6</screen>
+				<para>With a topology precision of 0.5, a nearby point is snapped onto the edge before splitting.</para>
+<programlisting>SELECT 'created' FROM (SELECT topology.CreateTopology('snap_topo', 26986, 0.5)) AS t;</programlisting>
+<screen>created</screen>
+<programlisting>SELECT topology.ST_AddIsoNode('snap_topo', 0, 'SRID=26986;POINT(227575.8 893917.2)'::geometry) AS nodeid;</programlisting>
+<screen>1</screen>
+<programlisting>SELECT topology.ST_AddIsoNode('snap_topo', 0, 'SRID=26986;POINT(227591.9 893900.4)'::geometry) AS nodeid;</programlisting>
+<screen>2</screen>
+<programlisting>SELECT topology.ST_AddIsoEdge('snap_topo', 1, 2, 'SRID=26986;LINESTRING(227575.8 893917.2,227591.9 893900.4)'::geometry) AS edgeid;</programlisting>
+<screen>1</screen>
+<programlisting>SELECT topology.ST_NewEdgesSplit('snap_topo', 1, 'SRID=26986;POINT(227578.909683258 893913.955113122)'::geometry) AS nodeid;</programlisting>
+<screen>3</screen>
+<programlisting>SELECT ST_AsText(ST_SnapToGrid(geom, 0.001)) FROM snap_topo.edge ORDER BY edge_id;</programlisting>
+<screen>LINESTRING(227575.8 893917.2,227578.91 893913.955)
+LINESTRING(227578.91 893913.955,227591.9 893900.4)</screen>
+				<programlisting>SELECT topology.DropTopology('snap_topo');</programlisting>
+				<screen>Topology 'snap_topo' dropped</screen>
 			</refsection>
 
 			<!-- Optionally add a "See Also" section -->
@@ -3270,9 +3871,11 @@ FROM ST_GeomFromEWKT('SRID=26986;POINT(227591.9 893900.4)') As geom;</programlis
 			<refsynopsisdiv>
 				<funcsynopsis>
 					<funcprototype>
-					<funcdef>getfaceedges_returntype <function>ST_GetFaceEdges</function></funcdef>
-					<paramdef><type>varchar </type> <parameter>atopology</parameter></paramdef>
-					<paramdef><type>bigint </type> <parameter>aface</parameter></paramdef>
+						<funcdef>setof record <function>ST_GetFaceEdges</function></funcdef>
+						<paramdef><type>varchar </type> <parameter>atopology</parameter></paramdef>
+						<paramdef><type>bigint </type> <parameter>aface</parameter></paramdef>
+						<paramdef><type>integer </type> <parameter>OUT sequence</parameter></paramdef>
+						<paramdef><type>bigint </type> <parameter>OUT edge</parameter></paramdef>
 					</funcprototype>
 				</funcsynopsis>
 			</refsynopsisdiv>
@@ -3288,7 +3891,8 @@ Order of edges follows a left-hand-rule (bound face is on the left of each direc
 		</para>
 
                 <!-- use this format if new function -->
-                <para role="availability" conformance="2.0">Availability: 2.0 </para>
+                <para role="availability" conformance="2.0">Availability: 2.0</para>
+                <para role="changed" conformance="3.8.0">Changed: 3.8.0 returns TABLE(sequence integer, edge bigint) instead of getfaceedges_returntype.</para>
 	<para>&sqlmm_compliant; SQL-MM 3 Topo-Geo and Topo-Net 3: Routine Details: X.3.5</para>
 			</refsection>
 
@@ -3347,6 +3951,8 @@ FROM topology.ST_GetFaceEdges('tt', 1) As t(seq, edge)
 
                 <para>Returns the polygon in the given topology with the specified face id. Builds the polygon from the edges making up the face.</para>
 
+                <para>Face boundary rings are assembled by following the topology next-edge links. Face labels are used to find a seed edge for each ring, so stale face labels do not determine the returned boundary.</para>
+
                 <para>To associate existing faces with a row in a feature table,
                 register the feature column with <xref linkend="AddTopoGeometryColumn"/>
                 and use the face identifiers to build the feature with
@@ -3362,7 +3968,7 @@ FROM topology.ST_GetFaceEdges('tt', 1) As t(seq, edge)
 			<refsection>
 				<title>Examples</title>
 				<para>This query returns the WKT of the polygon added with <xref linkend="AddFace"/>.</para>
-				<programlisting>SELECT topology.ST_GetFaceGeometry('ma_topo', 1) AS facegeomwkt;</programlisting>
+				<programlisting>SELECT ST_AsText(topology.ST_GetFaceGeometry('ma_topo', 1)) AS facegeomwkt;</programlisting>
 <screen role="visual-primary text-primary">POLYGON((234776.9 899563.7,234896.5 899456.7,234914 899436.4,234946.6 899356.9,
 234872.5 899328.7,234891 899285.4,234992.5 899145,234890.6 899069,
 234755.2 899255.4,234612.7 899379.4,234776.9 899563.7))</screen>
@@ -3371,7 +3977,56 @@ FROM topology.ST_GetFaceEdges('tt', 1) As t(seq, edge)
 			<!-- Optionally add a "See Also" section -->
 			<refsection>
 				<title>See Also</title>
-				<para><xref linkend="AddFace"/></para>
+				<para>
+<xref linkend="AddFace"/>,
+<xref linkend="PointOnFace"/>
+				</para>
+			</refsection>
+		</refentry>
+
+		<refentry xml:id="PointOnFace">
+			<refnamediv>
+				<refname>PointOnFace</refname>
+
+				<refpurpose>Returns a point found on the interior of the given topology face.</refpurpose>
+			</refnamediv>
+
+			<refsynopsisdiv>
+				<funcsynopsis>
+					<funcprototype>
+					<funcdef>geometry <function>PointOnFace</function></funcdef>
+					<paramdef><type>varchar </type> <parameter>atopology</parameter></paramdef>
+					<paramdef><type>bigint </type> <parameter>aface</parameter></paramdef>
+					</funcprototype>
+				</funcsynopsis>
+			</refsynopsisdiv>
+
+			<refsection>
+                <title>Description</title>
+
+                <para>
+Returns a point found on the interior of the given topology face.
+The function is equivalent to calling <xref linkend="ST_PointOnSurface"/>
+on the face geometry, but computes the point directly from the topology face.
+		</para>
+
+                <para>
+For example, this returns a point in the interior of face 1 in the
+<varname>city_data</varname> topology:
+</para>
+<programlisting>SELECT ST_AsText(topology.PointOnFace('city_data', 1));</programlisting>
+<screen>POINT(12 31)</screen>
+
+                <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+			</refsection>
+
+			<refsection>
+				<title>See Also</title>
+				<para>
+<xref linkend="ST_GetFaceGeometry"/>,
+<xref linkend="GetFaceContainingPoint"/>,
+<xref linkend="ST_PointOnSurface"/>
+				</para>
 			</refsection>
 		</refentry>
 
@@ -3388,10 +4043,12 @@ a given edge side.
 			<refsynopsisdiv>
 				<funcsynopsis>
 					<funcprototype>
-					<funcdef>getfaceedges_returntype <function>GetRingEdges</function></funcdef>
-					<paramdef><type>varchar </type> <parameter>atopology</parameter></paramdef>
-					<paramdef><type>bigint </type> <parameter>aring</parameter></paramdef>
-					<paramdef choice="opt"><type>integer </type> <parameter>max_edges=null</parameter></paramdef>
+						<funcdef>setof record <function>GetRingEdges</function></funcdef>
+						<paramdef><type>varchar </type> <parameter>atopology</parameter></paramdef>
+						<paramdef><type>bigint </type> <parameter>aring</parameter></paramdef>
+						<paramdef choice="opt"><type>integer </type> <parameter>max_edges=null</parameter></paramdef>
+						<paramdef><type>integer </type> <parameter>OUT sequence</parameter></paramdef>
+						<paramdef><type>bigint </type> <parameter>OUT edge</parameter></paramdef>
 					</funcprototype>
 				</funcsynopsis>
 			</refsynopsisdiv>
@@ -3424,7 +4081,8 @@ This function uses edge ring linking metadata.
     </para></note>
 
                 <!-- use this format if new function -->
-                <para role="availability" conformance="2.0.0">Availability: 2.0.0 </para>
+                <para role="availability" conformance="2.0.0">Availability: 2.0.0</para>
+                <para role="changed" conformance="3.8.0">Changed: 3.8.0 returns TABLE(sequence integer, edge bigint) instead of getfaceedges_returntype.</para>
 			</refsection>
 
 
@@ -3434,7 +4092,6 @@ This function uses edge ring linking metadata.
 				<para>
 <xref linkend="ST_GetFaceEdges"/>,
 <xref linkend="GetNodeEdges"/>
-<xref linkend="getfaceedges_returntype"/>
 				</para>
 			</refsection>
 		</refentry>
@@ -3451,9 +4108,11 @@ Returns an ordered set of edges incident to the given node.
 			<refsynopsisdiv>
 				<funcsynopsis>
 					<funcprototype>
-					<funcdef>getfaceedges_returntype <function>GetNodeEdges</function></funcdef>
-					<paramdef><type>varchar </type> <parameter>atopology</parameter></paramdef>
-					<paramdef><type>bigint </type> <parameter>anode</parameter></paramdef>
+						<funcdef>setof record <function>GetNodeEdges</function></funcdef>
+						<paramdef><type>varchar </type> <parameter>atopology</parameter></paramdef>
+						<paramdef><type>bigint </type> <parameter>anode</parameter></paramdef>
+						<paramdef><type>integer </type> <parameter>OUT sequence</parameter></paramdef>
+						<paramdef><type>bigint </type> <parameter>OUT edge</parameter></paramdef>
 					</funcprototype>
 				</funcsynopsis>
 			</refsynopsisdiv>
@@ -3479,14 +4138,82 @@ and is thus usable to build edge ring linking.
             </note>
 
                 <!-- use this format if new function -->
-                <para role="availability" conformance="2.0">Availability: 2.0 </para>
+                <para role="availability" conformance="2.0">Availability: 2.0</para>
+                <para role="changed" conformance="3.8.0">Changed: 3.8.0 returns TABLE(sequence integer, edge bigint) instead of getfaceedges_returntype.</para>
 			</refsection>
 
 			<!-- Optionally add a "See Also" section -->
 			<refsection>
 				<title>See Also</title>
 				<para>
-<xref linkend="getfaceedges_returntype"/>,
+					<xref linkend="GetNodeEdgesWithAzimuth"/>,
+					<xref linkend="GetRingEdges"/>,
+					<xref linkend="ST_Azimuth"/>
+				</para>
+			</refsection>
+		</refentry>
+
+		<refentry xml:id="GetNodeEdgesWithAzimuth">
+			<refnamediv>
+				<refname>GetNodeEdgesWithAzimuth</refname>
+
+				<refpurpose>
+Returns an ordered set of edges incident to the given node, with edge-end azimuths.
+				</refpurpose>
+			</refnamediv>
+
+			<refsynopsisdiv>
+				<funcsynopsis>
+					<funcprototype>
+					<funcdef>setof record <function>GetNodeEdgesWithAzimuth</function></funcdef>
+					<paramdef><type>varchar </type> <parameter>atopology</parameter></paramdef>
+					<paramdef><type>bigint </type> <parameter>anode</parameter></paramdef>
+					<paramdef><type>integer </type> <parameter>OUT sequence</parameter></paramdef>
+					<paramdef><type>bigint </type> <parameter>OUT edge</parameter></paramdef>
+					<paramdef><type>float8 </type> <parameter>OUT azimuth</parameter></paramdef>
+					</funcprototype>
+				</funcsynopsis>
+			</refsynopsisdiv>
+
+			<refsection>
+                <title>Description</title>
+
+                <para>
+Returns an ordered set of edges incident to the given node. Each output consists
+of a sequence, a signed edge id, and the azimuth in radians from the node to the
+first distinct 2D edge vertex.
+Sequence numbers start with value 1.
+A positive edge starts at the given node.
+A negative edge ends into the given node.
+Closed edges will appear twice (with both signs).
+Azimuth is measured clockwise from north, as in <xref linkend="ST_Azimuth"/>, or
+NULL when the edge end has no finite 2D direction.
+Edges are ordered clockwise by exact first-segment direction, then by signed
+edge id (with directionless edges last), matching <xref linkend="GetNodeEdges"/>.
+		</para>
+
+                <!-- use this format if new function -->
+                <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+			</refsection>
+
+			<refsection>
+				<title>Examples</title>
+				<programlisting language="sql">SELECT topology.CreateTopology('node_azimuth_example', 0);
+SELECT topology.TopoGeo_AddLineString('node_azimuth_example', 'LINESTRING(0 0,10 0)', 0);
+SELECT topology.TopoGeo_AddLineString('node_azimuth_example', 'LINESTRING(0 0,0 10)', 0);
+SELECT sequence, edge, round(azimuth::numeric, 6) AS azimuth
+FROM topology.GetNodeEdgesWithAzimuth(
+  'node_azimuth_example',
+  (SELECT node_id FROM node_azimuth_example.node WHERE geom = 'POINT(0 0)'::geometry)
+);
+SELECT topology.DropTopology('node_azimuth_example');</programlisting>
+			</refsection>
+
+			<!-- Optionally add a "See Also" section -->
+			<refsection>
+				<title>See Also</title>
+				<para>
+<xref linkend="GetNodeEdges"/>,
 <xref linkend="GetRingEdges"/>,
 <xref linkend="ST_Azimuth"/>
 				</para>
@@ -3508,6 +4235,7 @@ and is thus usable to build edge ring linking.
 					<funcdef>table(seg_edge bigint, segno int, vert_edge bigint, vertno int, vert_geom geometry) <function>FindVertexSegmentPairsBelowDistance</function></funcdef>
 					<paramdef><type>varchar </type> <parameter>atopology</parameter></paramdef>
 					<paramdef><type>float8 </type> <parameter>tolerance</parameter></paramdef>
+					<paramdef choice="opt"><type>boolean </type> <parameter>exclude_shared_node = false</parameter></paramdef>
 					</funcprototype>
 				</funcsynopsis>
 			</refsynopsisdiv>
@@ -3532,6 +4260,9 @@ The tolerance is independent of the one the topology was built with. With a
 larger tolerance the function also reports vertices that lie closer than
 that to a node where their edge meets another edge, since they are within the
 tolerance of a segment of that other edge incident to the node.
+Pass <varname>exclude_shared_node</varname> as <literal>true</literal> to
+exclude pairs where the two edges share a node and the vertex lies within
+<varname>tolerance</varname> of that shared node.
                 </para>
 
                 <para>
@@ -3542,6 +4273,7 @@ splitting an edge there can give more.
 
                 <!-- use this format if new function -->
                 <para role="availability" conformance="3.7">Availability: 3.7</para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 added the optional <varname>exclude_shared_node</varname> parameter.</para>
 			</refsection>
 
 			<refsection>
@@ -3584,13 +4316,19 @@ FROM topology.FindVertexSegmentPairsBelowDistance('fvsp_example', 0.2);</program
 					<funcdef>text <function>Polygonize</function></funcdef>
 					<paramdef><type>varchar </type> <parameter>toponame</parameter></paramdef>
 					</funcprototype>
+					<funcprototype>
+					<funcdef>text <function>Polygonize</function></funcdef>
+					<paramdef><type>varchar </type> <parameter>toponame</parameter></paramdef>
+					<paramdef><type>geometry </type> <parameter>bbox</parameter></paramdef>
+					</funcprototype>
 				</funcsynopsis>
 			</refsynopsisdiv>
 
 			<refsection>
                 <title>Description</title>
 
-                <para>Registers all faces that can be built out a topology edge primitives.</para>
+                <para>Registers all faces that can be built out of topology edge primitives. When the optional <parameter>bbox</parameter> parameter is passed, only edge primitives whose bounding boxes intersect the given rectangle are considered, and only faces covered by that rectangle are registered.</para>
+                <para>The <parameter>bbox</parameter> value, when provided, must be a rectangular polygon with the same SRID as the topology.</para>
                 <para>The target topology is assumed to contain no self-intersecting edges.</para>
                 <note><para>Already known faces are recognized, so it is safe to call Polygonize multiple times on the same topology.</para></note>
 		<note><para>
@@ -3600,6 +4338,7 @@ This function does not use nor set the next_left_edge and next_right_edge fields
 
                 <!-- use this format if new function -->
                 <para role="availability" conformance="2.0.0">Availability: 2.0.0</para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 added the ability to limit polygonization to faces covered by a rectangular bounding box.</para>
 			</refsection>
 
 			<!-- Optionally add a "See Also" section -->
@@ -3673,7 +4412,7 @@ get the correct containing face computed.
 			<refnamediv>
 				<refname>AddEdge</refname>
 
-				<refpurpose>Adds a linestring edge to the edge table and associated start and end points to the point nodes table of the specified topology schema using the specified linestring geometry and returns the edgeid of the new (or existing) edge.</refpurpose>
+				<refpurpose>Deprecated: adds a linestring edge to the edge table and associated start and end points to the point nodes table of the specified topology schema using the specified linestring geometry and returns the edgeid of the new (or existing) edge. Use <function>TopoGeo_AddLineString</function> instead.</refpurpose>
 			</refnamediv>
 
 			<refsynopsisdiv>
@@ -3861,6 +4600,75 @@ SELECT topology.AddFace(
 		  </refsection>
 	</refentry>
 
+	<refentry xml:id="TP_RecomputeEdgeLinking">
+	  <refnamediv>
+		<refname>RecomputeEdgeLinking</refname>
+		<refpurpose>Recomputes topology edge-linking fields.</refpurpose>
+	  </refnamediv>
+
+	  <refsynopsisdiv>
+		<funcsynopsis>
+		  <funcprototype>
+			<funcdef>bigint <function>RecomputeEdgeLinking</function></funcdef>
+			<paramdef><type>text</type> <parameter>atopology</parameter></paramdef>
+			<paramdef choice="opt"><type>geometry</type> <parameter>bbox</parameter></paramdef>
+		  </funcprototype>
+		</funcsynopsis>
+	  </refsynopsisdiv>
+
+	  <refsection>
+		<title>Description</title>
+		<para>
+Recomputes the <varname>next_left_edge</varname>,
+<varname>abs_next_left_edge</varname>, <varname>next_right_edge</varname>,
+and <varname>abs_next_right_edge</varname> fields for edges incident to
+topology nodes selected by the optional <varname>bbox</varname> bounding box.
+When no bounding box is provided, links are recomputed for all non-isolated
+nodes in the topology.  When <varname>bbox</varname> is provided, its SRID
+must match the topology SRID; otherwise an error is raised.
+        </para>
+
+        <para>
+The function relies on correct edge endpoint metadata
+(<varname>start_node</varname> and <varname>end_node</varname>) and edge
+geometry direction.  It repairs edge-linking invalidities reported by
+<xref linkend="ValidateTopology"/>, but it does not repair broken node
+membership, edge geometry, or face labels.
+        </para>
+
+        <para>
+The function requires <literal>READ COMMITTED</literal> transaction isolation
+(an error is raised under stricter isolation levels such as
+<literal>REPEATABLE READ</literal> or <literal>SERIALIZABLE</literal>) and
+acquires a <literal>SHARE ROW EXCLUSIVE</literal> lock on
+<varname>&lt;topology&gt;.edge_data</varname> for the remainder of the
+transaction, blocking concurrent modifications to <varname>edge_data</varname>
+before reading incident edges.
+        </para>
+
+        <para>The return value is the number of edge rows updated.</para>
+
+		<para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+	  </refsection>
+
+	  <refsection>
+		<title>Examples</title>
+		<programlisting language="sql">SELECT topology.RecomputeEdgeLinking('ma_topo');</programlisting>
+<screen> recomputeedgelinking
+----------------------
+                    2
+</screen>
+	  </refsection>
+
+		  <refsection>
+			<title>See Also</title>
+			<para>
+<xref linkend="ValidateTopology"/>,
+<xref linkend="GetNodeEdges"/>
+            </para>
+		  </refsection>
+	</refentry>
+
 	<refentry xml:id="TP_RemoveUnusedPrimitives">
 	  <refnamediv>
 		<refname>RemoveUnusedPrimitives</refname>
@@ -3949,8 +4757,10 @@ are expanded to include merged faces (upon removing edges) or healed edges
                 <para>punctal layers are formed from set of nodes, lineal layers are formed from a set of edges, areal layers are formed from a set of faces,
 	and collections can be formed from a mixture of nodes, edges, and faces.</para>
                 <para>Omitting the array of components generates an empty TopoGeometry object.</para>
+                <para>A single <varname>TopoElement</varname> may be supplied where a one-element <varname>TopoElementArray</varname> is expected.</para>
                 <!-- use this format if new function -->
                 <para role="availability" conformance="1.1">Availability: 1.1</para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 added support for single <varname>TopoElement</varname> inputs.</para>
 			</refsection>
 
 
@@ -4255,6 +5065,41 @@ GROUP BY city;</programlisting>
 			<refsection>
 				<title>See Also</title>
         <para><xref linkend="TopoElementArray_Agg"/>, <xref linkend="topogeometry"/>, <xref linkend="topoelement"/></para>
+			</refsection>
+		</refentry>
+
+		<refentry xml:id="TopoElementArray_Constructor">
+			<refnamediv>
+				<refname>TopoElementArray</refname>
+				<refpurpose>Creates a TopoElementArray from a single TopoElement.</refpurpose>
+			</refnamediv>
+
+			<refsynopsisdiv>
+				<funcsynopsis>
+					<funcprototype>
+					<funcdef>topoelementarray <function>TopoElementArray</function></funcdef>
+					<paramdef><type>topoelement </type> <parameter>te</parameter></paramdef>
+					</funcprototype>
+				</funcsynopsis>
+			</refsynopsisdiv>
+
+			<refsection>
+				<title>Description</title>
+				<para>Constructs a one-element <xref linkend="topoelementarray"/> from a single <xref linkend="topoelement"/>.</para>
+				<para>PostgreSQL resolves untyped string literals (such as <literal>'{101,2}'</literal>) and uncast <type>bigint[]</type> expressions (such as <literal>ARRAY[edge_id, 2]</literal>) passed to <function>topology.TopoElementArray(...)</function> using domain type-cast syntax unless cast to <type>::topology.TopoElement</type> (or supplied as a 2-D <type>::topology.TopoElementArray</type>). PostgreSQL also ignores <literal>CREATE CAST</literal> between domains, so use <function>topology.TopoElementArray(te)</function> rather than <literal>te::topology.topoelementarray</literal>.</para>
+				<para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+			</refsection>
+
+			<refsection>
+				<title>Examples</title>
+				<para>Construct a TopoElementArray from a single TopoElement.</para>
+				<programlisting>SELECT topology.TopoElementArray(ARRAY[101::bigint, 2]::topology.topoelement) AS tea;</programlisting>
+<screen>{{101,2}}</screen>
+			</refsection>
+
+			<refsection>
+				<title>See Also</title>
+				<para><xref linkend="topoelement"/>, <xref linkend="topoelementarray"/>, <xref linkend="TopoElement"/>, <xref linkend="TopoElementArray_Agg"/>, <xref linkend="CreateTopoGeom"/></para>
 			</refsection>
 		</refentry>
 	</section>
@@ -4745,6 +5590,90 @@ Refer to <xref linkend="toTopoGeom"/>.
 			</refsection>
 		</refentry>
 
+		<refentry xml:id="GetRelatedTopoGeom">
+			<refnamediv>
+				<refname>GetRelatedTopoGeom</refname>
+
+				<refpurpose>Returns TopoGeometry objects in a target layer that share at least one topology node with a given TopoGeometry.</refpurpose>
+			</refnamediv>
+
+			<refsynopsisdiv>
+				<funcsynopsis>
+					<funcprototype>
+					<funcdef>setof topogeometry <function>GetRelatedTopoGeom</function></funcdef>
+					<paramdef><type>varchar </type> <parameter>toponame</parameter></paramdef>
+					<paramdef><type>integer </type> <parameter>layer_id</parameter></paramdef>
+					<paramdef><type>bigint</type> <parameter>tg_id</parameter></paramdef>
+					<paramdef><type>integer </type> <parameter>target_layer_id</parameter></paramdef>
+					</funcprototype>
+				</funcsynopsis>
+				<funcsynopsis>
+					<funcprototype>
+					<funcdef>setof topogeometry <function>GetRelatedTopoGeom</function></funcdef>
+					<paramdef><type>topogeometry </type> <parameter>tg</parameter></paramdef>
+					<paramdef><type>integer </type> <parameter>target_layer_id</parameter></paramdef>
+					</funcprototype>
+				</funcsynopsis>
+			</refsynopsisdiv>
+
+			<refsection>
+				<title>Description</title>
+
+				<para>Returns TopoGeometry objects from <varname>target_layer_id</varname> in the same topology as the input TopoGeometry where the two objects share at least one topology node.  A TopoGeometry node footprint includes direct node elements, edge endpoints, and face boundary nodes.</para>
+				<para><varname>tg_id</varname> is the topogeometry id of the topogeometry object in the topology layer denoted by <varname>layer_id</varname>.</para>
+
+				<para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+			</refsection>
+
+			<refsection>
+				<title>Examples</title>
+				<programlisting>SELECT topology.GetRelatedTopoGeom('city_data', 3, 1, 2);</programlisting>
+			</refsection>
+
+			<refsection>
+				<title>See Also</title>
+				<para>
+					<xref linkend="GetTopoGeomElements"/>,
+					<xref linkend="GetTopoGeomElementArray"/>,
+					<xref linkend="topogeometry"/>
+				</para>
+			</refsection>
+		</refentry>
+
+		<refentry xml:id="TG_ST_Extent">
+			<refnamediv>
+				<refname>ST_Extent</refname>
+				<refpurpose>Returns the bounding box of a set of topogeometries.</refpurpose>
+			</refnamediv>
+
+			<refsynopsisdiv>
+				<funcsynopsis>
+					<funcprototype>
+					<funcdef>box2d <function>ST_Extent</function></funcdef>
+					<paramdef><type>topogeometry set</type> <parameter>tg</parameter></paramdef>
+					</funcprototype>
+				</funcsynopsis>
+			</refsynopsisdiv>
+
+			<refsection>
+				<title>Description</title>
+
+				<para>An aggregate function that returns a <xref linkend="box2d_type"/> bounding box containing a set of TopoGeometry values. The aggregate reads the topology primitive extents instead of converting each TopoGeometry value to a geometry. NULL values and empty TopoGeometries are ignored; if no non-empty TopoGeometries are present, NULL is returned.</para>
+				<para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+			</refsection>
+
+			<refsection>
+				<title>Examples</title>
+
+				<programlisting>SELECT topology.ST_Extent(topo) FROM parcels;</programlisting>
+			</refsection>
+
+			<refsection>
+				<title>See Also</title>
+				<para><xref linkend="ST_Extent"/>, <xref linkend="GetTopoGeomElements"/>, <xref linkend="topogeometry"/></para>
+			</refsection>
+		</refentry>
+
     <refentry xml:id="TG_ST_SRID">
 	  <refnamediv>
 		<refname>ST_SRID</refname>
@@ -4861,10 +5790,10 @@ WHERE road_name = 'Unknown';</programlisting>
 			<refsection>
                 <title>Description</title>
 
-                <para>Returns the GML representation of a topogeometry in version GML3 format. If no <varname>nsprefix_in</varname> is specified then <varname>gml</varname> is used. Pass in an empty string for nsprefix to get a non-qualified name space. The precision (default: 15) and options (default 1) parameters, if given, are passed untouched to the underlying call to ST_AsGML.</para>
+                <para>Returns the GML representation of a topogeometry in version GML3 format. If no <varname>nsprefix_in</varname> is specified then <varname>gml</varname> is used. Pass in an empty string for nsprefix to get a non-qualified name space. The precision (default: 15) and options (default 1) parameters, if given, are passed untouched to the underlying call to ST_AsGML. Collection TopoGeometry values are represented as <code>gml:TopoComplex</code>.</para>
 
 		<para>
-The <varname>visitedTable</varname> parameter, if given, is used for keeping track of the visited Node and Edge elements so to use cross-references (xlink:xref) rather than duplicating definitions. The table is expected to have (at least) two integer fields: 'element_type' and 'element_id'. The calling user must have both read and write privileges on the given table.
+The <varname>visitedTable</varname> parameter, if given, is used for keeping track of the visited Node, Edge, and Face elements so to use cross-references (xlink:xref) rather than duplicating definitions. The table is expected to have (at least) two integer fields: 'element_type' and 'element_id'. The calling user must have both read and write privileges on the given table.
 For best performance, an index should be defined on
 <varname>element_type</varname> and <varname>element_id</varname>,
 in that order. Such index would be created automatically by adding a unique
@@ -4877,12 +5806,13 @@ CREATE TABLE visited (
 </programlisting>
 		</para>
 
-		<para>The <varname>idprefix</varname> parameter, if given, will be prepended to Edge and Node tag identifiers.</para>
+		<para>The <varname>idprefix</varname> parameter, if given, will be prepended to Node, Edge, Face, and TopoComplex tag identifiers.</para>
 
 		<para>The <varname>gmlver</varname> parameter, if given, will be passed to the underlying ST_AsGML. Defaults to 3.</para>
 
                 <!-- use this format if new function -->
                 <para role="availability" conformance="2.0.0">Availability: 2.0.0 </para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 support for collection TopoGeometry output as TopoComplex.</para>
 			</refsection>
 
 
@@ -4980,17 +5910,33 @@ SELECT topology.AsGML(topo,'') As rdgml
                         <paramdef><type>topogeometry </type> <parameter>tg</parameter></paramdef>
                         <paramdef><type>regclass </type> <parameter>edgeMapTable</parameter></paramdef>
 					</funcprototype>
+					<funcprototype>
+                        <funcdef>text <function>AsTopoJSON</function></funcdef>
+                        <paramdef><type>topogeometry </type> <parameter>tg</parameter></paramdef>
+                        <paramdef><type>regclass </type> <parameter>edgeMapTable</parameter></paramdef>
+                        <paramdef><type>boolean </type> <parameter>useSmallestType</parameter></paramdef>
+					</funcprototype>
+					<funcprototype>
+                        <funcdef>text <function>AsTopoJSON</function></funcdef>
+                        <paramdef><type>record </type> <parameter>feature</parameter></paramdef>
+                        <paramdef choice="opt"><type>text </type> <parameter>topogeom_column=""</parameter></paramdef>
+                        <paramdef choice="opt"><type>regclass </type> <parameter>edgeMapTable=null</parameter></paramdef>
+					</funcprototype>
 				</funcsynopsis>
 			</refsynopsisdiv>
 
 			<refsection>
                 <title>Description</title>
 
-                <para>Returns the TopoJSON representation of a topogeometry. If <varname>edgeMapTable</varname> is not null, it will be used as a lookup/storage mapping of edge identifiers to arc indices. This is to be able to allow for a compact "arcs" array in the final document.
+                <para>Returns the TopoJSON representation of a topogeometry. The record variant finds a <type>topogeometry</type> column in the input record and returns the same TopoJSON representation for that column. If <varname>topogeom_column</varname> is an empty string, null, or omitted, the first <type>topogeometry</type> column is used. If <varname>edgeMapTable</varname> is not null, it will be used as a lookup/storage mapping of edge identifiers to arc indices. This is to be able to allow for a compact "arcs" array in the final document.
 </para>
 
 <para>
 The table, if given, is expected to have an "arc_id" field of type "serial" and an "edge_id" of type integer; the code will query the table for "edge_id" so it is recommended to add an index on that field.
+</para>
+
+<para>
+If <varname>useSmallestType</varname> is true, simple puntal, lineal, and areal TopoGeometries are output as Point, LineString, or Polygon when a Multi* representation is not required.
 </para>
 
 		<note>
@@ -5009,6 +5955,8 @@ the actual arcs plus some headers. See the <link xlink:href="http://github.com/m
                 <!-- use this format if new function -->
                 <para role="availability" conformance="2.1.0">Availability: 2.1.0 </para>
                 <para role="enhanced" conformance="2.2.1">Enhanced: 2.2.1 added support for puntal inputs</para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 added support for record inputs</para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 added the <varname>useSmallestType</varname> parameter</para>
 			</refsection>
 
 
@@ -5020,6 +5968,11 @@ the actual arcs plus some headers. See the <link xlink:href="http://github.com/m
 
             <refsection>
                 <title>Examples</title>
+				<para>Export a TopoJSON geometry fragment directly from a feature table row.</para>
+<programlisting>SELECT AsTopoJSON(features.land_parcels.*)
+FROM features.land_parcels
+WHERE feature_name = 'P1';</programlisting>
+<screen>{ "type": "MultiPolygon", "arcs": [[[21,20,5,-19,-20,-12]]]}</screen>
 				<para>Create a temporary edge map for the TopoJSON output.</para>
 <programlisting>CREATE TEMP TABLE edgemap(arc_id serial, edge_id int unique);</programlisting>
 				<para>Build the TopoJSON header, objects, arcs, and footer.</para>
@@ -5130,6 +6083,131 @@ WHERE a.gid = 1;</programlisting>
           <title>See Also</title>
 
           <para><xref linkend="GetTopoGeomElements"/>, <xref linkend="ST_Equals"/></para>
+        </refsection>
+      </refentry>
+
+      <refentry xml:id="TG_Overlaps">
+        <refnamediv>
+          <refname>&amp;&amp;</refname>
+          <refname>Overlaps</refname>
+
+          <refpurpose>Returns true if the 2D bounding boxes of two topogeometries overlap.</refpurpose>
+        </refnamediv>
+
+        <refsynopsisdiv>
+          <funcsynopsis>
+            <funcprototype>
+              <funcdef>boolean <function>Overlaps</function></funcdef>
+              <paramdef><type>topogeometry </type> <parameter>tg1</parameter></paramdef>
+              <paramdef><type>topogeometry </type> <parameter>tg2</parameter></paramdef>
+            </funcprototype>
+          </funcsynopsis>
+        </refsynopsisdiv>
+
+        <refsection>
+          <title>Description</title>
+
+          <para>
+Returns true if the 2D bounding boxes of two topogeometries overlap.
+          </para>
+
+          <para>
+The <code>&amp;&amp;</code> operator calls this function. Bounds are computed from topology primitives without first converting the complete topogeometries to geometry. For areal faces, stored <code>face.mbr</code> boxes are used when non-null, falling back to the extent of bounding <code>edge_data</code> geometries when <code>face.mbr</code> is <code>NULL</code>. The operator is not index-assisted for TopoGeometry inputs.
+          </para>
+
+        <para role="availability" conformance="3.8.0">Availability: 3.8.0 </para>
+        </refsection>
+
+        <refsection>
+          <title>Examples</title>
+
+          <para>The following example uses the <varname>nei_topo</varname> table created in the <xref linkend="toTopoGeom"/> examples.</para>
+          <programlisting language="sql" role="requires-external-state">SELECT topology.Overlaps(a.topo, b.topo),
+       a.topo OPERATOR(topology.&amp;&amp;) b.topo
+FROM nei_topo AS a
+JOIN nei_topo AS b ON b.gid = a.gid
+WHERE a.gid = 1;</programlisting>
+          <screen> overlaps | ?column?
+----------+----------
+ t        | t</screen>
+        </refsection>
+
+        <!-- Optionally add a "See Also" section -->
+        <refsection>
+          <title>See Also</title>
+
+          <para><xref linkend="TG_Intersects"/>, Geometry <xref linkend="geometry_overlaps"/></para>
+        </refsection>
+      </refentry>
+
+      <refentry xml:id="TG_InteriorsIntersect">
+        <refnamediv>
+          <refname>InteriorsIntersect</refname>
+
+          <refpurpose>Returns true if two topogeometries have at least one point in common in their interiors.</refpurpose>
+        </refnamediv>
+
+        <refsynopsisdiv>
+          <funcsynopsis>
+            <funcprototype>
+              <funcdef>boolean <function>InteriorsIntersect</function></funcdef>
+              <paramdef><type>topogeometry </type> <parameter>tg1</parameter></paramdef>
+              <paramdef><type>topogeometry </type> <parameter>tg2</parameter></paramdef>
+            </funcprototype>
+          </funcsynopsis>
+        </refsynopsisdiv>
+
+        <refsection>
+          <title>Description</title>
+
+          <para>
+Returns true if two topogeometries have at least one point in common in
+their interiors. The relationship is evaluated using the
+<code>T********</code> DE-9IM intersection matrix pattern. Unlike
+<xref linkend="TG_Intersects"/>, topogeometries that meet only on their
+boundaries return false. Same-topology level-0 puntal, areal, and
+edge-sharing or disjoint lineal inputs are evaluated directly from
+topology relations without constructing geometries.
+          </para>
+
+          <note>
+            <para>This function can not compare topogeometries from different topologies.</para>
+          </note>
+
+        <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+
+        <para>&Z_support;</para>
+        </refsection>
+
+        <refsection>
+          <title>Examples</title>
+
+          <programlisting language="sql">SELECT topology.CreateTopology('topo_ii') &gt; 0;
+CREATE TABLE parcels (id integer);
+SELECT topology.AddTopoGeometryColumn('topo_ii', 'public', 'parcels', 'tg', 'POLYGON');
+INSERT INTO parcels (id, tg) VALUES
+  (1, topology.toTopoGeom('POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))', 'topo_ii', 1)),
+  (2, topology.toTopoGeom('POLYGON((2 0, 4 0, 4 2, 2 2, 2 0))', 'topo_ii', 1)),
+  (3, topology.toTopoGeom('POLYGON((1 0, 3 0, 3 2, 1 2, 1 0))', 'topo_ii', 1));
+
+SELECT a.id AS a_id, b.id AS b_id,
+  topology.Intersects(a.tg, b.tg) AS intersects,
+  topology.InteriorsIntersect(a.tg, b.tg) AS interiors_intersect
+FROM parcels AS a
+JOIN parcels AS b ON a.id &lt; b.id
+ORDER BY a.id, b.id;</programlisting>
+          <screen> a_id | b_id | intersects | interiors_intersect
+------+------+------------+---------------------
+    1 |    2 | t          | f
+    1 |    3 | t          | t
+    2 |    3 | t          | t
+(3 rows)</screen>
+        </refsection>
+
+        <refsection>
+          <title>See Also</title>
+
+          <para><xref linkend="ST_Relate"/>, <xref linkend="TG_Intersects"/></para>
         </refsection>
       </refentry>
 

@@ -46,8 +46,8 @@ $$ LANGUAGE 'sql' IMMUTABLE STRICT;
 --
 -- Pointing the DEFAULT at another topology's sequence, which is how sequences
 -- are shared between topologies, keeps working: the dependency follows the
--- DEFAULT, not the column.  Identity columns, which have no DEFAULT, fall back
--- to pg_get_serial_sequence().
+-- DEFAULT, not the column.  Identity columns, which have no DEFAULT, resolve
+-- their INTERNAL (deptype = 'i') sequence dependency directly in pg_depend.
 --
 -- Availability: 3.8.0
 -- }{
@@ -56,6 +56,7 @@ CREATE OR REPLACE FUNCTION topology._NextPrimaryKeyValue(atopology varchar, atab
 AS $$
 DECLARE
   relid regclass;
+  attnum smallint;
   seqid oid;
   seq_count bigint;
   is_identity boolean;
@@ -64,44 +65,58 @@ DECLARE
 BEGIN
   relid := (pg_catalog.quote_ident(atopology) || '.' || pg_catalog.quote_ident(atable))::regclass;
 
-  SELECT a.attidentity <> ''
+  SELECT a.attnum, a.attidentity <> ''
   FROM pg_catalog.pg_attribute a
-  WHERE a.attrelid = relid AND a.attname = acolumn
-  INTO is_identity;
+  WHERE a.attrelid = relid AND a.attname = acolumn AND NOT a.attisdropped
+  INTO attnum, is_identity;
 
-  SELECT count(DISTINCT d.refobjid), min(d.refobjid)
-  FROM pg_catalog.pg_attribute a
-  JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
-  JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_attrdef'::regclass
-                             AND d.objid = ad.oid
-                             AND d.refclassid = 'pg_catalog.pg_class'::regclass
-  JOIN pg_catalog.pg_class s ON s.oid = d.refobjid AND s.relkind = 'S'
-  WHERE a.attrelid = relid AND a.attname = acolumn
-  INTO seq_count, seqid;
+  IF COALESCE(is_identity, false) THEN
+    SELECT count(DISTINCT s.oid), min(s.oid)
+    FROM pg_catalog.pg_depend d
+    JOIN pg_catalog.pg_class s ON s.oid = d.objid AND s.relkind = 'S'
+    WHERE d.classid = 'pg_catalog.pg_class'::regclass
+      AND d.refclassid = 'pg_catalog.pg_class'::regclass
+      AND d.refobjid = relid
+      AND d.refobjsubid = attnum
+      AND d.deptype = 'i'
+    INTO seq_count, seqid;
 
-  IF seq_count > 1 THEN
-    RAISE EXCEPTION 'Column %.% default depends on multiple sequences',
-      relid::text, pg_catalog.quote_ident(acolumn);
-  END IF;
+    IF seq_count > 1 THEN
+      RAISE EXCEPTION 'Column %.% default depends on multiple sequences',
+        relid::text, pg_catalog.quote_ident(acolumn);
+    END IF;
+    IF seq_count <> 1 THEN
+      seqid := NULL;
+    END IF;
+  ELSE
+    SELECT count(DISTINCT d.refobjid), min(d.refobjid)
+    FROM pg_catalog.pg_attrdef ad
+    JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_attrdef'::regclass
+                               AND d.objid = ad.oid
+                               AND d.refclassid = 'pg_catalog.pg_class'::regclass
+    JOIN pg_catalog.pg_class s ON s.oid = d.refobjid AND s.relkind = 'S'
+    WHERE ad.adrelid = relid AND ad.adnum = attnum
+    INTO seq_count, seqid;
 
-  IF seq_count = 0 AND is_identity THEN
-    seqid := pg_catalog.pg_get_serial_sequence(relid::text, acolumn)::regclass;
-  END IF;
+    IF seq_count > 1 THEN
+      RAISE EXCEPTION 'Column %.% default depends on multiple sequences',
+        relid::text, pg_catalog.quote_ident(acolumn);
+    END IF;
 
-  IF seq_count = 0 AND NOT is_identity THEN
-    SELECT pg_catalog.pg_get_expr(ad.adbin, ad.adrelid)
-    FROM pg_catalog.pg_attribute a
-    JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
-    WHERE a.attrelid = relid AND a.attname = acolumn
-    INTO default_expr;
+    IF seq_count = 0 THEN
+      SELECT pg_catalog.pg_get_expr(ad.adbin, ad.adrelid)
+      FROM pg_catalog.pg_attrdef ad
+      WHERE ad.adrelid = relid AND ad.adnum = attnum
+      INTO default_expr;
 
-    -- pg_depend has no edge for nextval('name'::text), because the sequence
-    -- name is resolved when the expression runs. Accept only this
-    -- built-in call with a literal argument; never execute the column default.
-    IF default_expr ~ E'^nextval\\(\\(''.*''::text\\)::regclass\\)$' THEN
-      sequence_name := substring(default_expr FROM E'^nextval\\(\\(''(.*)''::text\\)::regclass\\)$');
-      sequence_name := replace(sequence_name, '''''', '''');
-      seqid := sequence_name::regclass;
+      -- pg_depend has no edge for nextval('name'::text), because the sequence
+      -- name is resolved when the expression runs. Accept only this
+      -- built-in call with a literal argument; never execute the column default.
+      IF default_expr ~ E'^nextval\\(\\(''.*''::text\\)::regclass\\)$' THEN
+        sequence_name := substring(default_expr FROM E'^nextval\\(\\(''(.*)''::text\\)::regclass\\)$');
+        sequence_name := replace(sequence_name, '''''', '''');
+        seqid := sequence_name::regclass;
+      END IF;
     END IF;
   END IF;
 
@@ -775,6 +790,12 @@ CREATE OR REPLACE FUNCTION topology.TopoGeo_AddPoint(atopology varchar, apoint g
 	RETURNS bigint AS
 	'MODULE_PATHNAME', 'TopoGeo_AddPoint'
   LANGUAGE 'c' VOLATILE;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION topology.TopoGeo_AddPoint(atopology topology.topology, apoint geometry, tolerance float8 DEFAULT -1)
+	RETURNS bigint AS
+	'MODULE_PATHNAME', 'TopoGeo_AddPointTopology'
+  LANGUAGE 'c' VOLATILE;
 --} TopoGeo_AddPoint
 
 --{
@@ -784,18 +805,46 @@ CREATE OR REPLACE FUNCTION topology.TopoGeo_AddPoint(atopology varchar, apoint g
 --
 -- Changed: 3.6.0 uses bigint for IDs
 -- Changed: 3.7.0 have tolerance default to -1 (automatic)
+-- Changed: 3.8.0 add snap_edges parameter
 -- Replaces topogeo_addlinestring(varchar, geometry, float8) deprecated in 3.6.0
-CREATE OR REPLACE FUNCTION topology.TopoGeo_AddLinestring(atopology varchar, aline geometry, tolerance float8 DEFAULT -1, max_edges int DEFAULT -1)
+-- Replaces topogeo_addlinestring(varchar, geometry, float8, int) deprecated in 3.8.0
+CREATE OR REPLACE FUNCTION topology.TopoGeo_AddLinestring(atopology varchar, aline geometry, tolerance float8 DEFAULT -1, max_edges int DEFAULT -1, snap_edges boolean DEFAULT false)
 	RETURNS SETOF bigint AS
 	'MODULE_PATHNAME', 'TopoGeo_AddLinestring'
+  LANGUAGE 'c' VOLATILE;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION topology.TopoGeo_AddLinestring(atopology topology.topology, aline geometry, tolerance float8 DEFAULT -1, max_edges int DEFAULT -1, snap_edges boolean DEFAULT false)
+	RETURNS SETOF bigint AS
+	'MODULE_PATHNAME', 'TopoGeo_AddLinestringTopology'
   LANGUAGE 'c' VOLATILE;
 --} TopoGeo_addLinestring
 
 -- Availability: 3.8.0
 CREATE OR REPLACE FUNCTION topology._TopoGeo_AddLineString(atopology varchar, aline geometry, tolerance float8, max_edges int, automatic boolean)
 	RETURNS SETOF bigint AS
-	'MODULE_PATHNAME', 'TopoGeo_AddLinestring'
+	'MODULE_PATHNAME', '_TopoGeo_AddLineString'
   LANGUAGE 'c' VOLATILE;
+
+--{
+--  TopoGeo_AddLineStringDetails(toponame, linegeom, tolerance, max_edges)
+--
+--  Add a LineString into a topology and report inserted line edges and split
+--  side effects on pre-existing edges.
+--
+-- Availability: 3.8.0
+--
+CREATE OR REPLACE FUNCTION topology.TopoGeo_AddLineStringDetails(atopology varchar, aline geometry, tolerance float8 DEFAULT -1, max_edges int DEFAULT -1)
+	RETURNS TABLE(event text, old_edge bigint, edge bigint, signed_edge bigint) AS
+	'MODULE_PATHNAME', 'TopoGeo_AddLineStringDetails'
+  LANGUAGE 'c' VOLATILE;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION topology.TopoGeo_AddLineStringDetails(atopology topology.topology, aline geometry, tolerance float8 DEFAULT -1, max_edges int DEFAULT -1, snap_edges boolean DEFAULT false)
+	RETURNS TABLE(event text, old_edge bigint, edge bigint, signed_edge bigint) AS
+	'MODULE_PATHNAME', 'TopoGeo_AddLineStringDetailsTopology'
+  LANGUAGE 'c' VOLATILE;
+--} TopoGeo_AddLineStringDetails
 
 --{
 --  TopoGeo_AddPolygon(toponame, polygeom, tolerance)
@@ -808,6 +857,12 @@ CREATE OR REPLACE FUNCTION topology._TopoGeo_AddLineString(atopology varchar, al
 CREATE OR REPLACE FUNCTION topology.TopoGeo_AddPolygon(atopology varchar, apoly geometry, tolerance float8 DEFAULT -1)
 	RETURNS SETOF bigint AS
 	'MODULE_PATHNAME', 'TopoGeo_AddPolygon'
+  LANGUAGE 'c' VOLATILE;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION topology.TopoGeo_AddPolygon(atopology topology.topology, apoly geometry, tolerance float8 DEFAULT -1)
+	RETURNS SETOF bigint AS
+	'MODULE_PATHNAME', 'TopoGeo_AddPolygonTopology'
   LANGUAGE 'c' VOLATILE;
 --} TopoGeo_AddPolygon
 
@@ -828,6 +883,12 @@ CREATE OR REPLACE FUNCTION topology._TopoGeo_AddPolygon(atopology varchar, apoly
 CREATE OR REPLACE FUNCTION topology.TopoGeo_LoadGeometry(atopology varchar, ageom geometry, tolerance float8 DEFAULT -1)
 	RETURNS void AS
 	'MODULE_PATHNAME', 'TopoGeo_LoadGeometry'
+  LANGUAGE 'c' VOLATILE;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION topology.TopoGeo_LoadGeometry(atopology topology.topology, ageom geometry, tolerance float8 DEFAULT -1)
+	RETURNS void AS
+	'MODULE_PATHNAME', 'TopoGeo_LoadGeometryTopology'
   LANGUAGE 'c' VOLATILE;
 --} TopoGeo_LoadGeometry
 

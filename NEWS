@@ -53,18 +53,78 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           needs superuser or pg_read_server_files; other roles read only the
           installed PROJ data directory (reported by Sven Klemm / Tiger Data;
           fixed by Aleksander Alekseev / Tiger Data, Darafei Praliaskouski)
+ - #2994, GT-377, [topology] TopoGeo_AddPoint, TopoGeo_AddLineString,
+          TopoGeo_AddPolygon, and TopoGeo_LoadGeometry now reject geometries
+          whose SRID does not match the topology SRID (Darafei Praliaskouski)
+ - GT-432, #4862, [topology] ST_GetFaceEdges, GetRingEdges and GetNodeEdges
+          return TABLE(sequence, edge); upgrade drops the old signatures, so
+          recreate views that use them (Darafei Praliaskouski)
 
-* New Features *
+ * New Features *
 
+ - #4867, GT-379, [topology] Add InteriorsIntersect predicate for TopoGeometry
+          (Darafei Praliaskouski)
+ - #1290, GT-375, [topology] Add bounding box overlap operator (&&) and
+          Overlaps for TopoGeometry (Darafei Praliaskouski)
+ - #5863, GT-413, [topology] Add UpdateTopologySRID to relabel topology
+          primitive geometry columns (Darafei Praliaskouski)
+ - #5848, GT-373, [topology] Add TopoGeo_AddLineStringDetails for reporting
+          side-effect edge splits while loading lines (Darafei Praliaskouski)
+ - #5715, GT-1205, Add configure --without-comments to skip generated SQL
+          comments (Darafei Praliaskouski)
+ - #1185, GT-410, [topology] Simplify TopoGeometry table removal
+          (Darafei Praliaskouski)
+ - #5314, GT-382, [topology] Add ST_Extent aggregate for TopoGeometry
+          (Darafei Praliaskouski)
+ - #5932, #5933, GT-430, [topology] Add a TopoElementArray constructor and
+          accept single TopoElement inputs in CreateTopoGeom
+          (Darafei Praliaskouski)
+ - #5274, GT-414, [topology] Add GetNodeEdgesWithAzimuth for edge azimuths
+          (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
  - #4848, GT-421, [topology] Add ST_Union aggregate for TopoGeometry
           (Darafei Praliaskouski)
  - #4847, GT-409, [topology] Union two TopoGeometry objects without changing
           inputs (Darafei Praliaskouski)
+ - #5624, GT-1278, Add postgis_full_version_json for structured version output
+          (Darafei Praliaskouski)
  - #4363, GH-1070, [sfcgal] Add CG_IsValid, CG_IsValidDetail, and SFCGAL 2.3+
           CG_IsSimple and CG_IsSimpleDetail predicates (Darafei Praliaskouski)
+ - #1224, GT-408, [topology] Add SQL/MM ST_ValidateTopoGeo entrypoint
+          (Darafei Praliaskouski)
+ - #4942, GT-387, [topology] Add RecomputeEdgeLinking repair function
+          (Darafei Praliaskouski)
+ - #1844, GT-383, [topology] Add DropOrphanedTopoGeometries cleanup helper
+          (Darafei Praliaskouski)
+ - #6034, GT-426, [topology] Add snap_edges parameter to TopoGeo_AddLinestring
+          (Darafei Praliaskouski)
+ - #2519, GT-390, [topology] Add GetRelatedTopoGeom function
+          (Darafei Praliaskouski)
+ - GT-384, #813, [topology] Support collection TopoGeometry output in AsGML
+          (Darafei Praliaskouski)
+ - #4861, GT-415, [topology] Add PointOnFace helper for topology faces
+          (Darafei Praliaskouski)
+ - #2023, GT-427, AddGeometryColumn and AddTopoGeometryColumn accept table
+          references as regclass values (Darafei Praliaskouski)
 
 * Performance *
 
+ - GT-1304, [topology] Combine ALTER TABLE column changes in UpgradeTopology
+          into one rewrite per table instead of 9 on edge_data, 2 on node,
+          and 2 on relation (Darafei Praliaskouski)
+ - GT-1308, [topology] Speed up ValidateTopology ring validation by walking
+          each directed ring once to avoid repeated full-ring traversals
+          (Darafei Praliaskouski)
+ - #5990, #5840, [topology] Speed up TopoGeo_AddLineString face splitting by
+          walking both edge sides in lockstep, keeping the shorter ring as the
+          new face, skipping unnecessary universe/MBR walks, and batching
+          constant-face edge updates (reported by Lars Aksel Opsahl;
+          fixed by Darafei Praliaskouski)
+ - #4680, #4966, GT-422, [topology] Build ST_GetFaceGeometry boundaries from
+          next-edge links after using face labels only to find seed edges
+          (Darafei Praliaskouski)
+ - #3319, GT-424, [topology] Avoid reconstructing face geometry in
+          TopoGeo_AddPolygon when the polygon covers the face MBR
+          (Darafei Praliaskouski)
  - GT-1108, [geometry] SP-GiST ND index scans prune branches by their XY
           bounds: a selective &&& query visited every node before
           (Darafei Praliaskouski)
@@ -93,14 +153,44 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           fixed by Darafei Praliaskouski)
  - #3836, GH-1033, [raster] Add parallel aggregation support to ST_CountAgg and
           ST_SummaryStatsAgg (Darafei Praliaskouski)
+ - #5990, GT-394, [topology] Speed up TopoGeo_AddLineString node/junction
+          splitting (~109x faster in the split step) by splitting lines once
+          per multipoint instead of looping per node; vertex prep and edge
+          insertion remain under #5990 (reported by Lars Aksel Opsahl;
+          fixed by Darafei Praliaskouski)
+ - GT-1311, [topology] Index ring edges and noded crossing endpoints with
+          open-addressed hash tables in face splitting and TopoGeo_AddLineString
+          (Darafei Praliaskouski)
+ - GT-1305, [topology] Speed up toTopoGeom relation membership insertion using
+          parameterized INSERT ... ON CONFLICT DO NOTHING to avoid repeated
+          membership scans and text-array deduplication (6.26 s to 0.97 s on
+          8,000 pre-existing points) (Darafei Praliaskouski)
 
 * Enhancements *
 
+ - #2998, GT-381, [topology] Refresh primitive-table statistics after
+          ST_CreateTopoGeo bulk population (Darafei Praliaskouski)
+ - #5119, #5334, GT-406, [topology] Allow COPY and INSERT RETURNING on edge
+          views and sync absolute edge links on insert and update
+          (Darafei Praliaskouski)
  - #4882, GT-412, [topology] Allow GetTopoGeomElements and
           GetTopoGeomElementArray to preserve signed element IDs
           (Darafei Praliaskouski)
+ - #5681, GT-374, [topology] Document transaction and vacuum management during
+          topology loading (Darafei Praliaskouski)
+ - GT-378, #917, [topology] Allow Polygonize to be limited by a rectangular
+          extent (Darafei Praliaskouski)
+ - #5204, GT-411, [topology] Allow AsTopoJSON to emit the smallest geometry
+          type (Darafei Praliaskouski)
+ - #4934, GT-385, [topology] Document AddEdge deprecation in generated SQL
+          comments (Darafei Praliaskouski)
  - #3472, GT-706, ST_AsX3D can emit collection members without Shape wrappers
           (requested by Tom van Tilburg; implemented by Darafei Praliaskouski)
+ - #1195, GT-435, [topology] Allow CopyTopology to skip layers
+          (reported by Regina Obe; fixed by Darafei Praliaskouski)
+ - #6097, [topology] Add exclude_shared_node parameter to
+          FindVertexSegmentPairsBelowDistance
+          (reported by Lars Aksel Opsahl; fixed by Darafei Praliaskouski)
  - #2211, GH-1046, [raster] Add Map Algebra, Reclass, and PL/pgSQL raster
           application examples to the manual (Darafei Praliaskouski)
  - #5914, GT-718, [raster] Keep ST_Resample responsive to interrupts
@@ -114,11 +204,42 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           spatial_ref_sys (Darafei Praliaskouski)
  - #1558, GT-419, Document RETURNS TABLE signatures with returned columns
           (Darafei Praliaskouski)
+ - #5668, GT-376, [topology] TopoGeo_AddPoint, TopoGeo_AddLineString,
+          TopoGeo_AddLineStringDetails, TopoGeo_AddPolygon and
+          TopoGeo_LoadGeometry accept topology records (Darafei Praliaskouski)
  - GT-593, GH-913, #1689, Document ST_FindExtent (reported by Mike Taves;
           fixed by Darafei Praliaskouski)
+ - #6136, Manual explains why ST_MakeValid merges MultiPolygon members
+          and how to repair them separately
+          (reported by Lars Aksel Opsahl / Norwegian Institute of
+          Bioeconomy Research (NIBIO); fixed by Darafei Praliaskouski)
+ - #2103, GT-392, shp2pgsql can load Shapefiles directly into TopoGeometry
+          columns (Darafei Praliaskouski)
+ - #5205, GT-380, [topology] Allow AsTopoJSON to take a feature record
+          (Darafei Praliaskouski)
+ - #2578, GT-391, [topology] Document topology.topology and topology.layer
+          metadata tables (Darafei Praliaskouski)
 
 * Bug Fixes *
 
+ - GT-1307, [topology] Scope ValidateTopologyRelation to the target topology's
+          layers and detect coincident 2D XY nodes with differing Z in
+          ValidateTopology (Darafei Praliaskouski)
+ - GT-1303, [topology] Filter RemoveUnusedPrimitives relation lookups by
+          element_type so mixed collections retain valid nodes and edges
+          (Darafei Praliaskouski)
+ - #5930, #5931, [topology] Avoid spurious non-boundary intersections from
+          imprecise noding, endpoint snap drift, and co-snapped parallel edges
+          in TopoGeo_AddLineString (reported by Lars Aksel Opsahl; fixed by
+          Darafei Praliaskouski)
+ - #6142, GT-1109, GT-1034, [topology] Preserve TopoGeometry carrier values on
+          upgrade from 3.5 or older (reported by Regina Obe; fixed by Darafei
+          Praliaskouski)
+ - #5093, GT-389, [topology] Preserve collapsed and empty TopoGeometry
+          simplification results instead of returning NULL and fix mixed
+          collection ST_Simplify (Darafei Praliaskouski)
+ - GT-1316, [topology] Scope AddTopoGeometryColumn explicit layer_id
+          uniqueness precheck to the target topology (Darafei Praliaskouski)
  - #5722, GT-1267, [topology] TopoGeo_AddLineString no longer corrupts edge
           links when its line crosses nearly coincident edges at one point
           (Darafei Praliaskouski)
@@ -126,12 +247,19 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           to a hierarchical TopoGeometry (Darafei Praliaskouski)
  - GT-1224, OSSFuzz 5464970094247936, [raster] Refuse missing local out-db
           files before opening them with GDAL (Darafei Praliaskouski)
+ - GT-1315, [topology] CopyTopology copies layers in hierarchy order and
+          preserves layer_id_seq (Darafei Praliaskouski)
  - #4851, [topology] Reject incompatible hierarchical TopoGeometry additions
           (Darafei Praliaskouski)
  - #5310, TopoGeo_AddPolygon accepts valid polygons near existing edges
           (reported by Björn Harrtell; fixed by Darafei Praliaskouski)
  - #6098, [mvt] Merge overlapping polygon parts in ST_AsMVTGeom; do not drop
           them (reported by Paul Norman; fixed by Darafei Praliaskouski)
+ - GT-1309, [topology] Pass binary tolerance parameters, resolve edge_id
+          sequences by catalog OID, limit GetNodeByPoint/GetEdgeByPoint
+          lookups without fetching geometry, initialize topology hasZ on name
+          loads, and fix callback allocation sizes and temporary array frees
+          (Darafei Praliaskouski)
  - #6150, Build with -Werror no longer fails in mvt.c on PostgreSQL 19
           (reported by Regina Obe; fixed by Darafei Praliaskouski)
  - #5722, GT-431, [topology] Rejoin displaced TopoGeo_AddLineString nodes
@@ -143,12 +271,20 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           raster data cannot be read (Darafei Praliaskouski)
  - GT-1133, Keep libxml2 parser state alive between GML, KML and MARC21 calls
           (Darafei Praliaskouski)
+ - GT-1314, [topology] Reject swept node and edge collisions, refresh
+          bounded-face MBRs, and remap closed-edge self-links when snapping
+          edges in TopoGeo_AddPoint (Darafei Praliaskouski)
  - #6105, Render manual figures from query examples and typeset formulae
           (reported by Regina Obe; fixed by Darafei Praliaskouski)
  - GT-1136, [srs] Allow extension upgrades to widen spatial_ref_sys.srtext with
           dependent user views (Darafei Praliaskouski)
  - GT-1137, OSSFuzz testcase 5971201128988672, Reject GSERIALIZED polygon
           rings without points (Darafei Praliaskouski)
+ - GT-1310, [topology] Materialize and simplify hierarchical TopoGeometry
+          objects from relation metadata without reading child feature tables,
+          preserve signed edge directions in collection casts and ST_Simplify,
+          and aggregate GetTopoGeomElementArray directly as typed arrays
+          (Darafei Praliaskouski)
  - GT-1108, ST_GeomFromMARC21 rejects coordinate literals with misplaced
           separators (Darafei Praliaskouski)
  - GT-1108, [flatgeobuf] ST_FromFlatGeobuf converts DateTime values to date,
@@ -166,6 +302,10 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           TopoGeo_AddLineString (reported by Lars Aksel Opsahl / Norwegian
           Institute of Bioeconomy Research (NIBIO), Sandro Santilli; fixed by
           Darafei Praliaskouski)
+ - GT-1313, [topology] Fix catastrophic double cancellation in
+          ST_CreateTopoGeo polygonizer ring winding, face MBRs, and
+          GetFaceContainingPoint boundary/side/angle checks (Darafei
+          Praliaskouski)
  - #5772, GT-891, GH-904, [geometry] ST_LineCrossingDirection orders crossings
           along the second line, fixing the sign when crossings share a segment
           (reported by fkcheng; fixed by Darafei Praliaskouski)
@@ -279,6 +419,8 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (reported by Robert Aussem; fixed by Darafei Praliaskouski)
  - GT-1001, [upgrade] Fix spaces in postgis_restore paths
           (Darafei Praliaskouski)
+ - GT-416, #785, [topology] ST_NewEdgesSplit honors non-zero topology precision
+          when splitting near an edge (Darafei Praliaskouski)
 
 * Security *
 

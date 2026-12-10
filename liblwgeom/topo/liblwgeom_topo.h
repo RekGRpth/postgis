@@ -824,7 +824,7 @@ typedef struct LWT_BE_CALLBACKS_T {
 	int (*checkTopoGeomRemIsoEdge)(const LWT_BE_TOPOLOGY *topo, LWT_ELEMID rem_edge);
 
 	/**
-	 * Get closest edge to a given point
+	 * Get closest candidate edge(s) to a given point
 	 *
 	 * @param topo the topology to act upon
 	 * @param pt the query point
@@ -833,7 +833,7 @@ typedef struct LWT_BE_CALLBACKS_T {
 	 * @param fields fields to be filled in the returned structure, see
 	 *               LWT_COL_EDGE_* macros
 	 *
-	 * @return an array of 1 edges or null in the following cases:
+	 * @return an array of closest candidate edges or null in the following cases:
 	 *				 - no edges are in the topology ("numelems" is set to 0)
 	 *         - error ("numelems" is set to UINT64_MAX)
 	 *
@@ -850,6 +850,31 @@ typedef struct LWT_BE_CALLBACKS_T {
 	 *
 	 */
 	GBOX *(*computeFaceMBR)(const LWT_BE_TOPOLOGY *topo, LWT_ELEMID face);
+
+	/**
+	 * Walk rings on both sides (+edge and -edge) in lockstep until the shorter
+	 * ring closes or one side reaches the opposite seed (no split).
+	 *
+	 * @param topo the topology to operate on
+	 * @param edge positive edge identifier
+	 * @param numedges output parameter, gets the number of edges in the
+	 *                 shorter closed ring, 0 if both sides belong to the
+	 *                 same ring (no split), or UINT64_MAX on error.
+	 * @param out_sedge output parameter, receives the signed edge seed
+	 *                  (+edge or -edge) corresponding to the returned ring.
+	 * @param out_other_edges optional output parameter: if non-NULL and both
+	 *                        rings close with the exact same length, receives
+	 *                        the other ring's signed edge array (length *numedges);
+	 *                        otherwise set to NULL.
+	 *
+	 * @return an array of signed edge identifiers for *out_sedge, or NULL if
+	 *         *numedges == 0 (no split) or *numedges == UINT64_MAX (error).
+	 */
+	LWT_ELEMID *(*getShorterRingEdges)(const LWT_BE_TOPOLOGY *topo,
+					   LWT_ELEMID edge,
+					   uint64_t *numedges,
+					   LWT_ELEMID *out_sedge,
+					   LWT_ELEMID **out_other_edges);
 
 } LWT_BE_CALLBACKS;
 
@@ -946,6 +971,15 @@ LWT_TOPOLOGY *lwt_CreateTopology(LWT_BE_IFACE *iface, const char *name, int32_t 
  *         (liblwgeom error handler will be invoked with error message)
  */
 LWT_TOPOLOGY *lwt_LoadTopology(LWT_BE_IFACE *iface, const char *name);
+
+/**
+ * Return the SRID of a loaded topology.
+ *
+ * @param topo the topology to inspect
+ *
+ * @return topology SRID
+ */
+int32_t lwt_GetTopologySRID(const LWT_TOPOLOGY *topo);
 
 /**
  * Drop a topology and all its associated objects from the database
@@ -1058,6 +1092,30 @@ LWT_ELEMID *lwt_AddLine(LWT_TOPOLOGY *topo, LWLINE *line, double tol, int *nedge
 /* Preserve automatic snapping with a precomputed tolerance. */
 LWT_ELEMID *
 lwt_AddLineWithSnap(LWT_TOPOLOGY *topo, LWLINE *line, double tol, int *nedges, int max_edges, bool automatic);
+
+/**
+ * Adds a linestring to the topology, optionally snapping existing edges to
+ * vertices of the incoming line.
+ *
+ * @param topo the topology to operate on
+ * @param line the line to add
+ * @param tol snap tolerance, the topology tolerance will be used if -1,
+ *            or 0 for no snapping
+ * @param nedges output parameter, will be set to number of edges the
+ *               line was split into, or -1 on error
+ * @param max_edges the maximum number of new edges to allow, -1 for no limits
+ * @param automatic whether automatic tolerance snapping rules apply
+ * @param snap_existing_edges allow snapping existing edges to incoming line vertices
+ *
+ * @return an array of <nedges> edge identifiers, caller must lwfree() if not null.
+ */
+LWT_ELEMID *lwt_AddLineSnapExisting(LWT_TOPOLOGY *topo,
+				    LWLINE *line,
+				    double tol,
+				    int *nedges,
+				    int max_edges,
+				    bool automatic,
+				    bool snap_existing_edges);
 
 /**
  * Adds a linestring to the topology without determining generated faces
@@ -1411,6 +1469,12 @@ int lwt_GetFaceEdges(LWT_TOPOLOGY *topo, LWT_ELEMID face, LWT_ELEMID **edges);
  *         (liblwgeom error handler will be invoked with error message)
  */
 LWGEOM *lwt_GetFaceGeometry(LWT_TOPOLOGY *topo, LWT_ELEMID face);
+
+/**
+ * Return an interior point of a face without constructing its polygon.
+ * The returned geometry is owned by the caller, or NULL on error.
+ */
+LWGEOM *lwt_GetFacePoint(LWT_TOPOLOGY *topo, LWT_ELEMID face);
 
 int lwt_IsTopoRingCCW(const POINTARRAY *pa);
 
