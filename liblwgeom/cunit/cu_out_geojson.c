@@ -9,6 +9,7 @@
  *
  **********************************************************************/
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -195,6 +196,13 @@ static void out_geojson_test_bbox(void)
 	    "GEOMETRYCOLLECTION EMPTY",
 	    "{\"type\":\"GeometryCollection\",\"geometries\":[]}",
 	    NULL, 0, 1);
+
+	/* All-empty member GeometryCollection omits empty bbox */
+	do_geojson_test("GEOMETRYCOLLECTION(POINT EMPTY)",
+			"{\"type\":\"GeometryCollection\",\"geometries\":[{\"type\":\"Point\",\"coordinates\":[]}]}",
+			NULL,
+			0,
+			1);
 }
 
 static void out_geojson_test_geoms(void)
@@ -241,6 +249,43 @@ static void out_geojson_test_geoms(void)
 	    "{\"type\":\"GeometryCollection\",\"geometries\":[]}",
 	    NULL, 0, 0);
 
+	/* GeometryCollection preserving empty members */
+	do_geojson_test("GEOMETRYCOLLECTION(POINT EMPTY)",
+			"{\"type\":\"GeometryCollection\",\"geometries\":[{\"type\":\"Point\",\"coordinates\":[]}]}",
+			NULL,
+			0,
+			0);
+
+	do_geojson_test(
+	    "GEOMETRYCOLLECTION(POINT EMPTY, LINESTRING EMPTY)",
+	    "{\"type\":\"GeometryCollection\",\"geometries\":[{\"type\":\"Point\",\"coordinates\":[]},{\"type\":\"LineString\",\"coordinates\":[]}]}",
+	    NULL,
+	    0,
+	    0);
+
+	do_geojson_test(
+	    "GEOMETRYCOLLECTION(POINT EMPTY, POINT(1 2))",
+	    "{\"type\":\"GeometryCollection\",\"geometries\":[{\"type\":\"Point\",\"coordinates\":[]},{\"type\":\"Point\",\"coordinates\":[1,2]}]}",
+	    NULL,
+	    0,
+	    0);
+
+	/* All-empty nested GeometryCollection and TIN remain valid empty GeoJSON collections */
+	do_geojson_test("GEOMETRYCOLLECTION(GEOMETRYCOLLECTION EMPTY)",
+			"{\"type\":\"GeometryCollection\",\"geometries\":[]}",
+			NULL,
+			0,
+			0);
+
+	do_geojson_test(
+	    "GEOMETRYCOLLECTION(TIN EMPTY)", "{\"type\":\"GeometryCollection\",\"geometries\":[]}", NULL, 0, 0);
+
+	do_geojson_test("GEOMETRYCOLLECTION(CIRCULARSTRING EMPTY)",
+			"{\"type\":\"GeometryCollection\",\"geometries\":[]}",
+			NULL,
+			0,
+			0);
+
 	/* Nested GeometryCollection */
 	do_geojson_unsupported(
 	    "GEOMETRYCOLLECTION(POINT(0 1),GEOMETRYCOLLECTION(LINESTRING(2 3,4 5)))",
@@ -272,6 +317,42 @@ static void out_geojson_test_geoms(void)
 	    "lwgeom_to_geojson: 'MultiSurface' geometry type not supported");
 }
 
+static void
+do_geojson_nonfinite(LWGEOM *g, int has_bbox)
+{
+	lwvarlena_t *v = lwgeom_to_geojson(g, NULL, 15, has_bbox);
+
+	CU_ASSERT_PTR_NULL(v);
+	ASSERT_STRING_EQUAL("non-finite coordinate not supported", cu_error_msg);
+	cu_error_msg_reset();
+
+	if (v)
+		lwfree(v);
+	lwgeom_free(g);
+}
+
+static void
+out_geojson_test_nonfinite(void)
+{
+	LWGEOM *g;
+	lwvarlena_t *v;
+
+	do_geojson_nonfinite((LWGEOM *)lwpoint_make2d(SRID_UNKNOWN, NAN, 1.0), 0);
+	do_geojson_nonfinite((LWGEOM *)lwpoint_make2d(SRID_UNKNOWN, INFINITY, 1.0), 0);
+	do_geojson_nonfinite((LWGEOM *)lwpoint_make2d(SRID_UNKNOWN, -INFINITY, 1.0), 0);
+	do_geojson_nonfinite((LWGEOM *)lwpoint_make3dz(SRID_UNKNOWN, 1.0, 2.0, NAN), 0);
+	do_geojson_nonfinite((LWGEOM *)lwpoint_make2d(SRID_UNKNOWN, INFINITY, 1.0), 1);
+
+	/* M ordinates are omitted in GeoJSON so non-finite M stays valid */
+	g = (LWGEOM *)lwpoint_make3dm(SRID_UNKNOWN, 1.0, 2.0, NAN);
+	v = lwgeom_to_geojson(g, NULL, 15, 0);
+	ASSERT_VARLENA_EQUAL(v, "{\"type\":\"Point\",\"coordinates\":[1,2]}");
+	lwfree(v);
+	lwgeom_free(g);
+
+	do_geojson_test("POINT EMPTY", "{\"type\":\"Point\",\"coordinates\":[]}", NULL, 15, 0);
+}
+
 /*
 ** Used by test harness to register the tests in this file.
 */
@@ -284,4 +365,5 @@ void out_geojson_suite_setup(void)
 	PG_ADD_TEST(suite, out_geojson_test_srid);
 	PG_ADD_TEST(suite, out_geojson_test_bbox);
 	PG_ADD_TEST(suite, out_geojson_test_geoms);
+	PG_ADD_TEST(suite, out_geojson_test_nonfinite);
 }

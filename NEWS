@@ -168,6 +168,7 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Enhancements *
 
+ - #2192, GT-1288, GH-992, ST_Split point tolerance (Darafei Praliaskouski)
  - #2998, GT-381, [topology] Refresh primitive-table statistics after
           ST_CreateTopoGeo bulk population (Darafei Praliaskouski)
  - #5119, #5334, GT-406, [topology] Allow COPY and INSERT RETURNING on edge
@@ -222,6 +223,22 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Bug Fixes *
 
+ - #6169, GT-1329, Preserve empty members of GeometryCollection in
+          ST_AsGeoJSON, geometry JSON casts, ST_GeomFromGeoJSON and
+          ST_Force2D (reported by Colin McDonnell; fixed by Darafei
+          Praliaskouski)
+ - #6168, GT-1328, Reject non-finite (NaN and Infinity) coordinates in
+          ST_AsGeoJSON and geometry JSON casts (reported by Colin McDonnell;
+          fixed by Darafei Praliaskouski)
+ - GT-1319, Treat rings that close on -0 against 0 as closed, so
+          ValidateTopology no longer fails on such edge rings with "shell must
+          be closed" (Darafei Praliaskouski)
+ - GT-1306, [topology] Enforce hierarchical layer integrity with a
+          self-referencing layer_child_fkey foreign key on topology.layer,
+          reject dropping child layers referenced by parent layers in
+          DropTopoGeometryColumn and DropTopoGeometryTable across all
+          transaction isolation levels, and drop layers parent-first in
+          DropTopology (Darafei Praliaskouski)
  - GT-1307, [topology] Scope ValidateTopologyRelation to the target topology's
           layers and detect coincident 2D XY nodes with differing Z in
           ValidateTopology (Darafei Praliaskouski)
@@ -292,6 +309,10 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (Darafei Praliaskouski)
  - GT-1120, [raster] Accept AWS_PROFILE in postgis.gdal_vsi_options on GDAL
           versions whose option list omits it (Darafei Praliaskouski)
+ - GT-1312, [topology] Fix ST_GetFaceEdges omitting edges when edges contain
+          repeated consecutive vertices; it now also lists dangling edges in
+          both directions and accepts the universe face of a topology with
+          several connected components (Darafei Praliaskouski)
  - GT-1095, Keep GEOS simplicity errors distinct from false topology results
           (Darafei Praliaskouski)
  - GT-1095, Preserve point-in-curve errors instead of reporting boundary
