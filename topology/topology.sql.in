@@ -1869,6 +1869,7 @@ LANGUAGE 'plpgsql' VOLATILE STRICT;
 #include "sql/query/GetFaceContainingPoint.sql.in"
 #include "sql/query/PointOnFace.sql.in"
 #include "sql/query/FindVertexSegmentPairsBelowDistance.sql.in"
+#include "sql/query/GetFaceMaximalOuterRing.sql.in"
 
 --  Populating
 #include "sql/populate.sql.in"
@@ -1881,6 +1882,7 @@ LANGUAGE 'plpgsql' VOLATILE STRICT;
 #include "sql/topogeometry/type.sql.in"
 #include "sql/topogeometry/srid.sql.in"
 #include "sql/topogeometry/extent.sql.in"
+#include "sql/topogeometry/pointonsurface.sql.in"
 #include "sql/topogeometry/cleartopogeom.sql.in"
 #include "sql/topogeometry/simplify.sql.in"
 #include "sql/topogeometry/totopogeom.sql.in"
@@ -1918,6 +1920,7 @@ CREATE OR REPLACE FUNCTION topology.EdgeMerge(atopology varchar, signed_edge_id 
 #include "sql/manage/RenameTopology.sql.in"
 #include "sql/manage/ValidateTopology.sql.in"
 #include "sql/manage/ValidateTopologyRelation.sql.in"
+#include "sql/topogeometry/IsValid.sql.in"
 #include "sql/manage/ValidateTopologyPrecision.sql.in"
 #include "sql/manage/MakeTopologyPrecise.sql.in"
 #include "sql/manage/TotalTopologySize.sql.in"
@@ -1933,6 +1936,8 @@ CREATE OR REPLACE FUNCTION topology.EdgeMerge(atopology varchar, signed_edge_id 
 CREATE OR REPLACE FUNCTION topology.postgis_topology_scripts_installed() RETURNS text
 	AS _POSTGIS_SQL_SELECT_POSTGIS_SCRIPTS_VERSION
 	LANGUAGE 'sql' IMMUTABLE;
+
+#include "sql/topogeometry/geometry_search_path.sql.in"
 
 -- Make sure topology is in database search path --
 SELECT topology.AddToSearchPath('topology'::varchar);

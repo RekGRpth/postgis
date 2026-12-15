@@ -877,6 +877,40 @@ rt_bandstats rt_band_get_summary_stats(rt_band band,
 				       double *cM,
 				       double *cQ);
 
+typedef struct {
+	double value;
+	double correction;
+} rt_compensated_sum;
+
+/* Signed base-2^30 digits. The first bit is worth 2^-1080 and the
+ * last word has room for the sum of UINT64_MAX binary64 values. */
+typedef struct {
+	int64_t digits[73];
+	int low;
+	int high;
+	double nonfinite;
+} rt_pixel_sum;
+
+/* Scale differences by a power of two. Compensate both the running
+ * mean and the second moment to preserve small increments. */
+typedef struct {
+	uint64_t count;
+	double unit;
+	rt_compensated_sum mean;
+	rt_compensated_sum m2;
+	double min, max;
+	rt_pixel_sum sum;
+	/* Largest pixels squared in units of 2^1860, with room for a 64-bit count. */
+	int64_t squares[9];
+	bool sampled;
+} rt_coverage_moments;
+
+void rt_band_get_coverage_moments(rt_band band, bool exclude_nodata_value, double sample, rt_coverage_moments *moments);
+void rt_coverage_moments_merge(rt_coverage_moments *dst, const rt_coverage_moments *src);
+double rt_coverage_sum(const rt_coverage_moments *coverage);
+double rt_coverage_mean(const rt_coverage_moments *coverage);
+double rt_coverage_stddev(const rt_coverage_moments *coverage, bool sampled);
+
 /**
  * Count the distribution of data
  *
@@ -1037,6 +1071,19 @@ rt_raster rt_raster_new(uint32_t width, uint32_t height);
 rt_raster rt_raster_from_wkb(const uint8_t *wkb, uint32_t wkbsize);
 
 /**
+ * Construct an rt_raster from a binary WKB representation, rejecting invalid
+ * endianness flags and trailing unparsed bytes.
+ *
+ * @param wkb : an octet stream
+ * @param wkbsize : size (in bytes) of the wkb octet stream
+ *
+ * @return an rt_raster or NULL on error (out of memory or
+ *         malformed WKB).
+ *
+ */
+rt_raster rt_raster_from_wkb_strict(const uint8_t *wkb, uint32_t wkbsize);
+
+/**
  * Construct an rt_raster from a text HEXWKB representation
  *
  * @param hexwkb : an hex-encoded stream
@@ -1082,6 +1129,9 @@ char *rt_raster_to_hexwkb(rt_raster raster, int outasin, uint32_t *hexwkbsize);
  * @param raster : the raster to destroy
  */
 void rt_raster_destroy(rt_raster raster);
+
+/* Destroy a raster that owns its bands, such as a deserialized raster. */
+void rt_raster_destroy_with_bands(rt_raster raster);
 
 /* Get number of bands */
 uint16_t rt_raster_get_num_bands(rt_raster raster);

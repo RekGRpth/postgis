@@ -84,6 +84,27 @@ BEGIN
 	IF (SELECT pg_catalog.count(*) FROM upgrade_test.topogeometry_upgrade_audit) <> 0 THEN
 		RAISE EXCEPTION 'application audit trigger fired during TopoGeometry migration';
 	END IF;
+	IF NOT EXISTS (
+		SELECT 1 FROM pg_catalog.pg_trigger
+		WHERE tgrelid = 'upgrade_test.partitioned_carrier_leaf_a'::regclass
+		  AND tgname = 'partition_tg' AND tgenabled = 'D'
+		  AND pg_catalog.obj_description(oid, 'pg_trigger') = 'disabled on this leaf') THEN
+		RAISE EXCEPTION 'partition trigger state or comment changed during upgrade';
+	END IF;
+	IF pg_catalog.current_setting('server_version_num')::integer < 150000 AND NOT EXISTS (
+		SELECT 1 FROM pg_catalog.pg_trigger
+		WHERE tgrelid = 'upgrade_test.partitioned_carrier_leaf_a'::regclass
+		  AND tgname = 'leaf_trigger' AND tgparentid <> 0) THEN
+		RAISE EXCEPTION 'partition trigger lost its local name during upgrade';
+	END IF;
+	INSERT INTO upgrade_test.partitioned_carrier VALUES
+		(21, '(1,1,42,2)'), (22, '(1,1,43,2)'),
+		(71, '(1,1,42,2)'), (72, '(1,1,43,2)');
+	IF (SELECT pg_catalog.array_agg(k ORDER BY k) FROM upgrade_test.topogeometry_upgrade_audit)
+		IS DISTINCT FROM ARRAY[22,71] THEN
+		RAISE EXCEPTION 'partition triggers fired on the wrong rows after upgrade';
+	END IF;
+	DELETE FROM upgrade_test.partitioned_carrier WHERE k IN (21, 22, 71, 72);
 	IF (SELECT fired FROM upgrade_test.always_trigger_fires) <> 0 THEN
 		RAISE EXCEPTION 'ENABLE ALWAYS trigger fired during Pure DDL TopoGeometry migration';
 	END IF;
@@ -191,9 +212,35 @@ BEGIN
 			WHERE conrelid = 'upgrade_test.inherited_feature_child'::regclass
 			  AND conname = 'check_inherited_tg'), 'pg_constraint')
 			IS DISTINCT FROM 'preserve inherited check comment'
-		OR (SELECT count(*) FROM upgrade_test.inherited_feature) <> 2
+		OR NOT EXISTS (
+			SELECT 1 FROM pg_catalog.pg_constraint AS child
+			JOIN pg_catalog.pg_constraint AS sibling ON sibling.conname = child.conname
+			WHERE child.conrelid = 'upgrade_test.inherited_feature_local'::regclass
+			  AND sibling.conrelid = 'upgrade_test.inherited_feature_child'::regclass
+			  AND child.conname = 'check_inherited_tg'
+			  AND child.conislocal AND NOT sibling.conislocal
+			  AND child.coninhcount = 1 AND sibling.coninhcount = 1
+			  AND pg_catalog.pg_get_constraintdef(child.oid) = pg_catalog.pg_get_constraintdef(sibling.oid))
+		OR (SELECT (tg).id FROM upgrade_test.inherited_feature_local) IS DISTINCT FROM 42
+		OR (SELECT count(*) FROM upgrade_test.inherited_feature) <> 3
 		OR (SELECT count(*) FROM upgrade_test.inherited_feature_child) <> 1 THEN
 		RAISE EXCEPTION 'inherited TopoGeometry constraints or rows were not restored';
+	END IF;
+	IF (SELECT count(*) FROM pg_catalog.pg_constraint
+		WHERE conrelid IN ('upgrade_test.inherited_feature'::regclass,
+			'upgrade_test.inherited_feature_child'::regclass, 'upgrade_test.inherited_feature_local'::regclass)
+		  AND conname = 'child_valid'
+		  AND convalidated = (conrelid = 'upgrade_test.inherited_feature_child'::regclass)) <> 3 THEN
+		RAISE EXCEPTION 'inherited CHECK validation changed during upgrade';
+	END IF;
+	IF pg_catalog.current_setting('server_version_num')::integer >= 190000 THEN
+		IF (SELECT count(*) FROM pg_catalog.pg_constraint
+			WHERE conrelid IN ('upgrade_test.inherited_feature'::regclass,
+				'upgrade_test.inherited_feature_child'::regclass, 'upgrade_test.inherited_feature_local'::regclass)
+			  AND conname = 'child_enforced' AND convalidated = conenforced
+			  AND conenforced = (conrelid = 'upgrade_test.inherited_feature_child'::regclass)) <> 3 THEN
+			RAISE EXCEPTION 'inherited CHECK enforcement changed during upgrade';
+		END IF;
 	END IF;
 	IF NOT EXISTS (
 		SELECT 1 FROM pg_catalog.pg_indexes
@@ -649,6 +696,8 @@ DROP TRIGGER topogeometry_upgrade_always_probe ON upgrade_test.generated_carrier
 DROP FUNCTION upgrade_test.always_trigger_probe();
 DROP TABLE upgrade_test.always_trigger_fires;
 DROP TRIGGER topogeometry_upgrade_audit ON upgrade_test.generated_carrier;
+DROP TRIGGER partition_tg ON upgrade_test.partitioned_carrier;
+DROP TRIGGER partition_tg_disabled ON upgrade_test.partitioned_carrier;
 DROP FUNCTION upgrade_test.audit_topogeometry_upgrade();
 DROP TABLE upgrade_test.topogeometry_upgrade_audit;
 
@@ -1222,6 +1271,45 @@ BEGIN
 END;
 $$;
 
+DO $face_constraint_checks$
+BEGIN
+  IF (SELECT count(*)
+      FROM pg_catalog.pg_constraint
+      WHERE conrelid IN ('upgrade_edge_triggers.node'::regclass,
+                        'upgrade_edge_triggers.edge_data'::regclass)
+        AND conname IN ('face_exists', 'left_face_exists', 'right_face_exists')
+        AND contype = 'f' AND condeferrable AND NOT condeferred AND convalidated) <> 3 THEN
+    RAISE EXCEPTION 'standard face foreign keys did not become initially immediate and deferrable';
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint
+                 WHERE conrelid = 'upgrade_test.node'::regclass
+                   AND conname = 'face_exists' AND contype = 'c') THEN
+    RAISE EXCEPTION 'custom face_exists constraint changed during topology upgrade';
+  END IF;
+END
+$face_constraint_checks$;
+
+-- Load the referencing rows first, just as on a newly created topology.
+-- COMMIT checks all three references against the faces inserted last.
+BEGIN;
+SET CONSTRAINTS upgrade_edge_triggers.face_exists,
+                upgrade_edge_triggers.left_face_exists,
+                upgrade_edge_triggers.right_face_exists DEFERRED;
+INSERT INTO upgrade_edge_triggers.node(node_id, containing_face, geom)
+VALUES (200, 200, 'POINT(2 2)');
+INSERT INTO upgrade_edge_triggers.edge(edge_id, start_node, end_node,
+                                       next_left_edge, next_right_edge,
+                                       left_face, right_face, geom)
+VALUES (200, 100, 101, -200, 200, 200, 201, 'LINESTRING(0 0,1 0)');
+INSERT INTO upgrade_edge_triggers.face(face_id) VALUES (200), (201);
+COMMIT;
+
+-- Leave the existing nodes for the edge trigger tests.
+DELETE FROM upgrade_edge_triggers.edge_data WHERE edge_id = 200;
+DELETE FROM upgrade_edge_triggers.node WHERE node_id = 200;
+DELETE FROM upgrade_edge_triggers.face WHERE face_id IN (200, 201);
+
 DO $edge_trigger_upgrade$
 DECLARE
 	inserted_edge_id bigint;
@@ -1622,6 +1710,14 @@ BEGIN
 	END IF;
 END
 $edge_trigger_guard_check$ LANGUAGE plpgsql;
+
+-- #4862: the old body would call helpers removed in 3.8.
+SELECT count(*) FROM upgrade_test.validation_issues;
+DROP VIEW upgrade_test.validation_issues;
+
+-- The core cleanup ran while the view still needed the old ValidateTopology.
+-- Retry now so its return type can be dropped with postgis_topology.
+\i :regdir/hooks/drop-deprecated-functions.sql
 
 SELECT topology.DropTopology('upgrade_edge_triggers');
 SELECT topology.DropTopology('upgrade_test');

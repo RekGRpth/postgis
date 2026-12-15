@@ -254,6 +254,7 @@
 				<simplelist type="vert" columns="3">
 					<member>amorevosgeo</member>
 					<member><link xlink:href="https://github.com/amwps290">@amwps290</link> (GitHub user)</member>
+					<member><link xlink:href="https://gitea.osgeo.org/cymed">cymed</link></member>
 					<member>davidsmith9</member>
 					<member>dmyzl</member>
 					<member><link xlink:href="https://github.com/dovkoy">dovkoy</link> (GitHub user)</member>
@@ -273,9 +274,11 @@
 					<member>Andreas Forø Tollefsen</member>
 					<member>Andreas Neumann</member>
 					<member>Andreas Schild</member>
+					<member>Andrés Maneiro</member>
 					<member>Andrew Gierth</member>
 					<member>Andrew Harvey</member>
 					<member>Andrew Kroh</member>
+					<member>Andrew W. Hill</member>
 					<member>Anne Ghisla</member>
 					<member>Antoine Bajolet</member>
 					<member>Ariel Mashraki</member>
@@ -312,6 +315,7 @@
 					<member>Christopher DeMars</member>
 					<member>Colin McDonnell</member>
 					<member>Constantinos Patsakis</member>
+					<member>Cyrille Berger</member>
 					<member>Dan Faudemer</member>
 					<member>Dan Levy</member>
 					<member>Dane Springmeyer</member>
@@ -380,6 +384,7 @@
 					<member>Jim Keener</member>
 					<member>Joe Conway</member>
 					<member>John Carmack</member>
+					<member>Johnny Kao</member>
 					<member>Jonne Savolainen</member>
 					<member>Jörg Habenicht</member>
 					<member>Jorge Gustavo Rocha</member>
@@ -449,9 +454,11 @@
 					<member>Pawel Ostrowski</member>
 					<member>Peter Hopfgartner</member>
 					<member>Peter Nguyen</member>
+					<member><link xlink:href="https://github.com/xificurk">Petr Morávek</link></member>
 					<member>Pierre Cardinal</member>
 					<member>Qing Liu</member>
 					<member>Rafal Magda</member>
+					<member>Raffaele Morelli</member>
 					<member>Ralph Mason</member>
 					<member>Rebecca Turner</member>
 					<member>Rémi Cura</member>
@@ -539,6 +546,7 @@
 				<listitem><simpara><link xlink:href="https://www.google.com">Google</link></simpara></listitem>
 				<listitem><simpara><link xlink:href="https://www.highgo.com">HighGo</link></simpara></listitem>
 				<listitem><simpara>Hunter Systems Group</simpara></listitem>
+				<listitem><simpara><link xlink:href="https://icarto.es/">iCarto</link></simpara></listitem>
 				<listitem><simpara><link xlink:href="https://iitmpravartak.org.in/">IITM Pravartak Security Team</link></simpara></listitem>
 				<listitem><simpara><link xlink:href="https://pti-agriambio.csic.es">INIA-CSIC</link></simpara></listitem>
 				<listitem><simpara><link xlink:href="https://www.isciences.com">ISciences, LLC</link></simpara></listitem>

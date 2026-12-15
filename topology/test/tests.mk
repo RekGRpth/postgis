@@ -59,6 +59,7 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/getedgebypoint.sql \
 	$(top_srcdir)/topology/test/regress/getfacebypoint.sql \
 	$(top_srcdir)/topology/test/regress/getfacecontainingpoint.sql \
+	$(top_srcdir)/topology/test/regress/getfacemaximalouterring.sql \
 	$(top_srcdir)/topology/test/regress/getnodebypoint.sql \
 	$(top_srcdir)/topology/test/regress/getnodeedges.sql \
 	$(top_srcdir)/topology/test/regress/getringedges.sql \
@@ -66,6 +67,7 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/gettopogeomelements.sql \
 	$(top_srcdir)/topology/test/regress/gettopogeomelements_large.sql \
 	$(top_srcdir)/topology/test/regress/gml.sql \
+	$(top_srcdir)/topology/test/regress/isvalid.sql \
 	$(top_srcdir)/topology/test/regress/layertrigger.sql \
 	$(top_srcdir)/topology/test/regress/legacy_invalid.sql \
 	$(top_srcdir)/topology/test/regress/legacy_predicate.sql \
@@ -74,8 +76,10 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/maketopologyprecise.sql \
 	$(top_srcdir)/topology/test/regress/nextedge_signs.sql \
 	$(top_srcdir)/topology/test/regress/pointonface.sql \
+	$(top_srcdir)/topology/test/regress/pointonsurface.sql \
 	$(top_srcdir)/topology/test/regress/polygonize.sql \
 	$(top_srcdir)/topology/test/regress/populate_topology_layer.sql \
+	$(top_srcdir)/topology/test/regress/removeedges.sql \
 	$(top_srcdir)/topology/test/regress/removeunusedprimitives.sql \
 	$(top_srcdir)/topology/test/regress/recomputeedgelinking.sql \
 	$(top_srcdir)/topology/test/regress/renametopogeometrycolumn.sql \
@@ -109,6 +113,7 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/topogeo_addlinestring_robust.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addlinestring_6122.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addlinestring_5990_5840.sql \
+	$(top_srcdir)/topology/test/regress/topogeo_addlinestring_3787.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addlinestring_5786.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addlinestring.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addpoint_merge_edges.sql \
@@ -130,6 +135,7 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/topologysummary.sql \
 	$(top_srcdir)/topology/test/regress/totaltopologysize.sql \
 	$(top_srcdir)/topology/test/regress/totopogeom.sql \
+	$(top_srcdir)/topology/test/regress/totopogeom_existing.sql \
 	$(top_srcdir)/topology/test/regress/updatetopologysrid.sql \
 	$(top_srcdir)/topology/test/regress/upgradetopology.sql \
 	$(top_srcdir)/topology/test/regress/validatetopologyprecision.sql \

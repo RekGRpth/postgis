@@ -243,11 +243,11 @@ number and an edge number.
 		<refentry xml:id="validatetopology_returntype">
             <refnamediv>
                 <refname>validatetopology_returntype</refname>
-                    <refpurpose>A composite type that consists of an error message and id1 and id2 to denote location of error.  This is the return type for <varname>ValidateTopology</varname>.</refpurpose>
+                    <refpurpose>Legacy composite type for topology validation results.</refpurpose>
                 </refnamediv>
             <refsection>
             <title>Description</title>
-            <para>A composite type that consists of an error message and two integers.  The <xref linkend="ValidateTopology"/> function returns a set of these to denote validation errors and the id1 and id2 to denote the ids of the topology objects involved in the error.</para>
+            <para>Before PostGIS 3.8, <xref linkend="ValidateTopology"/> returned this composite type. It remains available for stored values and dependent objects.</para>
                 <informaltable tabstyle="styledtable">
                     <tgroup cols="3">
                         <thead>
@@ -263,17 +263,17 @@ number and an edge number.
                                 <entry><type>varchar</type></entry>
                                 <entry>
                                     <para>Denotes the type of error.</para>
-                                    <para>Current error descriptors are: coincident nodes, edge crosses node, edge not simple, edge end node geometry mismatch, edge start node geometry mismatch, face overlaps face, face within face.</para>
+                                    <para>See <xref linkend="ValidateTopology"/> for the list of validation errors.</para>
                                 </entry>
                             </row>
                             <row>
                                 <entry><varname>id1</varname></entry>
-                                <entry><type>integer</type></entry>
+                                <entry><type>bigint</type></entry>
                                 <entry>Denotes the identifier of the edge, face, or node in error.</entry>
                             </row>
                             <row>
                                 <entry><varname>id2</varname></entry>
-                                <entry><type>integer</type></entry>
+                                <entry><type>bigint</type></entry>
                                 <entry>For errors that involve two objects, denotes the secondary edge or node.</entry>
                             </row>
                         </tbody>
@@ -1165,15 +1165,18 @@ SELECT topology.DropOrphanedTopoGeometries('city_data');</programlisting>
 			<refnamediv>
 				<refname>ValidateTopology</refname>
 
-				<refpurpose>Returns a set of validatetopology_returntype objects detailing issues with topology.</refpurpose>
+				<refpurpose>Returns one row for each topology validation error.</refpurpose>
 			</refnamediv>
 
 			<refsynopsisdiv>
 				<funcsynopsis>
 					<funcprototype>
-					<funcdef>setof validatetopology_returntype <function>ValidateTopology</function></funcdef>
+					<funcdef>setof record <function>ValidateTopology</function></funcdef>
 					<paramdef><type>varchar </type> <parameter>toponame</parameter></paramdef>
 					<paramdef choice="opt"><type>geometry</type> <parameter>bbox</parameter></paramdef>
+					<paramdef><type>varchar </type> <parameter>OUT error</parameter></paramdef>
+					<paramdef><type>bigint </type> <parameter>OUT id1</parameter></paramdef>
+					<paramdef><type>bigint </type> <parameter>OUT id2</parameter></paramdef>
 					</funcprototype>
 				</funcsynopsis>
 			</refsynopsisdiv>
@@ -1182,9 +1185,8 @@ SELECT topology.DropOrphanedTopoGeometries('city_data');</programlisting>
                 <title>Description</title>
 
                 <para>
-Returns a set of <xref linkend="validatetopology_returntype"/> objects
-detailing issues with topology, optionally limiting the check to the
-area specified by the <varname>bbox</varname> parameter.
+Returns the error description and identifiers of the affected topology
+objects. The optional <varname>bbox</varname> limits the area checked.
                 </para>
 
                 <para>List of possible errors, what they mean and what the returned ids represent are displayed below:</para>
@@ -1419,6 +1421,7 @@ More than a one ring of edges indicate the same face on its interior.
                 <para role="enhanced" conformance="2.0.0">Enhanced: 2.0.0 more efficient edge crossing detection and fixes for false positives that were existent in prior versions.</para>
                 <para role="changed" conformance="2.2.0">Changed: 2.2.0 values for id1 and id2 were swapped for 'edge crosses node' to be consistent with error description.</para>
                 <para role="changed" conformance="3.2.0">Changed: 3.2.0 added optional bbox parameter, perform face labeling and edge linking checks.</para>
+                <para role="changed" conformance="3.8.0">Changed: 3.8.0 returns a table with the same three columns as the previous composite type. Recreate dependent views to use the new signature.</para>
 			</refsection>
 
 
@@ -1442,15 +1445,18 @@ face without edges |   1 |
 			<refnamediv>
 				<refname>ST_ValidateTopoGeo</refname>
 
-				<refpurpose>Returns a set of validatetopology_returntype objects detailing issues with topology.</refpurpose>
+				<refpurpose>Returns one row for each topology validation error.</refpurpose>
 			</refnamediv>
 
 			<refsynopsisdiv>
 				<funcsynopsis>
 					<funcprototype>
-					<funcdef>setof validatetopology_returntype <function>ST_ValidateTopoGeo</function></funcdef>
+					<funcdef>setof record <function>ST_ValidateTopoGeo</function></funcdef>
 					<paramdef><type>varchar </type> <parameter>toponame</parameter></paramdef>
 					<paramdef choice="opt"><type>geometry</type> <parameter>bbox</parameter></paramdef>
+					<paramdef><type>varchar </type> <parameter>OUT error</parameter></paramdef>
+					<paramdef><type>bigint </type> <parameter>OUT id1</parameter></paramdef>
+					<paramdef><type>bigint </type> <parameter>OUT id2</parameter></paramdef>
 					</funcprototype>
 				</funcsynopsis>
 			</refsynopsisdiv>
@@ -1512,7 +1518,91 @@ relation table of the topology.
 			<!-- Optionally add a "See Also" section -->
 			<refsection>
 				<title>See Also</title>
-				<para><xref linkend="ValidateTopology"/></para>
+				<para><xref linkend="ValidateTopology"/>, <xref linkend="Topology_IsValid"/></para>
+			</refsection>
+		</refentry>
+
+		<refentry xml:id="Topology_IsValid">
+			<refnamediv>
+				<refname>IsValid</refname>
+				<refpurpose>Tests whether a TopoGeometry is structurally valid.</refpurpose>
+			</refnamediv>
+
+			<refsynopsisdiv>
+				<funcsynopsis>
+					<funcprototype>
+						<funcdef>boolean <function>IsValid</function></funcdef>
+						<paramdef><type>TopoGeometry</type> <parameter>tg</parameter></paramdef>
+					</funcprototype>
+				</funcsynopsis>
+			</refsynopsisdiv>
+
+			<refsection>
+				<title>Description</title>
+				<para>Checks that the TopoGeometry belongs to a registered topology and layer
+				and that its memberships have the expected types and refer to existing
+				nodes, edges, faces, or child TopoGeometries.</para>
+				<para>Hierarchical components must have distinct child memberships, and
+				each primitive must belong to a single leaf component. Opposite edge
+				directions identify the same edge. Both orientations of an edge may
+				occur in one leaf component.</para>
+				<para>A TopoGeometry with no membership rows is empty. A relationship to
+				a child with no membership rows is invalid. The check uses topology
+				membership rows and does not require rows in the feature tables.</para>
+				<para>Use <xref linkend="ValidateTopology"/> to check the consistency of
+				the topology primitives themselves.</para>
+				<para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+			</refsection>
+
+			<refsection>
+				<title>Examples</title>
+				<para>Build two routes from the same first leg. Leg 2 meets leg 1
+				at a node. Leg 3 follows the same edge as leg 1 in reverse.
+				Both legs are valid on their own, but only the first route
+				uses each edge once.</para>
+				<para>Create the routes in a separate statement so that
+				<function>IsValid</function> can see their membership rows.</para>
+<programlisting language="sql">BEGIN;
+DO $$
+BEGIN
+  PERFORM topology.CreateTopology('route_check', 0);
+  CREATE TABLE route_check.routes (id integer);
+  PERFORM topology.AddTopoGeometryColumn(
+    'route_check', 'route_check.routes'::regclass, 'leg', 1, 'LINE');
+  PERFORM topology.AddTopoGeometryColumn(
+    'route_check', 'route_check.routes'::regclass, 'route', 2, 'LINE', 1);
+END;
+$$;
+
+INSERT INTO route_check.routes (id, leg)
+SELECT id, topology.toTopoGeom(geom, 'route_check', 1)
+FROM (VALUES
+  (1, 'LINESTRING(0 0,1 0)'::geometry),
+  (2, 'LINESTRING(1 0,2 0)'::geometry),
+  (3, 'LINESTRING(1 0,0 0)'::geometry)
+) AS legs(id, geom);
+
+UPDATE route_check.routes AS other
+SET route = topology.CreateTopoGeom('route_check', 2, 2,
+  ARRAY[ARRAY[(first.leg).id, 1], ARRAY[(other.leg).id, 1]]
+    ::topology.TopoElementArray)
+FROM route_check.routes AS first
+WHERE first.id = 1 AND other.id IN (2, 3);
+
+SELECT id, topology.IsValid(leg) AS leg_valid,
+       topology.IsValid(route) AS route_valid
+FROM route_check.routes WHERE route IS NOT NULL ORDER BY id;
+ROLLBACK;</programlisting>
+<screen> id | leg_valid | route_valid
+----+-----------+-------------
+  2 | t         | t
+  3 | t         | f
+(2 rows)</screen>
+			</refsection>
+
+			<refsection>
+				<title>See Also</title>
+				<para><xref linkend="ValidateTopology"/>, <xref linkend="ValidateTopologyRelation"/></para>
 			</refsection>
 		</refentry>
 
@@ -1958,11 +2048,22 @@ data changes committed by other sessions (or updates queried from
 				<para>Set <varname>hasz</varname> to true to store Z coordinates.
 				It defaults to false. Connectivity is determined in XY.
 				Edges that cross in XY share a node at the crossing even when
-				their Z coordinates differ.</para>
+				their Z coordinates differ. When <xref linkend="TopoGeo_AddLineString"/>
+				splits an existing edge at a crossing, the node takes the Z
+				interpolated along that edge. Newly inserted edge endpoints
+				at the node use its Z.</para>
 
                 <para><varname>topoid</varname> optional explicit identifier (allows deterministic topology id assignment, needs to be unique)</para>
 
                 <para><varname>useslargeids</varname> optional, defaults to false. If true, the topology will be created to support large ids (int8) for topology and primitive ids.</para>
+
+                <para>Face references in <varname>node</varname> and <varname>edge_data</varname>
+                are checked at the end of each statement by default. Within a transaction,
+                use <code>SET CONSTRAINTS</code> with the schema-qualified constraint names
+                <varname>face_exists</varname>, <varname>left_face_exists</varname>, and
+                <varname>right_face_exists</varname> to defer these checks until commit.
+                The PostGIS Topology extension upgrade also makes these standard constraints
+                deferrable on existing topologies.</para>
 
                 <para>This is similar to the SQL/MM <xref linkend="ST_InitTopoGeo"/> but has more functionality.</para>
 
@@ -2272,6 +2373,9 @@ Adds a point to an existing topology using a tolerance and possibly splitting an
 Adds a point to an existing topology and returns its identifier.
 The given point will snap to existing nodes or edges within given tolerance.
 An existing edge may be split by the snapped point.
+When a point splits an edge in a topology with Z, the new node and both
+edge ends take the Z of the supplied point. Snapping to an existing node
+leaves its Z unchanged.
                 </para>
                 <para>
 The input point SRID must match the SRID of the topology.
@@ -2368,6 +2472,14 @@ Existing edges and faces may be split by the line.  New nodes and faces may be a
                 </para>
 
                 <para>
+In a topology with Z, crossings are determined in XY. A new node on an
+existing edge takes its Z from that edge, interpolated at the crossing.
+The incoming line uses that Z at the node. This preserves the shape of
+the stored edge, so loading the lines in reverse order can give a different
+elevation at the crossing.
+                </para>
+
+                <para>
 The returned edge identifiers may be either existing edges or newly
 created edges as needed to fully represent the input line as closely
 as possible.
@@ -2411,6 +2523,38 @@ up to caller, see <xref linkend="Topology_StatsManagement"/>.
                 <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 added support for passing a topology record.</para>
 			</refsection>
 
+
+			<refsection>
+				<title>Examples</title>
+				<para>A horizontal line at elevation 0 crosses a vertical line at
+				elevation 10. The horizontal line is loaded first, so the four
+				edges meet at <literal>POINT Z (5 0 0)</literal>.</para>
+<programlisting language="sql" role="example-test">CREATE OR REPLACE FUNCTION pg_temp.crossing_edges()
+RETURNS SETOF geometry
+LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM topology.CreateTopology('crossing_z', 0, 0, true);
+  PERFORM topology.TopoGeo_AddLineString(
+    'crossing_z', 'LINESTRING Z (0 0 0,10 0 0)'::geometry);
+  PERFORM topology.TopoGeo_AddLineString(
+    'crossing_z', 'LINESTRING Z (5 -5 10,5 5 10)'::geometry);
+  RETURN QUERY SELECT geom FROM crossing_z.edge_data;
+  PERFORM topology.DropTopology('crossing_z');
+END;
+$$;
+
+SELECT ST_AsText(geom) AS edge
+FROM pg_temp.crossing_edges() AS e(geom)
+ORDER BY ST_X(ST_StartPoint(geom)), ST_Y(ST_StartPoint(geom)),
+         ST_X(ST_EndPoint(geom));</programlisting>
+<screen xml:id="TopoGeo_AddLineString_crossing_z" role="text-primary">             edge
+------------------------------
+ LINESTRING Z (0 0 0,5 0 0)
+ LINESTRING Z (5 -5 10,5 0 0)
+ LINESTRING Z (5 0 0,5 5 10)
+ LINESTRING Z (5 0 0,10 0 0)
+(4 rows)</screen>
+			</refsection>
 
 			<!-- Optionally add a "See Also" section -->
 			<refsection>
@@ -2643,6 +2787,16 @@ Existing edges and faces may be split as a consequence of the load.
 The input geometry SRID must match the SRID of the topology.
                 </para>
 
+                <para>
+To load several geometries into a populated topology as one batch, call this
+function within a transaction. When the standard face foreign keys are
+deferrable, use <command>SET CONSTRAINTS</command> to check them at commit.
+A foreign-key violation at commit rolls back the batch.
+The loader still updates edges and faces incrementally as it processes the
+input. For bulk construction of an empty topology, see
+<xref linkend="ST_CreateTopoGeo"/>.
+                </para>
+
                 <note><para>
 Updating statistics about topologies being loaded via this function is
 up to caller, see <xref linkend="Topology_StatsManagement"/>.
@@ -2654,6 +2808,21 @@ up to caller, see <xref linkend="Topology_StatsManagement"/>.
                 <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 added support for passing a topology record.</para>
 			</refsection>
 
+
+            <refsection>
+                <title>Examples</title>
+                <para>
+Load geometries from a staging table into the existing
+<varname>city_topo</varname> topology in a single transaction.
+                </para>
+                <programlisting>BEGIN;
+SET CONSTRAINTS city_topo.face_exists,
+                city_topo.left_face_exists,
+                city_topo.right_face_exists DEFERRED;
+SELECT topology.TopoGeo_LoadGeometry('city_topo', geom)
+FROM staging_geometries;
+COMMIT;</programlisting>
+            </refsection>
 
 			<!-- Optionally add a "See Also" section -->
 			<refsection>
@@ -3154,7 +3323,8 @@ modifying the original edge and adding a new edge.
 Updates all existing joined edges and relationships accordingly.
 Returns the identifier of the newly added node.
 				</para>
-				<para>The point must be in the interior of the specified edge.
+				<para>The point must be in the interior of the specified edge in XY.
+				In a topology with Z, the split node takes the Z interpolated along the edge.
 				A nearby point can raise <literal>SQL/MM Spatial exception - point not on edge</literal>,
 				even when it was computed with <xref linkend="ST_ClosestPoint"/>.
 				To load a nearby point feature into a registered layer, use
@@ -3447,6 +3617,7 @@ Split an edge with edge id <varname>anedge</varname> by creating a
 new node with point location <varname>apoint</varname> along current
 edge, deleting the original edge and replacing it with two new edges.
 Returns the id of the new node created that joins the new edges.
+In a topology with Z, the split node takes the Z interpolated along the edge.
 Updates all existing joined edges and relationships accordingly.
 		</para>
 
@@ -4064,6 +4235,67 @@ FROM topology.ST_GetFaceEdges('tt', 1) As t(seq, edge)
 				</para>
 			</refsection>
 		</refentry>
+
+        <refentry xml:id="GetFaceMaximalOuterRing">
+          <refnamediv>
+            <refname>GetFaceMaximalOuterRing</refname>
+            <refpurpose>Returns the exterior ring of a bounded topology face.</refpurpose>
+          </refnamediv>
+          <refsynopsisdiv>
+            <funcsynopsis>
+              <funcprototype>
+                <funcdef>geometry <function>GetFaceMaximalOuterRing</function></funcdef>
+                <paramdef><type>varchar</type> <parameter>atopology</parameter></paramdef>
+                <paramdef><type>bigint</type> <parameter>aface</parameter></paramdef>
+              </funcprototype>
+            </funcsynopsis>
+          </refsynopsisdiv>
+          <refsection>
+            <title>Description</title>
+            <para>Returns the exterior ring as a LineString for a valid face.
+            Edges dangling inside the face and holes, including holes that touch
+            the exterior ring at a node, are excluded.</para>
+            <para>The result matches the exterior ring of
+            <xref linkend="ST_GetFaceGeometry"/> for a valid face. Constructing
+            only the exterior ring avoids the hole checks needed to return a
+            polygon. Face 0 is unbounded and raises an error.</para>
+            <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+          </refsection>
+          <refsection>
+            <title>Examples</title>
+            <para>The small triangle touches the exterior ring at (5, 0).
+            Following the edges through this node can take a detour around
+            the hole. The exterior ring stays on the outer triangle.</para>
+<programlisting language="sql" role="example-test">CREATE OR REPLACE FUNCTION pg_temp.face_example()
+RETURNS TABLE (face geometry, shell geometry)
+LANGUAGE plpgsql AS $$
+DECLARE
+  id bigint;
+BEGIN
+  PERFORM topology.CreateTopology('ring_example');
+  PERFORM topology.TopoGeo_AddLineString('ring_example',
+    'LINESTRING(0 0,5 0,4 1,6 1,5 0,10 0,5 5,0 0)');
+  id := topology.GetFaceByPoint('ring_example', 'POINT(5 3)', 0);
+  face := topology.ST_GetFaceGeometry('ring_example', id);
+  shell := topology.GetFaceMaximalOuterRing('ring_example', id);
+  PERFORM topology.DropTopology('ring_example');
+  RETURN NEXT;
+END;
+$$;
+
+SELECT ST_AsText(face) AS face, ST_AsText(shell) AS shell
+FROM pg_temp.face_example();</programlisting>
+<screen xml:id="visual-topology-face-shell" role="psql-expanded visual-output-only visual-separate-output text-primary">-[ RECORD 1 ]--------------------------------------------
+face  | POLYGON((0 0,5 5,10 0,5 0,0 0),(5 0,6 1,4 1,5 0))
+shell | LINESTRING(0 0,5 5,10 0,5 0,0 0)</screen>
+          </refsection>
+          <refsection>
+            <title>See Also</title>
+            <para><xref linkend="ST_GetFaceGeometry"/>,
+            <xref linkend="ST_ExteriorRing"/>,
+            <xref linkend="GetFaceByPoint"/></para>
+          </refsection>
+        </refentry>
 
 		<refentry xml:id="PointOnFace">
 			<refnamediv>
@@ -4750,6 +4982,96 @@ before reading incident edges.
 		  </refsection>
 	</refentry>
 
+    <refentry xml:id="TP_RemoveEdges">
+      <refnamediv>
+        <refname>RemoveEdges</refname>
+        <refpurpose>Removes an explicit set of topology edges and reports merged faces.</refpurpose>
+      </refnamediv>
+
+      <refsynopsisdiv>
+        <funcsynopsis>
+          <funcprototype>
+            <funcdef>table(kept_face bigint, retired_face bigint) <function>RemoveEdges</function></funcdef>
+            <paramdef><type>text</type> <parameter>atopology</parameter></paramdef>
+            <paramdef><type>bigint[]</type> <parameter>edge_ids</parameter></paramdef>
+          </funcprototype>
+          <funcprototype>
+            <funcdef>table(kept_face bigint, retired_face bigint) <function>RemoveEdges</function></funcdef>
+            <paramdef><type>text</type> <parameter>atopology</parameter></paramdef>
+            <paramdef><type>bigint[]</type> <parameter>edge_ids</parameter></paramdef>
+            <paramdef><type>boolean</type> <parameter>skip_protected</parameter></paramdef>
+          </funcprototype>
+        </funcsynopsis>
+      </refsynopsisdiv>
+
+      <refsection>
+        <title>Description</title>
+        <para>Removes the specified edges from a valid topology in one batch.
+        If any ID is nonpositive, null, or missing, the whole batch fails.
+        Duplicate IDs are accepted. A null or empty array removes nothing.</para>
+
+        <para>The two-argument form is atomic: it fails if any requested edge
+        is protected by a TopoGeometry. The three-argument form can set
+        <parameter>skip_protected</parameter> to true to leave protected edges
+        in place and remove the remaining eligible edges as one batch. Missing
+        or invalid IDs still fail the whole call before any edges are removed.
+        Face mappings are returned only for faces retired by removed edges.</para>
+
+        <para>For each retired face, returns its ID and the ID of the face
+        that replaces it. Each connected group of merged faces keeps its
+        smallest face ID, including the universal face (0) when applicable.
+        Removing an edge with the same face on both sides produces no face
+        mapping. A successful call can therefore return zero rows.</para>
+
+        <para>Nodes that lose their last incident edge become isolated in the
+        corresponding face. No nodes or other edges are removed. A nonempty
+        batch requires READ COMMITTED isolation (including READ UNCOMMITTED,
+        which PostgreSQL treats as READ COMMITTED) and holds write-conflicting
+        locks on the topology primitive and relation tables until transaction end.</para>
+
+        <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+      </refsection>
+
+      <refsection>
+        <title>Example</title>
+        <para>Remove the common edge of two adjacent faces. The remaining
+        face has the smaller ID; the returned row identifies the retired face.
+        The transaction rolls back the example topology afterwards.</para>
+<programlisting language="sql"><![CDATA[BEGIN;
+SELECT topology.CreateTopology('remove_edges_example');
+SELECT topology.TopoGeo_AddPolygon('remove_edges_example',
+  'POLYGON((0 0,1 0,1 1,0 1,0 0))', 0);
+SELECT topology.TopoGeo_AddPolygon('remove_edges_example',
+  'POLYGON((1 0,2 0,2 1,1 1,1 0))', 0);
+CREATE TEMP TABLE before_faces AS
+  SELECT face_id, topology.ST_GetFaceGeometry('remove_edges_example', face_id) AS geom
+  FROM remove_edges_example.face WHERE face_id > 0;
+SELECT * FROM topology.RemoveEdges('remove_edges_example',
+  ARRAY(SELECT edge_id FROM remove_edges_example.edge_data
+        WHERE left_face > 0 AND right_face > 0 AND left_face <> right_face));
+-- kept_face | retired_face
+--         1 |            2
+SELECT ST_AsText(ST_Collect(geom ORDER BY face_id)) AS input_faces,
+  ST_AsText(topology.ST_GetFaceGeometry('remove_edges_example',
+    (SELECT min(face_id) FROM remove_edges_example.face WHERE face_id > 0))) AS merged_face
+FROM before_faces;
+SELECT count(*) AS errors FROM topology.ValidateTopology('remove_edges_example');
+ROLLBACK;]]></programlisting>
+        <para>Before removal the two faces share an edge. Afterwards a single
+        face covers both; validation reports zero errors.</para>
+<programlisting language="sql"><![CDATA[SELECT
+  'MULTIPOLYGON(((1 0,0 0,0 1,1 1,1 0)),((1 0,1 1,2 1,2 0,1 0)))'::geometry AS input_faces,
+  'POLYGON((1 0,0 0,0 1,1 1,2 1,2 0,1 0))'::geometry AS merged_face;]]></programlisting>
+<screen xml:id="removeedges-example" role="visual-primary visual-separate-output text-primary">MULTIPOLYGON(((1 0,0 0,0 1,1 1,1 0)),((1 0,1 1,2 1,2 0,1 0))) | POLYGON((1 0,0 0,0 1,1 1,2 1,2 0,1 0))</screen>
+      </refsection>
+
+      <refsection>
+        <title>See Also</title>
+        <para><xref linkend="ST_RemEdgeModFace"/>,
+        <xref linkend="ST_RemEdgeNewFace"/>, <xref linkend="TP_RemoveUnusedPrimitives"/></para>
+      </refsection>
+    </refentry>
+
 	<refentry xml:id="TP_RemoveUnusedPrimitives">
 	  <refnamediv>
 		<refname>RemoveUnusedPrimitives</refname>
@@ -4966,6 +5288,15 @@ WHERE block_faces.gid = bg.gid;</programlisting>
 					<funcprototype>
 					<funcdef>topogeometry <function>toTopoGeom</function></funcdef>
 					<paramdef><type>geometry </type> <parameter>geom</parameter></paramdef>
+					<paramdef><type>varchar </type> <parameter>toponame</parameter></paramdef>
+					<paramdef><type>integer</type> <parameter>layer_id</parameter></paramdef>
+					<paramdef><type>float8</type> <parameter>tolerance</parameter></paramdef>
+					<paramdef><type>boolean</type> <parameter>allow_primitive_creation</parameter></paramdef>
+					</funcprototype>
+
+					<funcprototype>
+					<funcdef>topogeometry <function>toTopoGeom</function></funcdef>
+					<paramdef><type>geometry </type> <parameter>geom</parameter></paramdef>
 					<paramdef><type>topogeometry </type> <parameter>topogeom</parameter></paramdef>
 					<paramdef choice="opt"><type>float8</type> <parameter>tolerance=-1</parameter></paramdef>
 					</funcprototype>
@@ -4998,14 +5329,19 @@ The special value -1 (default) means use the topology precision as tolerance.
                 </para>
 
                 <para>
-In the first form a new TopoGeometry will be created for the given
+The forms taking a topology name create a new TopoGeometry for the given
 layer (<varname>layer_id</varname>) of the given topology (<varname>toponame</varname>).
+When <varname>allow_primitive_creation</varname> is omitted or <literal>true</literal>,
+conversion may add and split primitives. Pass <literal>false</literal> to use
+only existing nodes, edges, and faces. If conversion requires changing a
+primitive, or a non-empty component cannot be represented with the existing
+primitives, the call raises an error.
                 </para>
 
                 <para>
-In the second form the primitives resulting from the conversion will be
-added to the pre-existing TopoGeometry (<varname>topogeom</varname>),
-possibly adding space to its final shape. To have the new shape completely
+When an existing TopoGeometry (<varname>topogeom</varname>) is passed, the
+primitives resulting from the conversion are added to it, possibly adding
+space to its final shape. To have the new shape completely
 replace the old one see <xref linkend="clearTopoGeom"/>.
                 </para>
 
@@ -5013,9 +5349,39 @@ replace the old one see <xref linkend="clearTopoGeom"/>.
                 <para role="availability" conformance="2.0">Availability: 2.0</para>
                 <para role="enhanced" conformance="2.1.0">Enhanced: 2.1.0 adds the version taking an existing TopoGeometry.</para>
                 <para role="changed" conformance="3.7.0">Changed: 3.7.0 changes meaning of tolerance 0 to really mean 0 and -1 (new default) to request using the topology precision.</para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 adds <varname>allow_primitive_creation</varname> when creating a TopoGeometry.</para>
 			</refsection>
 			<refsection>
 				<title>Examples</title>
+                <para>Reuse a street endpoint while refusing to split the
+                street at an interior point. The protected call raises an error,
+                leaving the single edge unchanged.</para>
+                <programlisting>BEGIN;
+SELECT topology.CreateTopology('protected_streets');
+CREATE TABLE protected_features (name text);
+SELECT topology.AddTopoGeometryColumn('protected_streets', 'public',
+  'protected_features', 'tg', 'POINT');
+SELECT topology.TopoGeo_AddLineString('protected_streets',
+  'LINESTRING(0 0,10 0)'::geometry, 0);
+SELECT ST_AsText(topology.toTopoGeom('POINT(0 0)'::geometry,
+  'protected_streets', 1, 0, false)::geometry);
+SAVEPOINT before_refusal;
+SELECT topology.toTopoGeom('POINT(5 0)'::geometry,
+  'protected_streets', 1, 0, false);
+ROLLBACK TO before_refusal;
+SELECT count(*) FROM protected_streets.edge_data;
+ROLLBACK;</programlisting>
+                <screen>MULTIPOINT((0 0))
+ERROR: Geometry cannot be represented using only existing topology primitives
+1</screen>
+                <para>The point in the middle of the street would require a
+                split; a point at an existing endpoint can reuse its node.</para>
+                <programlisting language="sql">SELECT
+  'LINESTRING(0 0,10 0)'::geometry AS street,
+  'POINT(0 0)'::geometry AS endpoint,
+  'POINT(5 0)'::geometry AS split_point;</programlisting>
+                <screen xml:id="totopogeom-existing-example" role="visual-primary visual-output-only text-primary">LINESTRING(0 0,10 0) | POINT(0 0) | POINT(5 0)</screen>
+
 				<para>This is a full self-contained workflow</para>
 				<para>Create the topology without allowing any tolerance.</para>
 				<programlisting>SELECT topology.CreateTopology('topo_boston_test', 2249);</programlisting>
@@ -5604,6 +5970,49 @@ Refer to <xref linkend="toTopoGeom"/>.
 				<para><xref linkend="GetTopoGeomElements"/>, <xref linkend="topoelementarray"/></para>
 			</refsection>
 		</refentry>
+		<refentry xml:id="TP_PointOnSurface">
+			<refnamediv>
+				<refname>PointOnSurface</refname>
+				<refpurpose>Returns a point on a TopoGeometry.</refpurpose>
+			</refnamediv>
+			<refsynopsisdiv>
+				<funcsynopsis>
+					<funcprototype>
+						<funcdef>geometry <function>PointOnSurface</function></funcdef>
+						<paramdef><type>topogeometry</type> <parameter>tg</parameter></paramdef>
+					</funcprototype>
+				</funcsynopsis>
+			</refsynopsisdiv>
+			<refsection>
+				<title>Description</title>
+				<para>
+					Returns a point from the primitives of the input TopoGeometry.
+					For areal inputs the point lies in the interior of a face.
+					For mixed inputs the function uses a primitive of the highest
+					dimension present. The point may differ from the result of
+					<xref linkend="ST_PointOnSurface"/> on the corresponding geometry.
+					An empty TopoGeometry returns an empty point with the topology's SRID.
+				</para>
+				<para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+			</refsection>
+			<refsection>
+				<title>Examples</title>
+				<para>Parcel P5 in the city_data topology consists of face 1.
+					The point lies inside the parcel and outside its hole.
+					The query returns the face alongside the point for display.</para>
+<programlisting language="sql" role="documented-output">SELECT topology.ST_GetFaceGeometry('city_data', 1) AS input_parcel,
+       topology.PointOnSurface(feature) AS interior_point
+FROM features.land_parcels
+WHERE feature_name = 'P5';</programlisting>
+<screen xml:id="TP_PointOnSurface_parcel" role="visual-primary visual-overlay psql-expanded">-[ RECORD 1 ]--+--------------------------------------------------------
+input_parcel   | SRID=4326;POLYGON((8 30,3 30,3 38,16 38,16 30,8 30),(4 31,7 31,7 34,4 34,4 31))
+interior_point | SRID=4326;POINT(12 31)</screen>
+			</refsection>
+			<refsection>
+				<title>See Also</title>
+				<para><xref linkend="PointOnFace"/>, <xref linkend="ST_PointOnSurface"/></para>
+			</refsection>
+		</refentry>
 		<refentry xml:id="GetTopoGeomElements">
 			<refnamediv>
 				<refname>GetTopoGeomElements</refname>
@@ -5871,7 +6280,20 @@ WHERE road_name = 'Unknown';</programlisting>
 			<refsection>
                 <title>Description</title>
 
-                <para>Returns the GML representation of a topogeometry in version GML3 format. If no <varname>nsprefix_in</varname> is specified then <varname>gml</varname> is used. Pass in an empty string for nsprefix to get a non-qualified name space. The precision (default: 15) and options (default 1) parameters, if given, are passed untouched to the underlying call to ST_AsGML. Collection TopoGeometry values are represented as <code>gml:TopoComplex</code>.</para>
+                <para>Returns a TopoGeometry as GML 3 by default. Collection
+                TopoGeometries use <code>gml:TopoComplex</code>. The default namespace
+                prefix is <literal>gml</literal>. Pass an empty string for
+                <varname>nsprefix_in</varname> to omit the prefix.</para>
+
+                <para>Node and edge coordinates use <xref linkend="ST_AsGML"/>
+                with the supplied precision and options. The defaults are 15
+                decimal places and option 1 (long CRS identifier).</para>
+
+                <para role="changed" conformance="3.8.0">Changed: 3.8.0. Option 1
+                now follows EPSG axis order. For example, a node at
+                <literal>POINT(21 14)</literal> in EPSG:4326 is written as
+                <literal>14 21</literal> (latitude, longitude). To keep X/Y
+                order with a short CRS identifier, pass option 0.</para>
 
 		<para>
 The <varname>visitedTable</varname> parameter, if given, is used for keeping track of the visited Node, Edge, and Face elements so to use cross-references (xlink:xref) rather than duplicating definitions. The table is expected to have (at least) two integer fields: 'element_type' and 'element_id'. The calling user must have both read and write privileges on the given table.

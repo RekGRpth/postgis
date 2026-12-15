@@ -6773,7 +6773,7 @@ SELECT ST_DumpValues(ST_ResampleToGrid(rast, grid), 1) FROM src, ref;</programli
 
             <refsection>
                 <title>See Also</title>
-                <para>
+                <para><xref linkend="RT_ST_BlockReduce"/>,
                     <xref linkend="RT_ST_Resize"/>,
                     <xref linkend="RT_ST_Resample"/>,
                     <xref linkend="RT_ST_SetScale"/>,
@@ -6781,6 +6781,100 @@ SELECT ST_DumpValues(ST_ResampleToGrid(rast, grid), 1) FROM src, ref;</programli
                     <xref linkend="RT_ST_ScaleY"/>,
                     <xref linkend="RT_ST_Transform"/>
                 </para>
+            </refsection>
+        </refentry>
+
+        <refentry xml:id="RT_ST_BlockReduce">
+            <refnamediv>
+                <refname>ST_BlockReduce</refname>
+                <refpurpose>Compute a statistic for each block of pixels in a raster band.</refpurpose>
+            </refnamediv>
+
+            <refsynopsisdiv>
+                <funcsynopsis>
+                    <funcprototype>
+                        <funcdef>raster <function>ST_BlockReduce</function></funcdef>
+                        <paramdef><type>raster </type><parameter>rast</parameter></paramdef>
+                        <paramdef><type>integer </type><parameter>width</parameter></paramdef>
+                        <paramdef><type>integer </type><parameter>height</parameter></paramdef>
+                        <paramdef><type>text </type><parameter>operation</parameter></paramdef>
+                    </funcprototype>
+                </funcsynopsis>
+            </refsynopsisdiv>
+
+            <refsection>
+                <title>Description</title>
+                <para>Each output pixel summarizes a block of input pixels. The positive
+                <varname>width</varname> and <varname>height</varname> give the size of a block
+                in input columns and rows. Blocks start at the raster origin. Partial blocks
+                on the last row or column use the available pixels, so the output extent
+                can extend beyond the source. The origin and SRID stay the same, and both
+                affine step vectors are scaled by the corresponding block dimension.</para>
+                <para>The name comes from scikit-image's
+                <link xlink:href="https://scikit-image.org/docs/stable/api/skimage.measure.html#skimage.measure.block_reduce"><function>skimage.measure.block_reduce</function></link>.
+                For example, <code>ST_BlockReduce(rast, 3, 2, 'mean')</code> uses
+                the same block shape as <code>block_size=(2, 3)</code> in a two-dimensional
+                array. PostGIS averages only the available pixels at the edges, without
+                padding the block with zeros.</para>
+                <para>Every source band is aggregated separately. The available operations are
+                <literal>sum</literal>, <literal>count</literal>, <literal>mean</literal>,
+                <literal>max</literal>, <literal>min</literal>, and <literal>median</literal>.
+                Operation names are case-insensitive. Median averages the two middle values
+                for an even number of samples.</para>
+                <para>All operations ignore source NoData. Count returns a <literal>32BUI</literal>
+                band with zero for a block with no valid pixels. Other operations return
+                <literal>64BF</literal> bands with NaN as NoData. A block with no valid pixels
+                produces NoData.</para>
+                <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+            </refsection>
+
+            <refsection>
+                <title>Examples</title>
+                <para>The first block contains 1, 3, 8 and a NoData pixel (99).
+                Its mean is 4 and its median is 3. The last column forms a
+                partial block containing just 10 and 20.</para>
+                <programlisting language="sql">WITH src AS (
+    SELECT ST_SetValues(
+        ST_AddBand(ST_MakeEmptyRaster(3, 2, 0, 2, 1), 1, '8BUI', 0, 99),
+        1, 1, 1, ARRAY[[1,3,10],[8,99,20]]::float8[]) AS rast
+)
+SELECT operation, ST_DumpValues(ST_BlockReduce(rast, 2, 2, operation), 1) AS pixels
+FROM src CROSS JOIN (VALUES
+    ('sum'), ('count'), ('mean'), ('max'), ('min'), ('median')
+) AS ops(operation)
+ORDER BY operation;</programlisting>
+                <screen role="text-primary"> operation |  pixels
+-----------+-----------
+ count     | {{3,2}}
+ max       | {{8,20}}
+ mean      | {{4,15}}
+ median    | {{3,15}}
+ min       | {{1,10}}
+ sum       | {{12,30}}
+(6 rows)</screen>
+
+                <para>The image from <xref linkend="RT_ST_Grayscale"/> is 199 pixels wide.
+                Taking the mean of each 10 by 10 block gives a 20 by 14 raster.
+                The last block in each row uses nine columns. For display,
+                convert the means to bytes and enlarge each pixel with nearest-neighbor
+                resampling.</para>
+                <programlisting language="sql">WITH src AS (
+    SELECT ST_Grayscale(:visual_fixture_apple) AS rast
+)
+SELECT ST_AsPNG(rast) AS original,
+       ST_AsPNG(ST_Resize(ST_Reclass(
+           ST_BlockReduce(rast, 10, 10, 'mean'),
+           '[0-255]:[0-255]', '8BUI'), 200, 140)) AS block_means
+FROM src;</programlisting>
+                <screen role="visual-primary"> original                    | block_means
+-----------------------------+-----------------------------
+ PNG image, 199 x 140 pixels | PNG image, 200 x 140 pixels
+(1 row)</screen>
+            </refsection>
+
+            <refsection>
+                <title>See Also</title>
+                <para><xref linkend="RT_ST_Rescale"/>, <xref linkend="RT_ST_SummaryStats"/></para>
             </refsection>
         </refentry>
 
@@ -7213,7 +7307,7 @@ FROM baz</programlisting>
         <refentry xml:id="RT_ST_SetBandNoDataValue">
             <refnamediv>
                 <refname>ST_SetBandNoDataValue</refname>
-                <refpurpose>Sets the value for the given band that represents no data. Band 1 is assumed if no band is specified.  To mark a band as having no nodata value, set the nodata value = NULL.</refpurpose>
+                <refpurpose>Sets the value for the given band or bands that represents no data. Band 1 is assumed if no band is specified.  To mark a band as having no nodata value, set the nodata value = NULL.</refpurpose>
             </refnamediv>
 
             <refsynopsisdiv>
@@ -7232,13 +7326,41 @@ FROM baz</programlisting>
                     <paramdef choice="opt"><type>boolean </type> <parameter>forcechecking=false</parameter></paramdef>
                   </funcprototype>
 
+                  <funcprototype>
+                    <funcdef>raster <function>ST_SetBandNoDataValue</function></funcdef>
+                    <paramdef><type>raster </type> <parameter>rast</parameter></paramdef>
+                    <paramdef><type>integer[] </type> <parameter>bands</parameter></paramdef>
+                    <paramdef><type>double precision[] </type> <parameter>nodatavalues</parameter></paramdef>
+                    <paramdef choice="opt"><type>boolean </type> <parameter>forcechecking=false</parameter></paramdef>
+                  </funcprototype>
+
                 </funcsynopsis>
             </refsynopsisdiv>
 
             <refsection>
                 <title>Description</title>
 
-                <para>Sets the value that represents no data for the band.  Band 1 is assumed if not specified. This will affect results from <xref linkend="RT_ST_Polygon"/>, <xref linkend="RT_ST_DumpAsPolygons"/>, and the ST_PixelAs...() functions.</para>
+                <para>Sets the value that represents no data for the band or bands.
+                Band 1 is assumed if not specified. This affects
+                <xref linkend="RT_ST_Polygon"/>, <xref linkend="RT_ST_DumpAsPolygons"/>,
+                and the ST_PixelAs...() functions.</para>
+                <para>The array overload applies each NODATA value to the band at the
+                corresponding position. A NULL element in <varname>nodatavalues</varname>
+                clears that band's NODATA value. The arrays must be non-NULL,
+                one-dimensional and of equal length. Two empty arrays return the
+                original raster. A NULL or invalid band index raises a notice
+                and returns the original raster without applying any updates.
+                If a band index appears more than once, entries are applied in
+                order and the last value takes effect.
+                Set <varname>forcechecking</varname> to true to check whether all
+                pixels in each updated band equal its new NODATA value.</para>
+                <para>Prepared statements that relied on PostgreSQL inferring both
+                the band and NODATA argument types can become ambiguous after upgrading.
+                Cast either argument to select the overload. For example, use
+                <code>ST_SetBandNoDataValue($1, $2::integer, $3)</code> for a single
+                band, or <code>ST_SetBandNoDataValue($1, $2::integer[], $3)</code>
+                for the array overload.</para>
+                <para role="availability" conformance="3.8.0">Availability: 3.8.0 for the array overload.</para>
                 </refsection>
 
                 <refsection>
@@ -7263,8 +7385,19 @@ UPDATE dummy_rast
                     <programlisting language="sql">
 UPDATE dummy_rast
     SET rast = ST_SetBandNoDataValue(rast, 1, NULL)
-WHERE rid = 2;
-                    </programlisting>
+WHERE rid = 2;</programlisting>
+
+                    <para>This example changes the NODATA value for bands 1, 2, and 3 in one call.</para>
+                    <programlisting language="sql">
+UPDATE dummy_rast
+    SET rast = ST_SetBandNoDataValue(rast, ARRAY[1,2,3], ARRAY[254,99,108]::double precision[])
+WHERE rid = 2;</programlisting>
+
+                    <para>This example removes the NODATA value on bands 1, 2, and 3 in one call.</para>
+                    <programlisting language="sql">
+UPDATE dummy_rast
+    SET rast = ST_SetBandNoDataValue(rast, ARRAY[1,2,3], ARRAY[NULL,NULL,NULL]::double precision[])
+WHERE rid = 2;</programlisting>
 
             </refsection>
 
@@ -8149,11 +8282,32 @@ FROM (SELECT band, ST_SummaryStats('o_4_boston', 'rast', band, true, 0.25) As st
             <refsection>
                 <title>Description</title>
 
-                <para>Returns <xref linkend="summarystats"/> consisting of count, sum, mean, stddev, min, max for a given raster band of a raster or raster coverage.  If no band is specified <varname>nband</varname> defaults to 1.</para>
+                <para>Returns <xref linkend="summarystats"/> consisting of count, sum, mean, stddev, min, max for a given band of a raster coverage.</para>
 
-                <note><para>By default only considers pixel values not equal to the <varname>NODATA</varname> value. Set <varname>exclude_nodata_value</varname> to False to get count of all pixels.</para></note>
+                <para>The band, NODATA exclusion and sampling arguments apply separately
+                    to each input raster. An omitted or <varname>NULL</varname> argument
+                    uses its default for that row.
+                    The default band is 1. By default, pixels with the <varname>NODATA</varname>
+                    value are excluded. Set <varname>exclude_nodata_value</varname> to
+                    false to include them.</para>
 
-                <note><para>By default will sample all pixels. To get faster response, set <varname>sample_percent</varname> to value between 0 and 1</para></note>
+                <para>By default all pixels are scanned. Set <varname>sample_percent</varname>
+                    to a fraction between 0 and 1 for faster sampling. Both 0 and 1 select
+                    a full scan. Each pixel included in the result has equal weight.
+                    If any sampled raster contributes pixels, <varname>stddev</varname>
+                    uses the sample divisor (count minus one). Otherwise it uses the
+                    population divisor (count).</para>
+
+                <para>If more than one pixel contributes and any included value is
+                    <literal>NaN</literal> or infinite, <varname>stddev</varname> is
+                    <literal>NaN</literal>. For a single pixel, it is 0 in a full
+                    scan and -1 in a sample.</para>
+
+                <para>Included <literal>NaN</literal> pixels count toward the total.
+                    The minimum and maximum ignore them unless all included pixels
+                    are <literal>NaN</literal>, in which case both are <literal>NaN</literal>.
+                    If positive and negative zero tie for an extremum, the first
+                    zero encountered determines its sign.</para>
 
                 <para role="availability" conformance="2.2.0">Availability: 2.2.0 </para>
             </refsection>

@@ -1128,7 +1128,12 @@ FROM inputs;</programlisting>
         <funcsynopsis>
           <funcprototype>
             <funcdef>geometry <function>ST_LineToCurve</function></funcdef>
-            <paramdef><type>geometry </type> <parameter>geomANoncircular</parameter></paramdef>
+            <paramdef><type>geometry </type> <parameter>geometry</parameter></paramdef>
+          </funcprototype>
+          <funcprototype>
+            <funcdef>geometry <function>ST_LineToCurve</function></funcdef>
+            <paramdef><type>geometry </type> <parameter>geometry</parameter></paramdef>
+            <paramdef><type>integer </type> <parameter>quad_segs</parameter></paramdef>
           </funcprototype>
         </funcsynopsis>
       </refsynopsisdiv>
@@ -1136,9 +1141,18 @@ FROM inputs;</programlisting>
       <refsection>
         <title>Description</title>
 
-        <para>Converts plain LINESTRING/POLYGON to CIRCULAR STRINGs and Curved Polygons.  Note much fewer points are needed to describe the curved equivalent.</para>
-        <note><para>If the input LINESTRING/POLYGON is not curved enough to clearly represent a curve, the function will return the same input geometry.</para></note>
+        <para>Replaces runs of straight segments that follow a circular arc
+        with a CircularString. This also works on polygon rings. Parts that
+        do not form arcs stay straight.</para>
+        <para><parameter>quad_segs</parameter> sets the minimum number of
+        segments per quarter circle. The smallest value is 2. For example,
+        a half circle needs at least six segments for <code>quad_segs =&gt; 3</code>.</para>
+        <para>With <parameter>quad_segs</parameter>, the function measures
+        the angle between the ends of the arc. The one-argument form uses
+        a minimum of two segments per quarter circle. Its original estimate
+        of the angle can include the first point after the arc.</para>
         <para role="availability" conformance="1.3.0">Availability: 1.3.0</para>
+        <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 added the <parameter>quad_segs</parameter> argument.</para>
         <para>&Z_support;</para>
         <para>&curve_support;</para>
       </refsection>
@@ -1177,6 +1191,18 @@ Circular string at Z=3   | CIRCULARSTRING Z (3 3 3,-1 3 3,3 3 3)</screen>
         points, use the <varname>CIRCULARSTRING</varname> type.</para>
 <programlisting language="sql">SELECT ST_AsText(ST_LineToCurve('LINESTRING(1 0,0 1,-1 0)'::geometry)) AS result;</programlisting>
 <screen>LINESTRING(1 0,0 1,-1 0)</screen>
+        <para>Approximate a semicircle with four segments. At two
+        segments per quadrant the curve is recovered. Requiring three
+        leaves the same four segments in place.</para>
+<programlisting language="sql">WITH arc AS (
+  SELECT ST_CurveToLine('CIRCULARSTRING(0 0,1 1,2 0)', 2) AS line
+)
+SELECT ST_AsText(ST_LineToCurve(line, quad_segs =&gt; 2), 3) AS "2 segments per quadrant",
+       ST_AsText(ST_LineToCurve(line, quad_segs =&gt; 3), 3) AS "3 segments per quadrant"
+FROM arc;</programlisting>
+<screen xml:id="ST_LineToCurve_density" role="visual-primary text-primary psql-expanded visual-output-only visual-separate-output">-[ RECORD 1 ]---------------------------------------------
+2 segments per quadrant | CIRCULARSTRING(0 0,1 1,2 0)
+3 segments per quadrant | LINESTRING(0 0,0.293 0.707,1 1,1.707 0.707,2 0)</screen>
     </refsection>
 
 
@@ -2028,13 +2054,13 @@ ORDER BY segment_no;</programlisting>
 	<refentry xml:id="ST_SetPoint">
 		  <refnamediv>
 			<refname>ST_SetPoint</refname>
-			<refpurpose>Replace point of a linestring with a given point.</refpurpose>
+			<refpurpose>Replace a point in a line, circular string or compound curve.</refpurpose>
 		  </refnamediv>
 		  <refsynopsisdiv>
 			 <funcsynopsis>
 			  <funcprototype>
 				<funcdef>geometry <function>ST_SetPoint</function></funcdef>
-				<paramdef><type>geometry</type> <parameter>linestring</parameter></paramdef>
+				<paramdef><type>geometry</type> <parameter>curve</parameter></paramdef>
 				<paramdef><type>integer</type> <parameter>zerobasedposition</parameter></paramdef>
 				<paramdef><type>geometry</type> <parameter>point</parameter></paramdef>
 			  </funcprototype>
@@ -2044,13 +2070,27 @@ ORDER BY segment_no;</programlisting>
 		  <refsection>
 			<title>Description</title>
 
-			<para>Replace point N of linestring with given point. Index is
-			0-based.Negative index are counted backwards, so that -1 is last point.
-				This is especially useful in triggers when trying to maintain relationship of joints when one vertex moves.</para>
+			<para>Replace a point in a <varname>LINESTRING</varname>,
+			<varname>CIRCULARSTRING</varname>, or <varname>COMPOUNDCURVE</varname>
+			while preserving the input type and its component types.
+			The index starts at 0. Negative indexes count backwards from the end,
+			so -1 selects the last point.</para>
+			<para>In a <varname>COMPOUNDCURVE</varname>, index positions follow
+			the same point order as <xref linkend="ST_PointN"/>, including
+			<varname>NURBSCURVE</varname> control points. If both sides of a join
+			store the endpoint directly, selecting either copy moves both.
+			For a NURBS component this requires a clamped end with a nonzero
+			adjacent knot span. Other NURBS control-point edits replace only
+			the selected control point. Knots and weights are preserved.</para>
+			<para>The X, Y and any Z ordinates of edited NURBS control points
+			and joins must be finite. An edit that disconnects a join at an
+			evaluated NURBS endpoint raises an error.</para>
 			<para role="availability" conformance="1.1.0">Availability: 1.1.0</para>
 			<para>Updated 2.3.0 : negative indexing</para>
+			<para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 supports circular strings and compound curves.</para>
 
 			<para>&Z_support;</para>
+			<para>&curve_support;</para>
 		  </refsection>
 
 		  <refsection>
@@ -2067,6 +2107,10 @@ FROM (SELECT 'LINESTRING(-1 2 3,-1 3 4,5 6 7)'::geometry As geom) As foo;</progr
 FROM ST_GeomFromText('LINESTRING(0 0,1 1,2 2,3 3,4 4)') AS g
     CROSS JOIN ST_PointN(g, 1) as p;</programlisting>
 <screen role="visual-primary text-primary">LINESTRING(0 0,1 1,0 0,3 3,4 4)</screen>
+			<para>Move the join between a line and a circular string.</para>
+			<programlisting language="sql">SELECT ST_AsText(ST_SetPoint(
+  'COMPOUNDCURVE((0 0,1 0),CIRCULARSTRING(1 0,2 1,3 0))', 1, 'POINT(1 -1)'));</programlisting>
+			<screen role="visual-primary text-primary">COMPOUNDCURVE((0 0,1 -1),CIRCULARSTRING(1 -1,2 1,3 0))</screen>
 		  </refsection>
 		  <refsection>
 			<title>See Also</title>

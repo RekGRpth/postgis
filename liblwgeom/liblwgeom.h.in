@@ -1395,6 +1395,9 @@ extern int lwpoint_inside_circle(const LWPOINT *p, double cx, double cy, double 
 extern LWGEOM* lwgeom_reverse(const LWGEOM *lwgeom);
 extern char* lwgeom_summary(const LWGEOM *lwgeom, int offset);
 extern char* lwpoint_to_latlon(const LWPOINT *p, const char *format);
+extern LWPOINT* lwpoint_from_latlon(const char *input);
+extern LWPOINT* lwpoint_from_latlon_parts(const char *lat, const char *lon);
+extern LWPOINT* lwpoint_from_latlon_template(const char *first, const char *second, const char *format);
 extern int lwgeom_startpoint(const LWGEOM* lwgeom, POINT4D* pt);
 
 extern void interpolate_point4d(const POINT4D *A, const POINT4D *B, POINT4D *I, double F);
@@ -1627,6 +1630,8 @@ extern double ptarray_locate_point(const POINTARRAY *pa, const POINT4D *pt, doub
 * to the end value.
 */
 extern LWLINE *lwline_measured_from_lwline(const LWLINE *lwline, double m_start, double m_end);
+extern LWLINE *lwline_calibrate(const LWLINE *line, const LWGEOM *points, double tolerance,
+			      const double *start_measure, const double *end_measure);
 extern LWMLINE* lwmline_measured_from_lwmline(const LWMLINE *lwmline, double m_start, double m_end);
 
 /**
@@ -1733,7 +1738,7 @@ LWCOLLECTION* lwgeom_clip_to_ordinate_range(const LWGEOM *lwin, char ordinate, d
  */
 /** For GML3 only, include srsDimension attribute in output */
 #define LW_GML_IS_DIMS     (1<<0)
-/** For GML3 only, declare that data are lat/lon. Swaps axis order */
+/** Swap the first two output ordinates. */
 #define LW_GML_IS_DEGREE   (1<<1)
 /** For GML3, use <LineString> rather than <Curve> for lines */
 #define LW_GML_SHORTLINE   (1<<2)
@@ -2407,6 +2412,11 @@ LWGEOM *lwgeom_stroke(const LWGEOM *geom, uint32_t perQuad);
 * strokes where possible.
 */
 LWGEOM *lwgeom_unstroke(const LWGEOM *geom);
+/**
+ * Reconstruct arcs with at least quad_segs linear edges per quadrant.
+ * Raises an error and returns NULL if quad_segs is less than 2.
+ */
+LWGEOM *lwgeom_unstroke_with_quad_segs(const LWGEOM *geom, uint32_t quad_segs);
 
 /**
  * Semantic of the `tolerance` argument passed to

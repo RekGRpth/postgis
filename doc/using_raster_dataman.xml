@@ -29,6 +29,22 @@ raster2pgsql -s 4326 -I -C -M -F -t 100x100 *.tif public.demelevation > elev.sql
 psql -d gisdb -f elev.sql
 ]]></programlisting>
 
+    <para>With <option>-F</option>, every tile from the same file has the
+    same <varname>filename</varname>. To display just the tiles from
+    <filename>dem20_12.tif</filename> in a MapServer raster layer, use
+    the GDAL PostGISRaster driver's <literal>where</literal> option.
+    PostgreSQL dollar quoting keeps the filename inside the single-quoted
+    filter without nesting single quotes:</para>
+    <programlisting>DATA "PG:dbname='gisdb' schema='public' table='demelevation' column='rast' mode='2' where='filename=$$dem20_12.tif$$'"</programlisting>
+
+    <para>To select tiles by number, use <option>--file-id</option>.
+    Here each input is 8 by 4 pixels. Both tiles from the first file get
+    <varname>file_id</varname> 12 and both from the second file get 13:</para>
+    <programlisting language="bash">raster2pgsql --file-id 12 -s 4326 -t 4x4 \
+  dem20_12.tif dem20_13.tif public.dem | psql -d gisdb -v ON_ERROR_STOP=1</programlisting>
+    <para>A MapServer raster layer can select the first file by its ID:</para>
+    <programlisting>DATA "PG:dbname='gisdb' schema='public' table='dem' column='rast' mode='2' where='file_id=12'"</programlisting>
+
     <note>
       <para>If you do not specify the schema as part of the target table name, the table will be created in the default schema of the database or user you are connecting with.</para>
     </note>
@@ -80,7 +96,7 @@ Available GDAL raster formats:
   | psql -d gisdb -v ON_ERROR_STOP=1</programlisting>
       <para>Check the pixel size, orientation and alignment of all the tiles
       together with <xref linkend="RT_ST_SameAlignment"/>.</para>
-      <programlisting language="sql">SELECT ST_SameAlignment(rast) AS aligned, count(*) AS tiles
+      <programlisting language="sql" role="requires-external-state">SELECT ST_SameAlignment(rast) AS aligned, count(*) AS tiles
 FROM public.warp_grid;</programlisting>
       <screen> aligned | tiles
 ---------+-------
@@ -105,7 +121,7 @@ overlap     | POLYGON((5 1,5 12,6 12,6 1,5 1))</screen>
       Where two tiles provide a value for the same cell, the following query
       keeps the value from the tile with the higher <varname>rid</varname>.
       The mosaic contains 97 cells with data.</para>
-      <programlisting language="sql">WITH mosaic AS (
+      <programlisting language="sql" role="requires-external-state">WITH mosaic AS (
   SELECT ST_Union(rast, 'LAST' ORDER BY rid) AS rast
   FROM public.warp_grid
 )
@@ -373,6 +389,19 @@ SQL
                 </varlistentry>
 
                 <varlistentry>
+                    <term><option>--file-id <replaceable>integer</replaceable></option></term>
+                    <listitem><para>Add a <varname>file_id</varname> integer column. The loader
+                    assigns IDs in command-line order, starting at the supplied value.
+                    All tiles and overviews of an input file share its ID. Listing the same
+                    file twice assigns it two IDs. With <option>-a</option>, the
+                    target and overview tables must already have this column. Choose a range
+                    that does not overlap IDs already loaded: the loader does not query the
+                    database or detect collisions across invocations. The range must fit in a
+                    32-bit integer. This option cannot be combined with <option>--append-band</option>.
+                    </para></listitem>
+                </varlistentry>
+
+                <varlistentry>
                     <term><option>-b, --band BAND</option></term>
                     <listitem>
                         <para>
@@ -608,6 +637,25 @@ SQL
 			<note><para>Pre-2.0 versions of PostGIS raster were based on the envelop rather than the convex hull.  For the spatial indexes to work properly you'll need to drop those and replace with convex hull based index.</para></note></listitem>
 		<listitem><para>Apply raster constraints using <xref linkend="RT_AddRasterConstraints"/></para></listitem>
 	</orderedlist>
+    </section>
+
+    <section xml:id="RT_Binary_IO">
+      <title>Transferring rasters in binary format</title>
+      <para>PostgreSQL clients can use binary parameters and results for
+        <type>raster</type> values. PostgreSQL also uses the same type hooks
+        for raster columns in <command>COPY</command> with
+        <literal>FORMAT binary</literal>. Each raster value is transferred as
+        raster Well-Known Binary (WKB), the format used by
+        <xref linkend="RT_ST_AsBinary"/> and <xref linkend="RT_ST_RastFromWKB"/>.</para>
+      <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+      <para>The send function returns the same bytes as
+        <function>ST_AsWKB</function> with its default arguments.</para>
+      <programlisting language="sql">SELECT raster_send(rast) = ST_AsWKB(rast) AS same_wkb
+FROM (SELECT ST_MakeEmptyRaster(2, 2, 0, 0, 1) AS rast) AS example;</programlisting>
+      <screen> same_wkb
+----------
+ t
+(1 row)</screen>
     </section>
 
     <section xml:id="RT_OutDB_Check">

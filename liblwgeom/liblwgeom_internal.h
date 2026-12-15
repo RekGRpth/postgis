@@ -337,6 +337,16 @@ int p2d_same(const POINT2D *p1, const POINT2D *p2);
 #define P3DM_SAME_STRICT(a, b) ((a)->x == (b)->x && (a)->y == (b)->y && (a)->m == (b)->m)
 #define P4D_SAME_STRICT(a, b) ((a)->x == (b)->x && (a)->y == (b)->y && (a)->z == (b)->z && (a)->m == (b)->m)
 
+typedef enum
+{
+	LW_BOUNDARY_ODD,
+	LW_BOUNDARY_ALL,
+	LW_BOUNDARY_SHARED,
+	LW_BOUNDARY_SINGLE
+} LWBOUNDARYRULE;
+
+LWGEOM *lwgeom_boundary_with_rule(LWGEOM *geom, LWBOUNDARYRULE rule);
+
 /*
  * Projections
  */
@@ -348,7 +358,10 @@ int project_pt_pt(const POINT4D *A, const POINT4D *B, double distance, POINT4D *
  */
 double lwpoly_area(const LWPOLY *poly);
 double lwcurvepoly_area(const LWCURVEPOLY *curvepoly);
+double lwcurve_ring_area_scaled(const LWGEOM *ring, double *scale);
+double lwcurve_ring_area_linear(const LWGEOM *ring);
 double lwtriangle_area(const LWTRIANGLE *triangle);
+bool lwgeom_slope(const LWGEOM *geom, double *slope);
 
 /**
  * Pull a #GBOX from the header of a #GSERIALIZED, if one is available. If
@@ -384,11 +397,6 @@ double lwcurvepoly_perimeter(const LWCURVEPOLY *poly);
 double lwcurvepoly_perimeter_2d(const LWCURVEPOLY *poly);
 double lwtriangle_perimeter(const LWTRIANGLE *triangle);
 double lwtriangle_perimeter_2d(const LWTRIANGLE *triangle);
-
-/*
- * Segmentization
- */
-LWPOLY *lwcurvepoly_stroke(const LWCURVEPOLY *curvepoly, uint32_t perQuad);
 
 /*
  * Affine
@@ -434,6 +442,7 @@ LWLINE *lwline_clone_deep(const LWLINE *lwgeom);
 LWPOLY *lwpoly_clone_deep(const LWPOLY *lwgeom);
 LWCOLLECTION *lwcollection_clone_deep(const LWCOLLECTION *lwgeom);
 LWNURBSCURVE *lwnurbscurve_clone_deep(const LWNURBSCURVE *curve);
+bool lwnurbscurve_endpoint_is_control_point(const LWNURBSCURVE *curve, bool at_end);
 double *lwnurbscurve_get_or_generate_knots(const LWNURBSCURVE *curve, uint32_t *nknots_out);
 GBOX *gbox_clone(const GBOX *gbox);
 
@@ -488,6 +497,8 @@ int lwcollection_startpoint(const LWCOLLECTION *col, POINT4D *pt);
  * segment A-B to the reference input point R
  */
 void closest_point_on_segment(const POINT4D *R, const POINT4D *A, const POINT4D *B, POINT4D *ret);
+double
+lw_pt_seg_project_2d(const POINT4D *point, const POINT4D *a, const POINT4D *b, POINT4D *projected, double *along);
 
 /*
  * Repeated points
@@ -504,6 +515,7 @@ int lwpoly_is_closed(const LWPOLY *poly);
 int lwcircstring_is_closed(const LWCIRCSTRING *curve);
 int lwcompound_is_closed(const LWCOMPOUND *curve);
 int lwcompound_is_valid(const LWCOMPOUND *curve);
+bool lwcompound_curves_are_connected(const LWGEOM *left, const LWGEOM *right, int hasz);
 int lwpsurface_is_closed(const LWPSURFACE *psurface);
 int lwtin_is_closed(const LWTIN *tin);
 
@@ -614,5 +626,9 @@ int lwpoly_contains_point(const LWPOLY *poly, const POINT2D *pt);
 POINT4D *lwmpoint_extract_points_4d(const LWMPOINT *g, uint32_t *npoints, int *input_empty);
 char *lwstrdup(const char *a);
 void *lwalloc0(size_t sz);
+
+lwvarlena_t *lwgeom_to_gml2_opts(const LWGEOM *geom, const char *srs, int precision, int opts, const char *prefix);
+lwvarlena_t *
+lwgeom_extent_to_gml2_opts(const LWGEOM *geom, const char *srs, int precision, int opts, const char *prefix);
 
 #endif /* _LIBLWGEOM_INTERNAL_H */

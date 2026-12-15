@@ -819,6 +819,36 @@ SELECT '#2412', ST_AsText(ST_LineToCurve('LINESTRING(0 0,10 0,20 0)'));
 SELECT '#2420.1', ST_AsText(ST_LineToCurve('LINESTRING(0 0,10 0,10 10,0 10,0 0)'));
 SELECT '#2420.2', ST_AsText(ST_LineToCurve('LINESTRING(0 0,10 0,10 10,0 10)'));
 
+SELECT '#2428.1', ST_AsText(ST_LineToCurve(
+    ST_CurveToLine('CIRCULARSTRING(0 0,1 1,2 0)', 4), quad_segs => 4));
+SELECT '#2428.2', ST_AsText(ST_SnapToGrid(ST_LineToCurve(ST_CurveToLine('CIRCULARSTRING(0 0,1 1,2 0)', 4), 5), 1e-10));
+SELECT '#2428.3', ST_AsText(ST_LineToCurve(ST_CurveToLine('COMPOUNDCURVE(CIRCULARSTRING(0 0,1 1,2 0),(2 0,2 -1))', 4), 4));
+SELECT '#2428.4', ST_AsText(ST_LineToCurve(ST_CurveToLine('CIRCULARSTRING(0 0,1 1,2 0)', 1), 1));
+SELECT '#2428.5', ST_GeometryType(ST_LineToCurve(ST_CurveToLine('CIRCULARSTRING(10 0,-10 0,10 -1e-9)', 4), 4));
+SELECT '#2428.6', ST_GeometryType(ST_LineToCurve(ST_CurveToLine('CIRCULARSTRING(10 0,-10 0,10 -1e-9)', 4), 5));
+SELECT '#2428.7', ST_GeometryType(ST_LineToCurve(g)), ST_GeometryType(ST_LineToCurve(g, 2))
+FROM ST_CurveToLine('COMPOUNDCURVE(CIRCULARSTRING(0 0,1 1,2 0),(2 0,2 -1))', 2) AS g;
+
+-- A long straight prefix used to wrap the next arc label back to zero.
+WITH paths AS (
+  SELECT n, ST_MakeLine(ST_MakeLine(ST_Point(x, -1) ORDER BY x),
+                        ST_CurveToLine('CIRCULARSTRING(1 0,0 1,-1 0)', 8)) AS g
+  FROM (VALUES (254), (255), (256)) AS t(n), LATERAL generate_series(-n, -1) x
+  GROUP BY n
+)
+SELECT '#2428.prefix', n, ST_HasArc(ST_LineToCurve(g)),
+       ST_HasArc(ST_LineToCurve(g, 8)), ST_HasArc(ST_LineToCurve(g, 9))
+FROM paths ORDER BY n;
+
+-- The samples straddle the top of the arc. Only the curve reaches y = 1.
+WITH samples AS (
+  SELECT ST_Collect(ST_Point(0, 0), ST_MakeLine(ST_Point(cos(a), sin(a)) ORDER BY i)) AS g
+  FROM generate_series(0, 7) i, LATERAL (SELECT (i + 0.5) * pi() / 8 AS a) angles
+)
+SELECT '#2428.box', ST_LineToCurve(g) && ST_Point(0, 1),
+       ST_LineToCurve(g, 4) && ST_Point(0, 1), ST_LineToCurve(g, 5) && ST_Point(0, 1)
+FROM samples;
+
 SELECT '#2423', ST_AsText(ST_SnapToGrid(ST_CurveToLine(ST_LineToCurve(
     ST_Normalize(ST_Intersection(ST_Buffer(ST_Point(0,0),10),ST_MakeEnvelope(-10,0,10,10)))
 ), 4), 0.0001), 3);
@@ -1650,6 +1680,105 @@ FROM (VALUES
 ) AS t(id, a, b, r);
 
 SELECT '#5597', ST_AsGeoJSON(r.*) from (values (null::geometry)) as r(geom);
+
+SELECT '#5775.1', ST_AsGeoJSONAgg(t.*, 'id' ORDER BY t.id)::jsonb
+FROM (VALUES
+    (1, 'one', 'POINT(1 1)'::geometry),
+    (2, 'two', 'POINT(2 2)'::geometry))
+    AS t(id, name, geom);
+
+SELECT '#5775.2', ST_AsGeoJSONAgg(t.*, 'geom2', 'id' ORDER BY t.id)::jsonb
+FROM (VALUES
+    (1, 'one', 'POINT(0 0)'::geometry, 'POINT(1 1)'::geometry),
+    (2, 'two', 'POINT(0 0)'::geometry, 'POINT(2 2)'::geometry))
+    AS t(id, name, geom1, geom2);
+
+SELECT '#5775.3', ST_AsGeoJSONAgg(t.*)::jsonb
+FROM (SELECT 1, 'POINT(1 1)'::geometry) AS t(id, geom)
+WHERE false;
+
+SELECT '#5775.4', ST_AsGeoJSONAgg(t.*, 'geom2', 1, false, 'id')::jsonb
+FROM (VALUES
+    (1, 'one', 'POINT(0 0)'::geometry, 'POINT(1.11 1.19)'::geometry))
+    AS t(id, name, geom1, geom2);
+
+WITH geojson AS (
+    SELECT ST_AsGeoJSONAgg(r.*, 'id' ORDER BY l.id)::jsonb AS doc
+    FROM (VALUES (1), (2), (3)) AS l(id)
+    LEFT JOIN (VALUES
+        (1, 'one', 'POINT(1 1)'::geometry),
+        (3, 'three', 'POINT(3 3)'::geometry))
+        AS r(id, name, geom)
+    USING (id)
+)
+SELECT '#5775.5',
+    jsonb_array_length(doc -> 'features'),
+    doc #>> '{features,0,id}',
+    doc #>> '{features,1,id}'
+FROM geojson;
+
+SELECT '#5775.6', ST_AsGeoJSONAgg(r.*, 'id')::jsonb
+FROM (VALUES (1), (2)) AS l(id)
+LEFT JOIN (SELECT 1::integer AS id, 'none'::text AS name, 'POINT(0 0)'::geometry AS geom WHERE false) AS r
+USING (id);
+
+SELECT '#5775.7', ST_AsGeoJSONAgg('POINT(0 0)'::geometry)::jsonb;
+
+SELECT '#5775.8', count(*), bool_and(aggtranstype = 'internal'::regtype)
+FROM pg_catalog.pg_aggregate
+JOIN pg_catalog.pg_proc ON pg_proc.oid = pg_aggregate.aggfnoid
+WHERE proname = 'st_asgeojsonagg';
+
+SELECT '#5775.9', ST_AsGeoJSONAgg(NULL::geometry)::jsonb;
+
+SELECT '#5775.10', (ST_AsGeoJSONAgg('POINT(0 0)'::geometry) FILTER (WHERE false))::jsonb;
+
+SELECT '#5775.11', ST_AsGeoJSONAgg(t.* ORDER BY t.id)::jsonb
+FROM (VALUES
+    (1, 'one', 'POINT(1 1)'::geometry),
+    (2, 'two', 'POINT(2 2)'::geometry))
+    AS t(id, name, geom);
+
+SELECT '#5775.12', ST_AsGeoJSONAgg(t.*, 'geom2', 1, true, 'id')
+FROM (VALUES
+    (1, 'one', 'POINT(0 0)'::geometry, 'POINT(1.11 1.19)'::geometry))
+    AS t(id, name, geom1, geom2);
+
+SELECT '#5775.13', ST_AsGeoJSONAgg(t.*, NULL)::jsonb
+FROM (VALUES
+    (1, 'one', 'POINT(1 1)'::geometry))
+    AS t(id, name, geom);
+
+SELECT '#5775.14', ST_AsGeoJSONAgg(t.*, '', NULL, NULL, NULL)::jsonb
+FROM (VALUES
+    (1, 'one', 'POINT(1 1)'::geometry))
+    AS t(id, name, geom);
+
+SELECT '#5775.15', ST_AsGeoJSONAgg(t.*, '')::jsonb
+FROM (VALUES
+    (1, 'one', 'POINT(1 1)'::geometry))
+    AS t(id, name, geom);
+
+-- Finalization must not alter state between successive window frames.
+SELECT '#5775.16', id, jsonb_array_length(doc::jsonb -> 'features'),
+       doc::jsonb #>> '{features,0,id}', doc::jsonb #>> '{features,-1,id}'
+FROM (
+    SELECT t.id, ST_AsGeoJSONAgg(t.*, 'id') OVER
+      (ORDER BY t.id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS doc
+    FROM (VALUES (1, 'POINT(0 0)'::geometry),
+                 (2, 'POINT(1 1)'::geometry),
+                 (3, 'POINT(2 2)'::geometry)) AS t(id, geom)
+) AS results ORDER BY id;
+
+-- The same identifier rules apply when assembling a collection.
+SELECT ST_AsGeoJSONAgg(t.*, 'id')
+FROM (SELECT 'a' AS id, 'b' AS id, ST_Point(1, 2) AS geom) AS t;
+
+SELECT '#5775.17', doc #>> '{features,0,id}', doc #>> '{features,0,properties,street_id}'
+FROM (
+    SELECT ST_AsGeoJSONAgg(t.*, 'id')::jsonb AS doc
+    FROM (SELECT 'a' AS id, 'b' AS street_id, ST_Point(1, 2) AS geom) AS t
+) AS result;
 
 SELECT '#5677',
  st_asewkt(st_normalize(

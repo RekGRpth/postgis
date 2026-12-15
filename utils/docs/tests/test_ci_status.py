@@ -1,5 +1,6 @@
 import json
 import io
+from itertools import permutations
 import pathlib
 import subprocess
 import sys
@@ -771,6 +772,105 @@ class CIStatusTest(unittest.TestCase):
             http_json.call_args.args[0],
         )
 
+    def test_github_actions_orders_same_second_runs_by_run_number(self):
+        check = {"name": "GitHub Actions / FreeBSD", "provider": "github_actions", "workflow": "ci-freebsd.yml"}
+        branch = {"name": "stable-3.7", "label": "3.7"}
+        first = {
+            "created_at": "2026-12-14T12:20:54Z",
+            "workflow_id": 291379921,
+            "path": ".github/workflows/ci-freebsd.yml",
+            "event": "push",
+            "head_repository": {"full_name": "postgis/postgis"},
+            "head_branch": branch["name"],
+            "head_sha": "a" * 40,
+            "run_number": 4104,
+            "status": "completed",
+            "conclusion": "cancelled",
+            "html_url": "https://github.example.test/actions/runs/49284916848",
+        }
+        newest = dict(first, run_number=4105, html_url="https://github.example.test/actions/runs/49284916918")
+        for status, conclusion, expected in (
+            ("completed", "success", CI_STATUS.SUCCESS),
+            ("queued", None, CI_STATUS.IN_PROGRESS),
+            ("completed", "failure", CI_STATUS.FAILURE),
+            ("completed", "cancelled", CI_STATUS.UNKNOWN),
+        ):
+            run = dict(newest, status=status, conclusion=conclusion)
+            older_success = dict(first, run_number=4103, conclusion="success")
+            for runs in ([first, older_success, run], [run, first, older_success], [older_success, run, first]):
+                with self.subTest(status=status, conclusion=conclusion, leading_run=runs[0]["run_number"]):
+                    with mock.patch.object(CI_STATUS, "http_json", return_value={"workflow_runs": runs}):
+                        result = CI_STATUS.github_actions_check(check, branch, timeout=5)
+                    self.assertEqual(expected, result["status"])
+                    self.assertEqual(newest["html_url"], result["url"])
+                    self.assertEqual(first["head_sha"], result["revision"])
+
+        for key, other_value in (
+            ("created_at", "2026-12-14T12:20:53Z"),
+            ("workflow_id", 291379922),
+            ("path", ".github/workflows/other-jobs.yml"),
+            ("event", "pull_request"),
+            ("head_repository", {"full_name": "fork/postgis"}),
+            ("head_branch", "master"),
+            ("head_sha", "b" * 40),
+        ):
+            unrelated = dict(newest, conclusion="success", **{key: other_value})
+            with self.subTest(different_field=key):
+                with mock.patch.object(CI_STATUS, "http_json", return_value={"workflow_runs": [first, unrelated]}):
+                    result = CI_STATUS.github_actions_check(check, branch, timeout=5)
+                self.assertEqual(CI_STATUS.UNKNOWN, result["status"])
+                self.assertEqual(first["html_url"], result["url"])
+
+    def test_github_actions_orders_previous_completed_runs(self):
+        check = {"name": "GitHub Actions / Linux", "provider": "github_actions", "workflow": "ci.yml"}
+        branch = {"name": "master", "label": "master"}
+        success = {
+            "id": 41,
+            "created_at": "2026-12-14T12:20:54Z",
+            "workflow_id": 42,
+            "path": ".github/workflows/ci.yml",
+            "event": "push",
+            "head_repository": {"full_name": "postgis/postgis"},
+            "head_branch": branch["name"],
+            "head_sha": "a" * 40,
+            "run_number": 4104,
+            "status": "completed",
+            "conclusion": "success",
+            "html_url": "https://github.example.test/actions/runs/41",
+        }
+        failure = dict(success, id=43, run_number=4105, conclusion="failure",
+                       html_url="https://github.example.test/actions/runs/43")
+        pending = dict(failure, id=44, run_number=4106, run_attempt=2, status="queued", conclusion=None,
+                       html_url="https://github.example.test/actions/runs/44")
+        next_push = dict(pending, id=45, run_number=4107, head_sha="b" * 40,
+                         created_at="2026-12-14T12:21:01Z",
+                         html_url="https://github.example.test/actions/runs/45")
+        unrelated = dict(success, id=46, run_number=4106, head_sha="c" * 40,
+                         html_url="https://github.example.test/actions/runs/46")
+        completed_attempt = dict(pending, run_attempt=1, status="completed", conclusion="success")
+        histories = [
+            *permutations((success, failure, pending)),
+            (next_push, success, failure),
+            (next_push, failure, success),
+            (next_push, success, unrelated, failure),
+            (pending, completed_attempt, success, failure),
+        ]
+        for runs in histories:
+            with self.subTest(runs=[(run["id"], run["status"], run["head_sha"][0]) for run in runs]):
+                current = next(run for run in runs if run["status"] == "queued")
+                with mock.patch.object(CI_STATUS, "http_json", return_value={"workflow_runs": runs}):
+                    result = CI_STATUS.github_actions_check(check, branch, timeout=5)
+                self.assertEqual(CI_STATUS.IN_PROGRESS, result["status"])
+                self.assertEqual(current["html_url"], result["url"])
+                self.assertEqual(current["head_sha"], result["revision"])
+                self.assertEqual(CI_STATUS.FAILURE, result["previous_completed_status"])
+                self.assertEqual(failure["html_url"], result["previous_completed_url"])
+                self.assertEqual(failure["head_sha"], result["previous_completed_revision"])
+
+        with mock.patch.object(CI_STATUS, "http_json", return_value={"workflow_runs": [pending, completed_attempt]}):
+            result = CI_STATUS.github_actions_check(check, branch, timeout=5)
+        self.assertNotIn("previous_completed_status", result)
+
     def test_github_actions_rate_limit_uses_exact_head_cached_result(self):
         check_config = {
             "name": "GitHub Actions / Linux",
@@ -1114,6 +1214,108 @@ class CIStatusTest(unittest.TestCase):
         self.assertEqual(CI_STATUS.IN_PROGRESS, result["status"])
         self.assertEqual(current_revision, result["revision"])
         self.assertEqual("queued item 108746: Build #8,030 is already in progress", result["message"])
+
+    def test_jenkins_reports_exact_head_queue_ahead_of_stale_running_build(self):
+        branch = {"name": "master", "label": "master"}
+        check_config = {
+            "name": "Jenkins / Make Dist",
+            "provider": "jenkins",
+            "job_url": "https://ci.example.test/view/PostGIS/job/PostGIS_Make_Dist/label=debbie/",
+            "branch_parameter": "reference",
+        }
+        config = {
+            "branches": [branch],
+            "checks": [check_config],
+            "cache_head_remote": "https://example.test/postgis.git",
+        }
+        head, older, stale = "a" * 40, "b" * 40, "c" * 40
+
+        def parameters(revision, ref="master"):
+            return [{"parameters": [
+                {"name": "reference", "value": f"refs/heads/{ref}"},
+                {"name": "after", "value": revision},
+            ]}]
+
+        queued = {
+            "id": 142545,
+            "task": {"url": "https://ci.example.test/job/PostGIS_Make_Dist/"},
+            "inQueueSince": 1797319501381,
+            "actions": parameters(head),
+            "why": "Build #8,701 is already in progress",
+        }
+        other_branch = dict(queued, id=142546, actions=parameters(head, "stable-3.7"))
+        off_head_queue = dict(queued, id=142547, actions=parameters(older), inQueueSince=1797319501382)
+        running = {
+            "number": 8701, "url": check_config["job_url"] + "8701/", "building": True,
+            "actions": parameters(stale),
+        }
+        completed = {
+            "number": 8700, "url": check_config["job_url"] + "8700/", "result": "SUCCESS",
+            "actions": parameters(older),
+        }
+        cutoff = CI_STATUS.dt.datetime.fromtimestamp(1797319800, CI_STATUS.dt.timezone.utc)
+
+        def collect(items, build, heads=None, cache=None):
+            with (
+                mock.patch.object(CI_STATUS, "resolve_cache_heads", return_value=heads or {}),
+                mock.patch.object(CI_STATUS, "utc_now", return_value=cutoff),
+                mock.patch.object(CI_STATUS, "jenkins_queue_items", return_value=items),
+                mock.patch.object(CI_STATUS, "jenkins_builds", return_value=[build, completed]),
+                mock.patch.object(CI_STATUS, "jenkins_matrix_details", return_value=None),
+                mock.patch.object(CI_STATUS, "git_commit_distance", side_effect=lambda rev, ref: 0 if rev == older else 110),
+            ):
+                return CI_STATUS.collect_status(config, cache=cache)["branches"][0]["checks"][0]
+
+        heads = {"master": head}
+        result = collect([queued, off_head_queue, other_branch], running, heads)
+        self.assertEqual(CI_STATUS.IN_PROGRESS, result["status"])
+        self.assertEqual("Queued", result["status_label"])
+        self.assertEqual(head, result["revision"])
+        self.assertIn("queued item 142545", result["message"])
+        self.assertEqual(completed["url"], result["previous_completed_url"])
+
+        for items, exact in (([off_head_queue, other_branch], heads), ([queued], {})):
+            with self.subTest(exact=exact):
+                result = collect(items, running, exact)
+                self.assertEqual(CI_STATUS.UNKNOWN, result["status"])
+                self.assertEqual("Stale running", result["status_label"])
+                self.assertEqual(running["url"], result["url"])
+
+        result = collect([queued], dict(running, actions=parameters(head)), heads)
+        self.assertEqual(CI_STATUS.IN_PROGRESS, result["status"])
+        self.assertEqual(running["url"], result["url"])
+        self.assertNotIn("status_label", result)
+
+        missing_sha = dict(queued, actions=parameters(""))
+        self.assertEqual(running["url"], collect([missing_sha], running, heads)["url"])
+
+        head_build = dict(completed, number=8702, url=check_config["job_url"] + "8702/", actions=parameters(head))
+        cached_pass = CI_STATUS.make_result(
+            check_config, branch, CI_STATUS.SUCCESS, url=head_build["url"] + "old/", revision=head,
+        )
+        cache = CI_STATUS.index_status_cache({"branches": [{"name": "master", "checks": [cached_pass]}]})
+        for conclusion, status in (("SUCCESS", CI_STATUS.SUCCESS), ("FAILURE", CI_STATUS.FAILURE)):
+            build = dict(head_build, result=conclusion)
+            for items in ([], [off_head_queue, other_branch], [missing_sha]):
+                with self.subTest(conclusion=conclusion, queued=items):
+                    result = collect(items, build, heads, cache)
+                    self.assertEqual(status, result["status"])
+                    self.assertEqual(head_build["url"], result["url"])
+                    self.assertNotIn("cached", result)
+
+            rerun = collect([off_head_queue, queued], build, heads, cache)
+            self.assertEqual(CI_STATUS.IN_PROGRESS, rerun["status"])
+            self.assertEqual(head, rerun["revision"])
+            self.assertEqual(status, rerun["previous_completed_status"])
+            self.assertEqual(head_build["url"], rerun["previous_completed_url"])
+
+        for items, build, known in (
+            ([off_head_queue], head_build, {}),
+            ([off_head_queue], completed, heads),
+        ):
+            result = collect(items, build, known)
+            self.assertIn("queued item 142547", result["message"])
+            self.assertEqual(build["url"], result["previous_completed_url"])
 
     def test_jenkins_old_queue_item_is_labeled_stale(self):
         queued = {

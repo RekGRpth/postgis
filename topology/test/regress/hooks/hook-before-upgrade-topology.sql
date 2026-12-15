@@ -33,6 +33,17 @@ VALUES
 	(100, NULL, 'POINT(0 0)'::geometry),
 	(101, NULL, 'POINT(1 0)'::geometry);
 
+-- Recreate a standard face FK from before it could be deferred.
+ALTER TABLE upgrade_edge_triggers.node
+  ALTER CONSTRAINT face_exists NOT DEFERRABLE;
+ALTER TABLE upgrade_edge_triggers.edge_data
+  ALTER CONSTRAINT left_face_exists NOT DEFERRABLE,
+  ALTER CONSTRAINT right_face_exists NOT DEFERRABLE;
+
+-- A customized constraint with the standard name must stay untouched.
+ALTER TABLE upgrade_test.node DROP CONSTRAINT face_exists;
+ALTER TABLE upgrade_test.node ADD CONSTRAINT face_exists CHECK (containing_face >= 0);
+
 -- Preserve the current values, then recreate the pre-3.6 integer composite
 -- layout and a row written with that layout for the upgrade test.
 ALTER TABLE upgrade_test.feature
@@ -224,6 +235,31 @@ INSERT INTO upgrade_test.partitioned_carrier(k, tg)
 SELECT sample.i, feature.tg
 FROM pg_catalog.generate_series(1, 4) AS sample(i)
 CROSS JOIN (SELECT tg FROM upgrade_test.feature WHERE tg IS NOT NULL LIMIT 1) AS feature;
+
+-- Both triggers depend on tg. Give the same leaf opposite overrides
+-- so the INSERT after upgrade distinguishes them by the TopoGeometry id.
+CREATE TRIGGER partition_tg
+AFTER INSERT ON upgrade_test.partitioned_carrier
+FOR EACH ROW WHEN ((NEW.tg).id = 42)
+EXECUTE FUNCTION upgrade_test.audit_topogeometry_upgrade();
+ALTER TABLE ONLY upgrade_test.partitioned_carrier_leaf_a DISABLE TRIGGER partition_tg;
+COMMENT ON TRIGGER partition_tg ON upgrade_test.partitioned_carrier_leaf_a
+	IS 'disabled on this leaf';
+CREATE TRIGGER partition_tg_disabled
+AFTER INSERT ON upgrade_test.partitioned_carrier
+FOR EACH ROW WHEN ((NEW.tg).id = 43)
+EXECUTE FUNCTION upgrade_test.audit_topogeometry_upgrade();
+ALTER TABLE upgrade_test.partitioned_carrier DISABLE TRIGGER partition_tg_disabled;
+ALTER TABLE ONLY upgrade_test.partitioned_carrier_leaf_a ENABLE TRIGGER partition_tg_disabled;
+DO $test$
+BEGIN
+	-- Only PostgreSQL 14 allows renaming a clone independently.
+	IF pg_catalog.current_setting('server_version_num')::integer < 150000 THEN
+		ALTER TRIGGER partition_tg_disabled ON upgrade_test.partitioned_carrier_leaf_a
+			RENAME TO leaf_trigger;
+	END IF;
+END
+$test$;
 
 CREATE TABLE upgrade_test.generated_carrier_parent(k integer PRIMARY KEY);
 INSERT INTO upgrade_test.generated_carrier_parent
@@ -568,12 +604,26 @@ INSERT INTO upgrade_test.check_carrier SELECT tg FROM upgrade_test.feature WHERE
 CREATE TABLE upgrade_test.inherited_feature (
 	tg topology.topogeometry CONSTRAINT check_inherited_tg CHECK ((tg).id > 0));
 CREATE TABLE upgrade_test.inherited_feature_child () INHERITS (upgrade_test.inherited_feature);
+CREATE TABLE upgrade_test.inherited_feature_local (
+	CONSTRAINT check_inherited_tg CHECK ((tg).id > 0)
+) INHERITS (upgrade_test.inherited_feature);
+INSERT INTO upgrade_test.inherited_feature_local VALUES ('(1,1,42,2)');
 INSERT INTO upgrade_test.inherited_feature SELECT tg FROM upgrade_test.feature WHERE id = 1;
 INSERT INTO upgrade_test.inherited_feature_child SELECT tg FROM upgrade_test.feature WHERE id = 1;
 COMMENT ON CONSTRAINT check_inherited_tg ON upgrade_test.inherited_feature
 	IS 'preserve parent check comment';
 COMMENT ON CONSTRAINT check_inherited_tg ON upgrade_test.inherited_feature_child
 	IS 'preserve inherited check comment';
+ALTER TABLE upgrade_test.inherited_feature ADD CONSTRAINT child_valid
+	CHECK ((tg).id <> 0) NOT VALID;
+ALTER TABLE upgrade_test.inherited_feature_child VALIDATE CONSTRAINT child_valid;
+SELECT pg_catalog.current_setting('server_version_num')::integer >= 190000
+	AS can_enforce_child_check \gset
+\if :can_enforce_child_check
+ALTER TABLE upgrade_test.inherited_feature ADD CONSTRAINT child_enforced
+	CHECK ((tg).id >= 0) NOT ENFORCED;
+ALTER TABLE upgrade_test.inherited_feature_child ALTER CONSTRAINT child_enforced ENFORCED;
+\endif
 
 CREATE VIEW upgrade_test.carrier_view (renamed_tg, renamed_id) WITH (security_barrier=true)
 	AS SELECT tg, (tg).id FROM upgrade_test.feature;
@@ -1221,3 +1271,7 @@ END
 $chain_dag_setup$;
 
 ALTER TABLE topology.layer DROP CONSTRAINT IF EXISTS layer_child_fkey;
+
+-- #4862: the view keeps the pre-upgrade function OID.
+CREATE VIEW upgrade_test.validation_issues AS
+SELECT error FROM topology.ValidateTopology('upgrade_test');

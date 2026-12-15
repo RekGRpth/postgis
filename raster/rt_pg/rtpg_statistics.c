@@ -30,6 +30,8 @@
 
 #include <postgres.h>
 #include <fmgr.h>
+#include "miscadmin.h" /* for CHECK_FOR_INTERRUPTS */
+#include "utils/float.h"
 #include <utils/builtins.h> /* for text_to_cstring() */
 #include "utils/lsyscache.h" /* for get_typlenbyvalalign */
 #include "utils/array.h" /* for ArrayType */
@@ -48,6 +50,7 @@
 
 /* Get summary stats */
 Datum RASTER_summaryStats(PG_FUNCTION_ARGS);
+Datum RASTER_blockReduce(PG_FUNCTION_ARGS);
 Datum RASTER_summaryStatsCoverage(PG_FUNCTION_ARGS);
 
 Datum RASTER_summaryStats_transfn(PG_FUNCTION_ARGS);
@@ -491,215 +494,96 @@ Datum RASTER_summaryStatsCoverage(PG_FUNCTION_ARGS)
 }
 
 /* ---------------------------------------------------------------- */
-/* Aggregate ST_SummaryStats                                        */
+/* Aggregate ST_SummaryStatsAgg                                     */
 /* ---------------------------------------------------------------- */
 
+/* Keep the working precision of the core accumulator while storing only
+ * its occupied signed digits per group. The carried digits fit in int32.
+ * This layout has no pointers and is also the worker payload. */
 typedef struct rtpg_summarystats_arg_t *rtpg_summarystats_arg;
 struct rtpg_summarystats_arg_t {
-	rt_bandstats stats;
-
-	/* coefficients for one-pass standard deviation */
-	uint64_t cK;
-	double cM;
-	double cQ;
-
-	int32_t band_index; /* one-based */
-	bool exclude_nodata_value;
-	double sample; /* value between 0 and 1 */
+	unsigned char moments_prefix[offsetof(rt_coverage_moments, sum)];
+	double nonfinite;
+	uint8_t capacity;
+	uint8_t low;
+	uint8_t sum_digits;
+	uint8_t square_digits;
+	bool sampled;
+	int32_t digits[FLEXIBLE_ARRAY_MEMBER];
 };
 
-typedef struct rtpg_summarystats_serialized_t {
-	double sample;
-	uint64_t count;
-	double min;
-	double max;
-	double sum;
-	double mean;
-	double stddev;
-	uint64_t cK;
-	double cM;
-	double cQ;
-	int32_t band_index;
-	bool exclude_nodata_value;
-	double arg_sample;
-} rtpg_summarystats_serialized;
-
-static void
-rtpg_summarystats_arg_destroy(rtpg_summarystats_arg arg) {
-	if (arg->stats != NULL)
-		pfree(arg->stats);
-
-	pfree(arg);
-}
+#define SUMMARY_HEADER_SIZE offsetof(struct rtpg_summarystats_arg_t, digits)
+#define SUMMARY_SIZE(n) (SUMMARY_HEADER_SIZE + (n) * sizeof(int32_t))
 
 static rtpg_summarystats_arg
-rtpg_summarystats_arg_init(void) {
-	rtpg_summarystats_arg arg = NULL;
-
-	arg = palloc(sizeof(struct rtpg_summarystats_arg_t));
-	if (arg == NULL) {
-		elog(
-			ERROR,
-			"rtpg_summarystats_arg_init: Cannot allocate memory for function arguments"
-		);
-		return NULL;
-	}
-
-	arg->stats = (rt_bandstats) palloc(sizeof(struct rt_bandstats_t));
-	if (arg->stats == NULL) {
-		rtpg_summarystats_arg_destroy(arg);
-		elog(
-			ERROR,
-			"rtpg_summarystats_arg_init: Cannot allocate memory for stats function argument"
-		);
-		return NULL;
-	}
-
-	arg->stats->sample = 0;
-	arg->stats->count = 0;
-	arg->stats->min = 0;
-	arg->stats->max = 0;
-	arg->stats->sum = 0;
-	arg->stats->mean = 0;
-	arg->stats->stddev = -1;
-	arg->stats->values = NULL;
-	arg->stats->sorted = 0;
-
-	arg->cK = 0;
-	arg->cM = 0;
-	arg->cQ = 0;
-
-	arg->band_index = 1;
-	arg->exclude_nodata_value = TRUE;
-	arg->sample = 1;
-
-	return arg;
-}
-
-static rtpg_summarystats_arg
-rtpg_summarystats_arg_copy(rtpg_summarystats_arg src)
+rtpg_summarystats_new(void)
 {
-	rtpg_summarystats_arg dst = rtpg_summarystats_arg_init();
+	/* A finite pixel needs at most three sum digits plus room for a carry. */
+	rtpg_summarystats_arg state = palloc0(SUMMARY_SIZE(4));
 
-	memcpy(dst->stats, src->stats, sizeof(struct rt_bandstats_t));
-	dst->stats->values = NULL;
-
-	dst->cK = src->cK;
-	dst->cM = src->cM;
-	dst->cQ = src->cQ;
-
-	dst->band_index = src->band_index;
-	dst->exclude_nodata_value = src->exclude_nodata_value;
-	dst->sample = src->sample;
-
-	return dst;
-}
-
-static void
-rtpg_summarystats_arg_merge(rtpg_summarystats_arg dst, rtpg_summarystats_arg src)
-{
-	/* Each partial applies its row arguments already; merge the resulting stats. */
-	uint64_t dst_count = dst->cK;
-	uint64_t src_count = src->cK;
-
-	if (src->stats->count < 1)
-		return;
-
-	if (dst->stats->count < 1)
-	{
-		memcpy(dst->stats, src->stats, sizeof(struct rt_bandstats_t));
-		dst->stats->values = NULL;
-		dst->cK = src->cK;
-		dst->cM = src->cM;
-		dst->cQ = src->cQ;
-		dst->band_index = src->band_index;
-		dst->exclude_nodata_value = src->exclude_nodata_value;
-		dst->sample = src->sample;
-		return;
-	}
-
-	dst->stats->count += src->stats->count;
-	dst->stats->sum += src->stats->sum;
-
-	if (src->stats->min < dst->stats->min)
-		dst->stats->min = src->stats->min;
-	if (src->stats->max > dst->stats->max)
-		dst->stats->max = src->stats->max;
-
-	if (dst_count > 0 && src_count > 0)
-	{
-		double delta = src->cM - dst->cM;
-		uint64_t count = dst_count + src_count;
-
-		dst->cQ += src->cQ + (delta * delta * dst_count * src_count) / count;
-		dst->cM += delta * src_count / count;
-		dst->cK = count;
-	}
-	else if (src_count > 0)
-	{
-		dst->cK = src->cK;
-		dst->cM = src->cM;
-		dst->cQ = src->cQ;
-	}
-
-	dst->stats->stddev = -1;
-	dst->stats->mean = 0;
-}
-
-static bytea *
-rtpg_summarystats_arg_serialize(rtpg_summarystats_arg state)
-{
-	bytea *result;
-	rtpg_summarystats_serialized serialized = {0};
-
-	serialized.sample = state->stats->sample;
-	serialized.count = state->stats->count;
-	serialized.min = state->stats->min;
-	serialized.max = state->stats->max;
-	serialized.sum = state->stats->sum;
-	serialized.mean = state->stats->mean;
-	serialized.stddev = state->stats->stddev;
-	serialized.cK = state->cK;
-	serialized.cM = state->cM;
-	serialized.cQ = state->cQ;
-	serialized.band_index = state->band_index;
-	serialized.exclude_nodata_value = state->exclude_nodata_value;
-	serialized.arg_sample = state->sample;
-
-	result = (bytea *)palloc(VARHDRSZ + sizeof(rtpg_summarystats_serialized));
-	SET_VARSIZE(result, VARHDRSZ + sizeof(rtpg_summarystats_serialized));
-	memcpy(VARDATA(result), &serialized, sizeof(rtpg_summarystats_serialized));
-
-	return result;
-}
-
-static rtpg_summarystats_arg
-rtpg_summarystats_arg_deserialize(bytea *serialized_bytea)
-{
-	rtpg_summarystats_arg state;
-	rtpg_summarystats_serialized serialized;
-
-	if (VARSIZE(serialized_bytea) != VARHDRSZ + sizeof(rtpg_summarystats_serialized))
-		elog(ERROR, "RASTER_summaryStats_deserialfn: Invalid serialized state size");
-
-	memcpy(&serialized, VARDATA(serialized_bytea), sizeof(rtpg_summarystats_serialized));
-
-	state = rtpg_summarystats_arg_init();
-	state->stats->sample = serialized.sample;
-	state->stats->count = serialized.count;
-	state->stats->min = serialized.min;
-	state->stats->max = serialized.max;
-	state->stats->sum = serialized.sum;
-	state->stats->mean = serialized.mean;
-	state->stats->stddev = serialized.stddev;
-	state->cK = serialized.cK;
-	state->cM = serialized.cM;
-	state->cQ = serialized.cQ;
-	state->band_index = serialized.band_index;
-	state->exclude_nodata_value = serialized.exclude_nodata_value;
-	state->sample = serialized.arg_sample;
-
+	state->capacity = 4;
 	return state;
+}
+
+static void
+rtpg_summarystats_unpack(const struct rtpg_summarystats_arg_t *state, rt_coverage_moments *moments)
+{
+	memset(moments, 0, sizeof(*moments));
+	memcpy(moments, state->moments_prefix, sizeof(state->moments_prefix));
+	moments->sampled = state->sampled;
+	moments->sum.nonfinite = state->nonfinite;
+	moments->sum.low = state->low;
+	moments->sum.high = state->low + Max(1, state->sum_digits) - 1;
+	for (int i = 0; i < state->sum_digits; i++)
+		moments->sum.digits[state->low + i] = state->digits[i];
+	for (int i = 0; i < state->square_digits; i++)
+		moments->squares[i] = state->digits[state->sum_digits + i];
+}
+
+static rtpg_summarystats_arg
+rtpg_summarystats_pack(rtpg_summarystats_arg state, const rt_coverage_moments *moments)
+{
+	int sum_digits = moments->sum.high - moments->sum.low + 1;
+	/* Squares are only accumulated for pixels above 2^982. */
+	int square_digits = moments->unit > 1 ? lengthof(moments->squares) : 0;
+	int needed;
+
+	while (square_digits && !moments->squares[square_digits - 1])
+		square_digits--;
+	needed = sum_digits + square_digits;
+	if (needed > state->capacity)
+	{
+		int limit = lengthof(moments->sum.digits) + lengthof(moments->squares);
+		int capacity = Min(limit, Max(needed, 2 * state->capacity));
+		state = repalloc(state, SUMMARY_SIZE(capacity));
+		state->capacity = capacity;
+	}
+	memcpy(state->moments_prefix, moments, sizeof(state->moments_prefix));
+	state->sampled = moments->sampled;
+	state->nonfinite = moments->sum.nonfinite;
+	state->low = moments->sum.low;
+	state->sum_digits = sum_digits;
+	state->square_digits = square_digits;
+	for (int i = 0; i < sum_digits; i++)
+		state->digits[i] = moments->sum.digits[state->low + i];
+	for (int i = 0; i < square_digits; i++)
+		state->digits[sum_digits + i] = moments->squares[i];
+	return state;
+}
+
+/* Each band and each worker contributes one partial result. */
+static rtpg_summarystats_arg
+rtpg_summarystats_accumulate(rtpg_summarystats_arg state, const rt_coverage_moments *partial)
+{
+	rt_coverage_moments dst;
+
+	if (!partial->count)
+		return state;
+	if (!state->sum_digits)
+		return rtpg_summarystats_pack(state, partial);
+	rtpg_summarystats_unpack(state, &dst);
+	rt_coverage_moments_merge(&dst, partial);
+	return rtpg_summarystats_pack(state, &dst);
 }
 
 PG_FUNCTION_INFO_V1(RASTER_summaryStats_transfn);
@@ -708,14 +592,17 @@ Datum RASTER_summaryStats_transfn(PG_FUNCTION_ARGS)
 	MemoryContext aggcontext;
 	MemoryContext oldcontext;
 	rtpg_summarystats_arg state = NULL;
+	rt_coverage_moments moments;
 
-	int i = 0;
+	/* A NULL or omitted argument uses the default for this row. */
+	int32_t band_index = 1;
+	bool exclude_nodata_value = true;
+	double sample = 1;
 
 	rt_pgraster *pgraster = NULL;
 	rt_raster raster = NULL;
 	rt_band band = NULL;
 	int num_bands = 0;
-	rt_bandstats stats = NULL;
 
 	POSTGIS_RT_DEBUG(3, "Starting...");
 
@@ -734,16 +621,7 @@ Datum RASTER_summaryStats_transfn(PG_FUNCTION_ARGS)
 	if (PG_ARGISNULL(0)) {
 		POSTGIS_RT_DEBUG(3, "Creating state variable");
 
-		state = rtpg_summarystats_arg_init();
-		if (state == NULL) {
-			MemoryContextSwitchTo(oldcontext);
-			elog(
-				ERROR,
-				"RASTER_summaryStats_transfn: Cannot allocate memory for state variable"
-			);
-			PG_RETURN_NULL();
-		}
-
+		state = rtpg_summarystats_new();
 	}
 	else {
 		POSTGIS_RT_DEBUG(3, "State variable already exists");
@@ -759,7 +637,7 @@ Datum RASTER_summaryStats_transfn(PG_FUNCTION_ARGS)
 		raster = rt_raster_deserialize(pgraster, FALSE);
 		if (raster == NULL) {
 
-			rtpg_summarystats_arg_destroy(state);
+			pfree(state);
 			PG_FREE_IF_COPY(pgraster, 1);
 
 			MemoryContextSwitchTo(oldcontext);
@@ -768,7 +646,6 @@ Datum RASTER_summaryStats_transfn(PG_FUNCTION_ARGS)
 		}
 	}
 
-	/* SQL aggregate arguments may vary by input row, so refresh state each time. */
 	do {
 		Oid calltype;
 		int nargs = 0;
@@ -777,7 +654,8 @@ Datum RASTER_summaryStats_transfn(PG_FUNCTION_ARGS)
 		nargs = PG_NARGS();
 		POSTGIS_RT_DEBUGF(4, "nargs = %d", nargs);
 
-		for (i = 2; i < nargs; i++) {
+		for (int i = 2; i < nargs; i++)
+		{
 			if (PG_ARGISNULL(i))
 				continue;
 
@@ -789,14 +667,14 @@ Datum RASTER_summaryStats_transfn(PG_FUNCTION_ARGS)
 				i == 2
 			) {
 				if (calltype == INT2OID)
-					state->band_index = PG_GETARG_INT16(i);
+					band_index = PG_GETARG_INT16(i);
 				else
-					state->band_index = PG_GETARG_INT32(i);
+					band_index = PG_GETARG_INT32(i);
 
 				/* basic check, > 0 */
-				if (state->band_index < 1) {
-
-					rtpg_summarystats_arg_destroy(state);
+				if (band_index < 1)
+				{
+					pfree(state);
 					if (raster != NULL) {
 						rt_raster_destroy(raster);
 						PG_FREE_IF_COPY(pgraster, 1);
@@ -816,7 +694,7 @@ Datum RASTER_summaryStats_transfn(PG_FUNCTION_ARGS)
 					i == 2 || i == 3
 				)
 			) {
-				state->exclude_nodata_value = PG_GETARG_BOOL(i);
+				exclude_nodata_value = PG_GETARG_BOOL(i);
 			}
 			/* sample rate */
 			else if (
@@ -824,14 +702,14 @@ Datum RASTER_summaryStats_transfn(PG_FUNCTION_ARGS)
 				(i == 3 || i == 4)
 			) {
 				if (calltype == FLOAT4OID)
-					state->sample = PG_GETARG_FLOAT4(i);
+					sample = PG_GETARG_FLOAT4(i);
 				else
-					state->sample = PG_GETARG_FLOAT8(i);
+					sample = PG_GETARG_FLOAT8(i);
 
 				/* basic check, 0 <= sample <= 1 */
-				if (state->sample < 0. || state->sample > 1.) {
-
-					rtpg_summarystats_arg_destroy(state);
+				if (!(sample >= 0. && sample <= 1.))
+				{
+					pfree(state);
 					if (raster != NULL) {
 						rt_raster_destroy(raster);
 						PG_FREE_IF_COPY(pgraster, 1);
@@ -845,12 +723,12 @@ Datum RASTER_summaryStats_transfn(PG_FUNCTION_ARGS)
 
 					PG_RETURN_NULL();
 				}
-				else if (FLT_EQ(state->sample, 0.0))
-					state->sample = 1;
+				else if (FLT_EQ(sample, 0.0))
+					sample = 1;
 			}
 			/* unknown arg */
 			else {
-				rtpg_summarystats_arg_destroy(state);
+				pfree(state);
 				if (raster != NULL) {
 					rt_raster_destroy(raster);
 					PG_FREE_IF_COPY(pgraster, 1);
@@ -877,12 +755,9 @@ Datum RASTER_summaryStats_transfn(PG_FUNCTION_ARGS)
 
 	/* inspect number of bands */
 	num_bands = rt_raster_get_num_bands(raster);
-	if (state->band_index > num_bands) {
-		elog(
-			NOTICE,
-			"Raster does not have band at index %d. Skipping raster",
-			state->band_index
-		);
+	if (band_index > num_bands)
+	{
+		elog(NOTICE, "Raster does not have band at index %d. Skipping raster", band_index);
 
 		rt_raster_destroy(raster);
 		PG_FREE_IF_COPY(pgraster, 1);
@@ -892,12 +767,9 @@ Datum RASTER_summaryStats_transfn(PG_FUNCTION_ARGS)
 	}
 
 	/* get band */
-	band = rt_raster_get_band(raster, state->band_index - 1);
+	band = rt_raster_get_band(raster, band_index - 1);
 	if (!band) {
-		elog(
-			NOTICE, "Cannot find band at index %d. Skipping raster",
-			state->band_index
-		);
+		elog(NOTICE, "Cannot find band at index %d. Skipping raster", band_index);
 
 		rt_raster_destroy(raster);
 		PG_FREE_IF_COPY(pgraster, 1);
@@ -906,52 +778,12 @@ Datum RASTER_summaryStats_transfn(PG_FUNCTION_ARGS)
 		PG_RETURN_POINTER(state);
 	}
 
-	/* we don't need the raw values, hence the zero parameter */
-	stats = rt_band_get_summary_stats(
-		band, (int) state->exclude_nodata_value,
-		state->sample, 0,
-		&(state->cK), &(state->cM), &(state->cQ)
-	);
+	rt_band_get_coverage_moments(band, exclude_nodata_value, sample, &moments);
+	state = rtpg_summarystats_accumulate(state, &moments);
 
 	rt_band_destroy(band);
 	rt_raster_destroy(raster);
 	PG_FREE_IF_COPY(pgraster, 1);
-
-	if (NULL == stats) {
-		elog(
-			NOTICE,
-			"Cannot compute summary statistics for band at index %d. Returning NULL",
-			state->band_index
-		);
-
-		rtpg_summarystats_arg_destroy(state);
-
-		MemoryContextSwitchTo(oldcontext);
-		PG_RETURN_NULL();
-	}
-
-	if (stats->count > 0) {
-		if (state->stats->count < 1) {
-			state->stats->sample = stats->sample;
-			state->stats->count = stats->count;
-			state->stats->min = stats->min;
-			state->stats->max = stats->max;
-			state->stats->sum = stats->sum;
-			state->stats->mean = stats->mean;
-			state->stats->stddev = -1;
-		}
-		else {
-			state->stats->count += stats->count;
-			state->stats->sum += stats->sum;
-
-			if (stats->min < state->stats->min)
-				state->stats->min = stats->min;
-			if (stats->max > state->stats->max)
-				state->stats->max = stats->max;
-		}
-	}
-
-	pfree(stats);
 
 	/* switch back to local context */
 	MemoryContextSwitchTo(oldcontext);
@@ -986,15 +818,18 @@ RASTER_summaryStats_combinefn(PG_FUNCTION_ARGS)
 	if (!PG_ARGISNULL(1))
 		state2 = (rtpg_summarystats_arg)PG_GETARG_POINTER(1);
 
-	if (state1 == NULL && state2 != NULL)
+	if (state2)
 	{
-		state1 = rtpg_summarystats_arg_copy(state2);
-		rtpg_summarystats_arg_destroy(state2);
-	}
-	else if (state1 != NULL && state2 != NULL)
-	{
-		rtpg_summarystats_arg_merge(state1, state2);
-		rtpg_summarystats_arg_destroy(state2);
+		if (!state1)
+			state1 = rtpg_summarystats_new();
+		if (state2->sum_digits)
+		{
+			rt_coverage_moments src;
+
+			rtpg_summarystats_unpack(state2, &src);
+			state1 = rtpg_summarystats_accumulate(state1, &src);
+		}
+		pfree(state2);
 	}
 
 	MemoryContextSwitchTo(oldcontext);
@@ -1006,7 +841,9 @@ PG_FUNCTION_INFO_V1(RASTER_summaryStats_serialfn);
 Datum
 RASTER_summaryStats_serialfn(PG_FUNCTION_ARGS)
 {
-	rtpg_summarystats_arg state = NULL;
+	rtpg_summarystats_arg state;
+	bytea *result;
+	Size size;
 
 	if (!AggCheckCallContext(fcinfo, NULL))
 	{
@@ -1019,7 +856,12 @@ RASTER_summaryStats_serialfn(PG_FUNCTION_ARGS)
 
 	state = (rtpg_summarystats_arg)PG_GETARG_POINTER(0);
 
-	PG_RETURN_BYTEA_P(rtpg_summarystats_arg_serialize(state));
+	size = SUMMARY_SIZE(state->sum_digits + state->square_digits);
+
+	result = palloc(VARHDRSZ + size);
+	SET_VARSIZE(result, VARHDRSZ + size);
+	memcpy(VARDATA(result), state, size);
+	PG_RETURN_BYTEA_P(result);
 }
 
 PG_FUNCTION_INFO_V1(RASTER_summaryStats_deserialfn);
@@ -1030,6 +872,8 @@ RASTER_summaryStats_deserialfn(PG_FUNCTION_ARGS)
 	MemoryContext oldcontext;
 	bytea *serialized_bytea;
 	rtpg_summarystats_arg state;
+	struct rtpg_summarystats_arg_t header;
+	Size size;
 
 	if (!AggCheckCallContext(fcinfo, &aggcontext))
 	{
@@ -1043,7 +887,17 @@ RASTER_summaryStats_deserialfn(PG_FUNCTION_ARGS)
 	oldcontext = MemoryContextSwitchTo(aggcontext);
 
 	serialized_bytea = PG_GETARG_BYTEA_P(0);
-	state = rtpg_summarystats_arg_deserialize(serialized_bytea);
+	size = VARSIZE_ANY_EXHDR(serialized_bytea);
+	if (size < SUMMARY_HEADER_SIZE)
+		elog(ERROR, "RASTER_summaryStats_deserialfn: Invalid serialized state size");
+	memcpy(&header, VARDATA(serialized_bytea), SUMMARY_HEADER_SIZE);
+	if (header.low + header.sum_digits > lengthof(((rt_coverage_moments *)0)->sum.digits) ||
+	    header.square_digits > lengthof(((rt_coverage_moments *)0)->squares) ||
+	    size != SUMMARY_SIZE(header.sum_digits + header.square_digits))
+		elog(ERROR, "RASTER_summaryStats_deserialfn: Invalid serialized digit span");
+	state = palloc(size);
+	memcpy(state, VARDATA(serialized_bytea), size);
+	state->capacity = header.sum_digits + header.square_digits;
 	PG_FREE_IF_COPY(serialized_bytea, 0);
 
 	MemoryContextSwitchTo(oldcontext);
@@ -1055,6 +909,7 @@ PG_FUNCTION_INFO_V1(RASTER_summaryStats_finalfn);
 Datum RASTER_summaryStats_finalfn(PG_FUNCTION_ARGS)
 {
 	rtpg_summarystats_arg state = NULL;
+	rt_coverage_moments moments;
 
 	TupleDesc tupdesc;
 	HeapTuple tuple;
@@ -1081,21 +936,9 @@ Datum RASTER_summaryStats_finalfn(PG_FUNCTION_ARGS)
 		PG_RETURN_NULL();
 	}
 
-	/* coverage mean and deviation */
-	if (state->stats->count > 0) {
-		state->stats->mean = state->stats->sum / state->stats->count;
-		/* sample deviation */
-		if (state->stats->sample > 0 && state->stats->sample < 1)
-			state->stats->stddev =
-			    state->stats->count > 1 ? sqrt(state->cQ / (state->stats->count - 1)) : -1;
-		/* standard deviation */
-		else
-			state->stats->stddev = sqrt(state->cQ / state->stats->count);
-	}
-
 	/* Build a tuple descriptor for our result type */
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE) {
-		rtpg_summarystats_arg_destroy(state);
+		pfree(state);
 		ereport(ERROR, (
 			errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 			errmsg(
@@ -1109,13 +952,15 @@ Datum RASTER_summaryStats_finalfn(PG_FUNCTION_ARGS)
 
 	memset(nulls, FALSE, sizeof(bool) * VALUES_LENGTH);
 
-	values[0] = Int64GetDatum(state->stats->count);
-	if (state->stats->count > 0) {
-		values[1] = Float8GetDatum(state->stats->sum);
-		values[2] = Float8GetDatum(state->stats->mean);
-		values[3] = Float8GetDatum(state->stats->stddev);
-		values[4] = Float8GetDatum(state->stats->min);
-		values[5] = Float8GetDatum(state->stats->max);
+	rtpg_summarystats_unpack(state, &moments);
+	values[0] = Int64GetDatum(moments.count);
+	if (moments.count > 0)
+	{
+		values[1] = Float8GetDatum(rt_coverage_sum(&moments));
+		values[2] = Float8GetDatum(rt_coverage_mean(&moments));
+		values[3] = Float8GetDatum(rt_coverage_stddev(&moments, moments.sampled));
+		values[4] = Float8GetDatum(moments.min);
+		values[5] = Float8GetDatum(moments.max);
 	}
 	else {
 		nulls[1] = TRUE;
@@ -1131,13 +976,7 @@ Datum RASTER_summaryStats_finalfn(PG_FUNCTION_ARGS)
 	/* make the tuple into a datum */
 	result = HeapTupleGetDatum(tuple);
 
-	/* clean up */
-	/* For Windowing functions, it is important to leave */
-	/* the state intact, knowing that the aggcontext will be */
-	/* freed by PgSQL when the statement is complete. */
-	/* https://trac.osgeo.org/postgis/ticket/4770 */
-	// rtpg_summarystats_arg_destroy(state);
-
+	/* Leave state intact for window functions (#4770). */
 	PG_RETURN_DATUM(result);
 }
 
@@ -2330,4 +2169,246 @@ Datum RASTER_valueCountCoverage(PG_FUNCTION_ARGS) {
 		if (covvcnts2) pfree(covvcnts2);
 		SRF_RETURN_DONE(funcctx);
 	}
+}
+
+typedef enum
+{
+	RT_BLOCK_SUM,
+	RT_BLOCK_COUNT,
+	RT_BLOCK_MEAN,
+	RT_BLOCK_MAX,
+	RT_BLOCK_MIN,
+	RT_BLOCK_MEDIAN
+} rtpg_block_operation;
+
+static rtpg_block_operation
+rtpg_block_parse_operation(text *argument)
+{
+	static const char *const names[] = {"sum", "count", "mean", "max", "min", "median"};
+	char *name = text_to_cstring(argument);
+
+	for (size_t i = 0; i < lengthof(names); i++)
+	{
+		if (pg_strcasecmp(name, names[i]) == 0)
+		{
+			pfree(name);
+			return (rtpg_block_operation)i;
+		}
+	}
+
+	ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("Unknown raster block statistic: %s", name)));
+	pg_unreachable();
+}
+
+static int
+rtpg_block_compare(const void *a, const void *b)
+{ return float8_cmp_internal(*(const double *)a, *(const double *)b); }
+
+/* Average without overflowing when both inputs are large and have the same sign. */
+static double
+rtpg_block_midpoint(double a, double b)
+{
+	if (fabs(a) <= DBL_MAX / 2 && fabs(b) <= DBL_MAX / 2)
+		return (a + b) / 2;
+	return a / 2 + b / 2;
+}
+
+static double
+rtpg_block_value(rt_band band, int x0, int y0, int x1, int y1, rtpg_block_operation operation, double *median)
+{
+	size_t count = 0;
+	double extreme = 0;
+	long double sum = 0;
+	long double correction = 0;
+	double scale = 0;
+
+	for (int y = y0; y < y1; y++)
+	{
+		CHECK_FOR_INTERRUPTS();
+		for (int x = x0; x < x1; x++)
+		{
+			double value;
+			int isnodata;
+
+			if (rt_band_get_pixel(band, x, y, &value, &isnodata) != ES_NONE)
+				elog(ERROR, "Could not read source pixel for ST_BlockReduce");
+			if (isnodata)
+				continue;
+
+			switch (operation)
+			{
+			case RT_BLOCK_SUM:
+			case RT_BLOCK_MEAN:
+				/*
+				 * Some platforms use double for long double. Sum in units of
+				 * the largest magnitude so partial sums cannot overflow.
+				 * Keep Neumaier's correction in the same units across rescaling.
+				 */
+				if (!isfinite(value) || !isfinite(sum))
+					sum += value;
+				else if (value != 0)
+				{
+					double magnitude = fabs(value);
+					long double scaled, next;
+
+					if (magnitude > scale)
+					{
+						long double ratio = (long double)scale / magnitude;
+						sum *= ratio;
+						correction *= ratio;
+						scale = magnitude;
+					}
+					scaled = (long double)value / scale;
+					next = sum + scaled;
+					if (fabsl(sum) >= fabsl(scaled))
+						correction += (sum - next) + scaled;
+					else
+						correction += (scaled - next) + sum;
+					sum = next;
+				}
+				break;
+			case RT_BLOCK_MAX:
+				if (!count || float8_cmp_internal(value, extreme) > 0)
+					extreme = value;
+				break;
+			case RT_BLOCK_MIN:
+				if (!count || float8_cmp_internal(value, extreme) < 0)
+					extreme = value;
+				break;
+			case RT_BLOCK_MEDIAN:
+				median[count] = value;
+				break;
+			case RT_BLOCK_COUNT:
+				break;
+			}
+			count++;
+		}
+	}
+
+	if (!count && operation != RT_BLOCK_COUNT)
+		return get_float8_nan();
+
+	switch (operation)
+	{
+	case RT_BLOCK_SUM:
+		return isfinite(sum) ? (double)((sum + correction) * scale) : (double)sum;
+	case RT_BLOCK_MEAN:
+		return isfinite(sum) ? (double)(((sum + correction) / count) * scale) : (double)sum;
+	case RT_BLOCK_MIN:
+	case RT_BLOCK_MAX:
+		return extreme;
+	case RT_BLOCK_MEDIAN:
+		qsort(median, count, sizeof(*median), rtpg_block_compare);
+		if (count % 2)
+			return median[count / 2];
+		return rtpg_block_midpoint(median[count / 2 - 1], median[count / 2]);
+	case RT_BLOCK_COUNT:
+		return (double)count;
+	}
+	pg_unreachable();
+}
+
+PG_FUNCTION_INFO_V1(RASTER_blockReduce);
+Datum
+RASTER_blockReduce(PG_FUNCTION_ARGS)
+{
+	int block_width = PG_GETARG_INT32(1);
+	int block_height = PG_GETARG_INT32(2);
+	rtpg_block_operation operation = rtpg_block_parse_operation(PG_GETARG_TEXT_PP(3));
+	rt_pgraster *input, *output;
+	rt_raster source, result;
+	int width, height, output_width, output_height;
+	int bands;
+	bool count_only = operation == RT_BLOCK_COUNT;
+	double nodata = get_float8_nan();
+	double *median = NULL;
+	double gt[6];
+
+	if (block_width <= 0 || block_height <= 0)
+		ereport(ERROR,
+			(errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("Raster block dimensions must be positive")));
+
+	input = (rt_pgraster *)PG_DETOAST_DATUM(PG_GETARG_DATUM(0));
+	source = rt_raster_deserialize(input, FALSE);
+	if (!source)
+		elog(ERROR, "Could not deserialize raster for ST_BlockReduce");
+	width = rt_raster_get_width(source);
+	height = rt_raster_get_height(source);
+	bands = rt_raster_get_num_bands(source);
+
+	output_width = width ? 1 + (width - 1) / block_width : 0;
+	output_height = height ? 1 + (height - 1) / block_height : 0;
+	result = rt_raster_new(output_width, output_height);
+	if (!result)
+		elog(ERROR, "Could not create output raster for ST_BlockReduce");
+
+	rt_raster_set_srid(result, rt_raster_get_srid(source));
+	rt_raster_get_geotransform_matrix(source, gt);
+	gt[1] *= block_width;
+	gt[4] *= block_width;
+	gt[2] *= block_height;
+	gt[5] *= block_height;
+	if (!isfinite(gt[1]) || !isfinite(gt[4]) || !isfinite(gt[2]) || !isfinite(gt[5]))
+		ereport(ERROR,
+			(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE), errmsg("Raster block scale is out of range")));
+	rt_raster_set_geotransform_matrix(result, gt);
+
+	if (operation == RT_BLOCK_MEDIAN && bands && width && height)
+	{
+		size_t bytes;
+		size_t cells = (size_t)Min(block_width, width) * Min(block_height, height);
+
+		if (!rt_util_size_mul(cells, sizeof(*median), &bytes) || !AllocSizeIsValid(bytes))
+			ereport(
+			    ERROR,
+			    (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("Raster block is too large for median")));
+		median = palloc(bytes);
+	}
+
+	for (int i = 0; i < bands; i++)
+	{
+		rt_band in_band = rt_raster_get_band(source, i);
+		rt_band out_band;
+
+		if (rt_raster_generate_new_band(result,
+						count_only ? PT_32BUI : PT_64BF,
+						count_only ? 0 : nodata,
+						!count_only,
+						count_only ? 0 : nodata,
+						i) < 0)
+			elog(ERROR, "Could not create output band for ST_BlockReduce");
+		out_band = rt_raster_get_band(result, i);
+		if (!rt_band_get_isnodata_flag(in_band))
+		{
+			for (int y = 0; y < output_height; y++)
+			{
+				for (int x = 0; x < output_width; x++)
+				{
+					int x0 = x * block_width;
+					int y0 = y * block_height;
+					int x1 = x0 + Min(block_width, width - x0);
+					int y1 = y0 + Min(block_height, height - y0);
+					double value = rtpg_block_value(in_band, x0, y0, x1, y1, operation, median);
+
+					if (rt_band_set_pixel(out_band, x, y, value, NULL) != ES_NONE)
+						elog(ERROR, "Could not write output pixel for ST_BlockReduce");
+				}
+			}
+		}
+		rt_band_destroy(in_band);
+	}
+
+	if (median)
+		pfree(median);
+	output = rt_raster_serialize(result);
+	for (int i = 0; i < bands; i++)
+		rt_band_destroy(rt_raster_get_band(result, i));
+	rt_raster_destroy(result);
+	rt_raster_destroy(source);
+	PG_FREE_IF_COPY(input, 0);
+	if (!output)
+		elog(ERROR, "Could not serialize raster for ST_BlockReduce");
+
+	SET_VARSIZE(output, output->size);
+	PG_RETURN_POINTER(output);
 }

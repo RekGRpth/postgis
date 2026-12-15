@@ -92,14 +92,50 @@ CREATE OR REPLACE FUNCTION raster_out(raster)
     AS 'MODULE_PATHNAME','RASTER_out'
     LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE;
 
+-- Availability: 3.8.0
+-- part of Raster type
+-- expects input to be WKB
+CREATE OR REPLACE FUNCTION raster_recv(internal)
+    RETURNS raster
+    AS 'MODULE_PATHNAME','RASTER_recv'
+    LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE;
+
+-- Availability: 3.8.0
+-- part of Raster type
+-- The bytea cast already produces exactly the WKB used on the wire.
+CREATE OR REPLACE FUNCTION raster_send(raster)
+    RETURNS bytea
+    AS 'MODULE_PATHNAME','RASTER_to_bytea'
+    LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE;
+
 -- Availability: 2.0.0
 CREATE TYPE raster (
     alignment = double,
     internallength = variable,
     input = raster_in,
     output = raster_out,
+    receive = raster_recv,
+    send = raster_send,
     storage = extended
 );
+
+-- The upgrade generator carries this block after the two hook definitions.
+-- Update the existing raster type in place so stored values keep its OID.
+DO LANGUAGE 'plpgsql' $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_type
+        WHERE oid = pg_catalog.pg_typeof(NULL::@extschema@.raster)
+          AND (typreceive = 0 OR typsend = 0)
+    ) THEN
+        ALTER TYPE @extschema@.raster SET (
+            receive = @extschema@.raster_recv,
+            send = @extschema@.raster_send
+        );
+    END IF;
+END
+$$;
 
 ------------------------------------------------------------------------------
 -- FUNCTIONS
@@ -713,8 +749,6 @@ CREATE OR REPLACE FUNCTION _st_countagg_combinefn(
 )
 	RETURNS agg_count
 	AS $$
-	DECLARE
-		rtn_agg agg_count;
 	BEGIN
 		-- The transition applies each row's arguments, so partial counts can differ in parameters.
 		IF agg1 IS NULL THEN
@@ -724,9 +758,8 @@ CREATE OR REPLACE FUNCTION _st_countagg_combinefn(
 			RETURN agg1;
 		END IF;
 
-		rtn_agg := agg1;
-		rtn_agg.count := agg1.count + agg2.count;
-		RETURN rtn_agg;
+		agg1.count := agg1.count + agg2.count;
+		RETURN agg1;
 	END;
 	$$ LANGUAGE 'plpgsql' IMMUTABLE PARALLEL SAFE;
 
@@ -740,48 +773,47 @@ CREATE OR REPLACE FUNCTION __st_countagg_transfn(
 	AS $$
 	DECLARE
 		_count bigint := 0;
-		rtn_agg agg_count;
 	BEGIN
 
-		-- Refresh parameters on every row; SQL aggregate arguments need not be constants.
+		-- The argument already has the right composite type, even when
+		-- the raster schema is absent from the caller's search_path.
 		IF agg IS NULL THEN
-			rtn_agg.count := 0;
-		ELSE
-			rtn_agg := agg;
+			agg.count := 0;
 		END IF;
 
+		-- Aggregate arguments can vary from one row to the next.
 		IF nband < 1 THEN
 			RAISE EXCEPTION 'Band index must be greater than zero (1-based)';
 		ELSE
-			rtn_agg.nband := nband;
+			agg.nband := nband;
 		END IF;
 
 		IF exclude_nodata_value IS FALSE THEN
-			rtn_agg.exclude_nodata_value := FALSE;
+			agg.exclude_nodata_value := FALSE;
 		ELSE
-			rtn_agg.exclude_nodata_value := TRUE;
+			agg.exclude_nodata_value := TRUE;
 		END IF;
 
 		IF sample_percent < 0. OR sample_percent > 1. THEN
 			RAISE EXCEPTION 'Sample percent must be between zero and one';
 		ELSE
-			rtn_agg.sample_percent := sample_percent;
+			agg.sample_percent := sample_percent;
 		END IF;
 
 		IF rast IS NOT NULL THEN
-			IF rtn_agg.exclude_nodata_value IS FALSE THEN
+			IF agg.exclude_nodata_value IS FALSE THEN
 				SELECT width * height INTO _count FROM @extschema@.ST_Metadata(rast);
 			ELSE
 				SELECT count INTO _count FROM @extschema@._ST_summarystats(
 					rast,
-				 	rtn_agg.nband, rtn_agg.exclude_nodata_value,
-					rtn_agg.sample_percent
+					agg.nband, agg.exclude_nodata_value,
+					agg.sample_percent
 				);
 			END IF;
 		END IF;
 
-		rtn_agg.count := rtn_agg.count + _count;
-		RETURN rtn_agg;
+		agg.count := agg.count + _count;
+		RETURN agg;
 	END;
 	$$ LANGUAGE 'plpgsql' IMMUTABLE PARALLEL SAFE;
 
@@ -793,16 +825,13 @@ CREATE OR REPLACE FUNCTION _st_countagg_transfn(
 )
 	RETURNS agg_count
 	AS $$
-	DECLARE
-		rtn_agg agg_count;
 	BEGIN
-		rtn_agg :=  @extschema@.__st_countagg_transfn(
+		RETURN @extschema@.__st_countagg_transfn(
 			agg,
 			rast,
 			nband, exclude_nodata_value,
 			sample_percent
 		);
-		RETURN rtn_agg;
 	END;
 	$$ LANGUAGE 'plpgsql' IMMUTABLE PARALLEL SAFE;
 
@@ -823,16 +852,13 @@ CREATE OR REPLACE FUNCTION _st_countagg_transfn(
 )
 	RETURNS agg_count
 	AS $$
-	DECLARE
-		rtn_agg agg_count;
 	BEGIN
-		rtn_agg :=  @extschema@.__ST_countagg_transfn(
+		RETURN @extschema@.__st_countagg_transfn(
 			agg,
 			rast,
 			nband, exclude_nodata_value,
 			1
 		);
-		RETURN rtn_agg;
 	END;
 	$$ LANGUAGE 'plpgsql' IMMUTABLE PARALLEL SAFE;
 
@@ -853,16 +879,13 @@ CREATE OR REPLACE FUNCTION _st_countagg_transfn(
 )
 	RETURNS agg_count
 	AS $$
-	DECLARE
-		rtn_agg agg_count;
 	BEGIN
-		rtn_agg :=  @extschema@.__ST_countagg_transfn(
+		RETURN @extschema@.__st_countagg_transfn(
 			agg,
 			rast,
 			1, exclude_nodata_value,
 			1
 		);
-		RETURN rtn_agg;
 	END;
 	$$ LANGUAGE 'plpgsql' IMMUTABLE PARALLEL SAFE;
 
@@ -2222,6 +2245,12 @@ CREATE OR REPLACE FUNCTION st_rescale(rast raster, scalexy double precision, alg
 	RETURNS raster
 	AS $$ SELECT  @extschema@._ST_GdalWarp($1, $3, $4, NULL, $2, $2) $$
 	LANGUAGE 'sql' IMMUTABLE STRICT PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION st_blockreduce(rast raster, width integer, height integer, operation text)
+	RETURNS raster
+	AS 'MODULE_PATHNAME', 'RASTER_blockReduce'
+	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE _COST_HIGH;
 
 -----------------------------------------------------------------------
 -- ST_Reskew
@@ -5210,6 +5239,13 @@ CREATE OR REPLACE FUNCTION st_setbandnodatavalue(rast raster, band integer, noda
     AS 'MODULE_PATHNAME','RASTER_setBandNoDataValue'
     LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
 
+-- Availability: 3.8.0
+-- NULL raster returns NULL, but NULL band or nodata arrays raise an error.
+CREATE OR REPLACE FUNCTION st_setbandnodatavalue(rast raster, bands integer[], nodatavalues float8[], forceChecking boolean DEFAULT FALSE)
+    RETURNS raster
+    AS 'MODULE_PATHNAME','RASTER_setBandNoDataValues'
+    LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
+
 -- This function can not be STRICT, because nodatavalue can be NULL indicating that no nodata value should be set
 CREATE OR REPLACE FUNCTION st_setbandnodatavalue(rast raster, nodatavalue float8)
     RETURNS raster
@@ -5879,8 +5915,8 @@ CREATE OR REPLACE FUNCTION raster_hash(raster)
 -- Availability: 2.1.0
 CREATE OR REPLACE FUNCTION raster_eq(raster, raster)
 	RETURNS bool
-	AS $$ SELECT @extschema@.raster_hash($1) = @extschema@.raster_hash($2) $$
-	LANGUAGE 'sql' IMMUTABLE STRICT PARALLEL SAFE;
+	LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE
+	RETURN @extschema@.raster_hash($1) = @extschema@.raster_hash($2);
 
 -- Availability: 2.1.0
 CREATE OPERATOR = (

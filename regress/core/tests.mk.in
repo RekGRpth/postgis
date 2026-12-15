@@ -32,9 +32,11 @@ RUNTESTFLAGS_INTERNAL += \
   --before-uninstall-script $(top_srcdir)/regress/hooks/hook-before-uninstall.sql
 
 TESTS += \
+	$(top_srcdir)/regress/core/3dslope \
 	$(top_srcdir)/regress/core/geography_spheroid_init \
 	$(top_srcdir)/regress/core/x3d_empty_polyhedral_patch \
 	$(top_srcdir)/regress/core/affine \
+	$(top_srcdir)/regress/core/affine_util \
 	$(top_srcdir)/regress/core/azimuth \
 	$(top_srcdir)/regress/core/bestsrid \
 	$(top_srcdir)/regress/core/binary \
@@ -79,7 +81,9 @@ TESTS += \
 	$(top_srcdir)/regress/core/in_geohash \
 	$(top_srcdir)/regress/core/in_gml \
 	$(top_srcdir)/regress/core/in_kml \
+	$(top_srcdir)/regress/core/in_latlon \
 	$(top_srcdir)/regress/core/in_marc21 \
+	$(top_srcdir)/regress/core/in_x3d \
 	$(top_srcdir)/regress/core/iscollection \
 	$(top_srcdir)/regress/core/isvaliddetail \
 	$(top_srcdir)/regress/core/legacy \
