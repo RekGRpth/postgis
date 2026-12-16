@@ -77,6 +77,10 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
  * New Features *
 
+ - #4868, GT-1337, Add ST_InteriorsIntersect for geometry (GEOS 3.15+)
+          (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
+ - #2894, GT-1383, [raster] Add ST_KernelDensity for weighted points
+          (reported by jpk; fixed by Darafei Praliaskouski)
  - #1577, GT-1379, [loader] Read single-layer ZIP archives with shp2pgsql
           by default in raster builds (reported by Sandro Santilli;
           fixed by Darafei Praliaskouski)
@@ -115,6 +119,8 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
  - #4065, GT-1435, Fit, compose and invert reusable transformations for
           ST_Affine (requested by Paul Ramsey; implemented by Darafei
           Praliaskouski)
+ - GT-592, #398, GH-1023, [loader] Prompt for pgsql2shp passwords
+          (reported by Mike Taves; fixed by Darafei Praliaskouski)
  - #4867, GT-379, [topology] Add InteriorsIntersect predicate for TopoGeometry
           (Darafei Praliaskouski)
  - #5775, GT-1217, GH-972, ST_AsGeoJSONAgg builds GeoJSON FeatureCollections
@@ -161,6 +167,8 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
  - #3044, GT-1222, GH-1075, [raster] Align raster tiles to a map coordinate
           (reported by Pierre Racine; fixed by Darafei Praliaskouski)
+ - #2596, GT-1212, GH-1085, [raster] Test DEM line of sight with ST_IsVisible
+          (reported by Nathaniel Clay; fixed by Darafei Praliaskouski)
  - #4363, GH-1070, [sfcgal] Add CG_IsValid, CG_IsValidDetail, and SFCGAL 2.3+
           CG_IsSimple and CG_IsSimpleDetail predicates (Darafei Praliaskouski)
  - #1662, GT-1236, GH-1078, [raster] ST_RasterExtent bounds aligned tiles
@@ -178,6 +186,11 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (Darafei Praliaskouski)
  - #6034, GT-426, [topology] Add snap_edges parameter to TopoGeo_AddLinestring
           (Darafei Praliaskouski)
+ - #2601, GT-1289, GH-997, [raster] Add ST_Convolution to apply weighted kernels
+          (reported by Nathaniel Clay; fixed by Darafei Praliaskouski)
+ - #2617, GT-1289, [raster] Add explicit mask origins and even dimensions
+          to ST_MapAlgebra (reported by Bborie Park; fixed by
+          Darafei Praliaskouski)
  - #2519, GT-390, [topology] Add GetRelatedTopoGeom function
           (Darafei Praliaskouski)
  - #2843, #5295, GT-1347, [raster] Reproject files before tiling with
@@ -193,6 +206,8 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (Darafei Praliaskouski)
  - #2023, GT-427, AddGeometryColumn and AddTopoGeometryColumn accept table
           references as regclass values (Darafei Praliaskouski)
+ - #2728, GT-1346, [raster] Add ST_Values for ordered bulk raster sampling
+          (reported by Bborie Park; fixed by Darafei Praliaskouski)
  - #1193, GT-1357, Add ST_BlockReduce for raster block statistics
           (reported by Pierre Racine; fixed by Darafei Praliaskouski)
  - #1379, GT-1370, [raster] Add raster2pgsql --append-band for existing tiles
@@ -203,6 +218,8 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Performance *
 
+ - #2629, GT-1289, [raster] Read only active cells of sparse ST_MapAlgebra masks
+          (reported by Nathaniel Clay; fixed by Darafei Praliaskouski)
  - GT-1385, Reuse the spherical distance between geography tree nodes
           when computing distance bounds (Darafei Praliaskouski)
  - GT-1304, [topology] Combine ALTER TABLE column changes in UpgradeTopology
@@ -285,6 +302,8 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           ST_SetBandNoDataValue. Cast untyped band arguments.
           (reported by Regina Obe; fixed by Darafei Praliaskouski)
  - #2691, GT-1343, Compute ST_Area directly on circular arcs in curved polygons
+          (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
+ - #2074, GT-386, [topology] Estimate TopoGeometry column extents
           (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
  - #2998, GT-381, [topology] Refresh primitive-table statistics after
           ST_CreateTopoGeo bulk population (Darafei Praliaskouski)
@@ -501,6 +520,8 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           ST_CreateTopoGeo polygonizer ring winding, face MBRs, and
           GetFaceContainingPoint boundary/side/angle checks (Darafei
           Praliaskouski)
+ - GT-1386, [geometry] Accept a zero distance in the ST_ClusterWithin
+          aggregate (Darafei Praliaskouski)
  - #5772, GT-891, GH-904, [geometry] ST_LineCrossingDirection orders crossings
           along the second line, fixing the sign when crossings share a segment
           (reported by fkcheng; fixed by Darafei Praliaskouski)

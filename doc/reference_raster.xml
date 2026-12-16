@@ -4856,6 +4856,7 @@ WHERE
             <refsection>
                 <title>See Also</title>
                 <para>
+                    <xref linkend="RT_ST_Values"/>,
                     <xref linkend="RT_ST_DumpValues"/>,
                     <xref linkend="RT_ST_SetValue"/>,
                     <xref linkend="RT_ST_DumpAsPolygons"/>,
@@ -4872,6 +4873,74 @@ WHERE
                     <xref linkend="ST_Intersects"/>,
                     <xref linkend="ST_Intersection"/>
                 </para>
+            </refsection>
+        </refentry>
+
+        <refentry xml:id="RT_ST_Values">
+            <refnamediv>
+                <refname>ST_Values</refname>
+                <refpurpose>Sample a raster band at a series of pixel coordinates or points.</refpurpose>
+            </refnamediv>
+
+            <refsynopsisdiv>
+                <funcsynopsis>
+                    <funcprototype>
+                        <funcdef>double precision[] <function>ST_Values</function></funcdef>
+                        <paramdef><type>raster </type> <parameter>rast</parameter></paramdef>
+                        <paramdef><type>integer[] </type> <parameter>pixels</parameter></paramdef>
+                        <paramdef choice="opt"><type>integer </type> <parameter>band=1</parameter></paramdef>
+                        <paramdef choice="opt"><type>boolean </type> <parameter>exclude_nodata_value=true</parameter></paramdef>
+                    </funcprototype>
+                    <funcprototype>
+                        <funcdef>double precision[] <function>ST_Values</function></funcdef>
+                        <paramdef><type>raster </type> <parameter>rast</parameter></paramdef>
+                        <paramdef><type>geometry[] </type> <parameter>points</parameter></paramdef>
+                        <paramdef choice="opt"><type>integer </type> <parameter>band=1</parameter></paramdef>
+                        <paramdef choice="opt"><type>boolean </type> <parameter>exclude_nodata_value=true</parameter></paramdef>
+                        <paramdef choice="opt"><type>text </type> <parameter>resample='nearest'</parameter></paramdef>
+                    </funcprototype>
+                </funcsynopsis>
+            </refsynopsisdiv>
+
+            <refsection>
+                <title>Description</title>
+                <para>Returns one value per sample in input order, including repeated samples.
+                The raster is read once per call. Pass either a two-dimensional array
+                whose rows contain one-based column and row numbers, or a
+                one-dimensional array of nonempty points with the raster's SRID.
+                The output is a one-dimensional array with lower bound 1.</para>
+                <para>The default band is 1. For point samples, the optional
+                <varname>resample</varname> argument accepts the same methods as
+                <xref linkend="RT_ST_Value"/>. Pixels outside the raster and samples
+                with NULL coordinates or a NULL point produce NULL elements.
+                NoData also produces NULL unless <varname>exclude_nodata_value</varname>
+                is false. A missing band returns NULL. An empty sample array returns
+                an empty array when the band exists.</para>
+                <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+            </refsection>
+
+            <refsection>
+                <title>Examples</title>
+                <para>Read the second pixel of the first row twice, with
+                a sample from the second row between the two reads.</para>
+                <programlisting language="sql">SELECT ST_Values(rast, ARRAY[[2, 1], [1, 2], [2, 1]])
+FROM dummy_rast
+WHERE rid = 2;</programlisting>
+                <screen role="text-primary">{254,253,254}</screen>
+                <para>Sample at two pixel centers. The missing point keeps
+                its position in the result.</para>
+                <programlisting language="sql">SELECT ST_Values(rast, ARRAY[
+    ST_PixelAsCentroid(rast, 1, 3),
+    NULL,
+    ST_PixelAsCentroid(rast, 2, 1)])
+FROM dummy_rast
+WHERE rid = 2;</programlisting>
+                <screen role="text-primary">{250,NULL,254}</screen>
+            </refsection>
+
+            <refsection>
+                <title>See Also</title>
+                <para><xref linkend="RT_ST_Value"/>, <xref linkend="RT_ST_DumpValues"/></para>
             </refsection>
         </refentry>
 
@@ -5001,6 +5070,85 @@ FROM source</programlisting>
             </refsection>
 
         </refentry>
+
+        <refentry xml:id="RT_ST_IsVisible">
+            <refnamediv>
+                <refname>ST_IsVisible</refname>
+                <refpurpose>Tests whether one point is visible from another point using the first raster band as a digital elevation model.</refpurpose>
+            </refnamediv>
+
+            <refsynopsisdiv>
+                <funcsynopsis>
+                    <funcprototype>
+                        <funcdef>boolean <function>ST_IsVisible</function></funcdef>
+                        <paramdef><type>raster </type> <parameter>rast</parameter></paramdef>
+                        <paramdef><type>geometry </type> <parameter>pointa</parameter></paramdef>
+                        <paramdef><type>geometry </type> <parameter>pointb</parameter></paramdef>
+                        <paramdef choice="opt"><type>boolean </type> <parameter>curvature=false</parameter></paramdef>
+                    </funcprototype>
+                </funcsynopsis>
+            </refsynopsisdiv>
+
+            <refsection>
+                <title>Description</title>
+
+                <para>Returns true if <varname>pointb</varname> is visible from <varname>pointa</varname> along the surface represented by band 1. Both geometries must be non-empty points with the same SRID as the raster. If a point has a Z coordinate, it is used as the observer or target height above the DEM surface; otherwise a height of zero is used.</para>
+                <para>The default <varname>curvature</varname> value of false disables Earth curvature correction. True applies Earth's curvature and atmospheric refraction using a coefficient of 0.85714, adjusted for the linear units of a projected coordinate reference system. For curvature correction, DEM elevations must use the same units as the horizontal coordinates.</para>
+                <para>Returns false if either point has a negative height, lies outside the raster, or the raster is empty. Zero height places a point on the DEM surface. A non-empty raster must have at least one band.</para>
+                <para>Each point selects its containing raster cell. In raster coordinates, a cell includes its start edge and excludes its end edge. The sightline connects the centers of the two selected cells.
+                Terrain along that segment is interpolated bilinearly between
+                neighboring cell centers. Terrain strictly above the sightline
+                blocks the view. Curvature correction applies only to projected coordinate
+                reference systems with a known spheroid. Finite NoData values are used as stored elevations.
+                If a required sample is non-finite, the view is reported as
+                blocked. In-database bands require no GDAL file driver.</para>
+
+                <para role="availability" conformance="3.8.0">Availability: 3.8.0.</para>
+            </refsection>
+
+            <refsection>
+                <title>Examples</title>
+                <para>Two points lie on opposite sides of a two-metre ridge.
+                At a height of one metre above the ground the ridge blocks the
+                view. Raising both points to three metres clears it. The profiles
+                show a cross section along row 3, with distance along the row on
+                the horizontal axis and elevation on the vertical axis.</para>
+                <programlisting language="sql" role="documented-output">WITH dem AS (
+    SELECT ST_SetValue(
+        ST_AddBand(ST_MakeEmptyRaster(5, 5, 0, 5, 1, -1, 0, 0, 3857),
+                   '32BF'::text, 0, NULL),
+        1, 3, 3, 2
+    ) AS rast
+), terrain AS (
+    SELECT rast, (SELECT ST_MakeLine(
+                       ST_Point(x - 1, ST_Value(rast, 1, x, 3)) ORDER BY x)
+                   FROM generate_series(1, 5) AS x) AS profile
+    FROM dem
+)
+SELECT h || ' m' AS label,
+       ST_IsVisible(rast, ST_PointZ(0.5, 2.5, h, 3857),
+                          ST_PointZ(4.5, 2.5, h, 3857)) AS visible,
+       ST_AsText(profile) AS terrain,
+       ST_AsText(ST_MakeLine(ST_Point(0, h), ST_Point(4, h))) AS sightline
+FROM terrain CROSS JOIN (VALUES (1), (3)) AS heights(h)
+ORDER BY h;</programlisting>
+                <screen xml:id="ST_IsVisible_profile" role="visual-row-panels visual-output-only text-primary"> label | visible |              terrain             |      sightline
+-------+---------+----------------------------------+---------------------
+ 1 m   | f       | LINESTRING(0 0,1 0,2 2,3 0,4 0) | LINESTRING(0 1,4 1)
+ 3 m   | t       | LINESTRING(0 0,1 0,2 2,3 0,4 0) | LINESTRING(0 3,4 3)
+(2 rows)</screen>
+            </refsection>
+
+            <refsection>
+                <title>See Also</title>
+                <para>
+                    <xref linkend="RT_ST_Value"/>,
+                    <xref linkend="RT_ST_SetValue"/>,
+                    <xref linkend="RT_ST_MakeEmptyRaster"/>
+                </para>
+            </refsection>
+        </refentry>
+
 
         <refentry xml:id="RT_ST_SetZ">
             <refnamediv>
@@ -7985,6 +8133,92 @@ FROM (SELECT rid, ST_Histogram(rast, 2, 6, ARRAY[0.5, 1, 4, 100, 5]) As stats
             </refsection>
         </refentry>
 
+        <refentry xml:id="RT_ST_KernelDensity">
+            <refnamediv>
+                <refname>ST_KernelDensity</refname>
+                <refpurpose>Estimate the density of weighted points at raster cell centers.</refpurpose>
+            </refnamediv>
+            <refsynopsisdiv>
+                <funcsynopsis>
+                    <funcprototype>
+                        <funcdef>raster <function>ST_KernelDensity</function></funcdef>
+                        <paramdef><type>raster </type> <parameter>ref</parameter></paramdef>
+                        <paramdef><type>geomval[] </type> <parameter>points</parameter></paramdef>
+                        <paramdef><type>double precision </type> <parameter>bandwidth</parameter></paramdef>
+                    </funcprototype>
+                </funcsynopsis>
+            </refsynopsisdiv>
+            <refsection>
+                <title>Description</title>
+                <para>Returns one 64BF band on the grid of <varname>ref</varname>.
+                    The input bands are ignored. Each <xref linkend="geomval"/>
+                    supplies a point in the grid's SRID and a finite, nonnegative
+                    weight. Use 1 to count each observation equally. Empty points,
+                    NULL entries and entries with either field NULL are skipped.</para>
+                <para>For a positive, finite bandwidth <varname>h</varname>, a
+                    point of weight <varname>w</varname> at planar distance
+                    <varname>d</varname> from the cell center contributes
+                    <literal>3w / (π h²) × (1 − (d/h)²)²</literal> if
+                    <varname>d</varname> is less than <varname>h</varname>.
+                    Contributions are summed. Cells with no contributions have
+                    value zero. The kernel extends across the grid boundary
+                    without rescaling. When processing tiles, include points
+                    within one bandwidth of each tile.</para>
+                <para>Use a projected coordinate system suitable for the area.
+                    Bandwidth is in map units and density is weight per square
+                    map unit. Multiply by one million to convert from weight
+                    per square metre to weight per square kilometre.</para>
+                <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+            </refsection>
+            <refsection>
+                <title>Example</title>
+                <para>The three cell centers lie 0, 1000 and 2000 metres from
+                    the point. The last falls on the edge of the kernel.</para>
+                <programlisting language="sql"><![CDATA[
+WITH observations AS (
+    SELECT ARRAY[ROW(ST_Point(500500, 500, 32631), 2)]::geomval[] AS points
+), density AS (
+    SELECT ST_KernelDensity(
+        ST_MakeEmptyRaster(3, 1, 500000, 1000, 1000, -1000, 0, 0, 32631),
+        points, 2000) AS rast
+    FROM observations
+)
+SELECT x, round((ST_Value(rast, x, 1) * 1000000)::numeric, 6) AS per_km2
+FROM density, generate_series(1, 3) AS x
+ORDER BY x;
+]]></programlisting>
+                <screen role="text-primary"> x | per_km2
+---+----------
+ 1 | 0.477465
+ 2 | 0.268574
+ 3 | 0.000000
+(3 rows)</screen>
+                <para>A wider bandwidth spreads the same weight over more cells.
+                    The two nearby peaks on the left merge at 500 metres.
+                    <xref linkend="RT_ST_ColorMap"/> scales each image to its
+                    own maximum. Equal colors can represent different densities in
+                    the two images.</para>
+                <para>The image query requires the PNG GDAL driver. If it is
+                    disabled, a role with permission to change
+                    <xref linkend="postgis_gdal_enabled_drivers"/> can run
+                    <code>SET postgis.gdal_enabled_drivers = 'PNG';</code> first.</para>
+                <programlisting language="sql">WITH sample AS (
+    SELECT ST_MakeEmptyRaster(240, 150, 500000, 1500, 10, -10, 0, 0, 32631) AS grid,
+           ARRAY[ROW(ST_Point(500600, 700, 32631), 2),
+                 ROW(ST_Point(500950, 850, 32631), 2),
+                 ROW(ST_Point(501800, 650, 32631), 3)]::geomval[] AS pts
+)
+SELECT ST_AsPNG(ST_ColorMap(ST_KernelDensity(grid, pts, 200), 1, 'fire')) AS "200 m",
+       ST_AsPNG(ST_ColorMap(ST_KernelDensity(grid, pts, 500), 1, 'fire')) AS "500 m"
+FROM sample;</programlisting>
+                <screen xml:id="RT_ST_KernelDensity_bandwidth" role="visual-primary">PNG image, 240 x 150 pixels | PNG image, 240 x 150 pixels</screen>
+            </refsection>
+            <refsection>
+                <title>See Also</title>
+                <para><xref linkend="RT_ST_MakeEmptyRaster"/>, <xref linkend="RT_ST_PixelAsCentroids"/></para>
+            </refsection>
+        </refentry>
+
         <refentry xml:id="RT_ST_Quantile">
             <refnamediv>
                 <refname>ST_Quantile</refname>
@@ -9890,6 +10124,20 @@ END;</programlisting>
                             <paramdef choice="opt"><type>text[] </type> <parameter>VARIADIC userargs=NULL</parameter></paramdef>
                         </funcprototype>
 
+                        <funcprototype>
+                            <funcdef>raster <function>ST_MapAlgebra</function></funcdef>
+                            <paramdef><type>raster</type> <parameter>rast</parameter></paramdef>
+                            <paramdef><type>integer</type> <parameter>nband</parameter></paramdef>
+                            <paramdef><type>regprocedure </type> <parameter>callbackfunc</parameter></paramdef>
+                            <paramdef><type>float8[] </type> <parameter>mask</parameter></paramdef>
+                            <paramdef><type>boolean </type> <parameter>weighted</parameter></paramdef>
+                            <paramdef><type>integer[] </type> <parameter>maskorigin</parameter></paramdef>
+                            <paramdef choice="opt"><type>text </type> <parameter>extenttype=INTERSECTION</parameter></paramdef>
+                            <paramdef choice="opt"><type>raster </type> <parameter>customextent=NULL</parameter></paramdef>
+                            <paramdef choice="opt"><type>text </type> <parameter>pixeltype=NULL</parameter></paramdef>
+                            <paramdef choice="opt"><type>text[] </type> <parameter>VARIADIC userargs=NULL</parameter></paramdef>
+                        </funcprototype>
+
                     </funcsynopsis>
                 </refsynopsisdiv>
 
@@ -9943,7 +10191,10 @@ CREATE OR REPLACE FUNCTION sample_callbackfunc(value double precision[][][], pos
                                     the output raster and input rasters. Its outer dimension (where indexes are
                                     0-based) is the raster #; index 0 is the output raster's pixel position. Each
                                     inner dimension contains two elements for X and Y, which can be accessed by
-                                    positional indexing. The optional third argument <varname>userargs</varname>
+                                    positional indexing. The overload with <varname>maskorigin</varname>
+                                    appends a row to <varname>pos</varname> at index 2. Its two elements are
+                                    the mask column and row aligned to the output pixel. The optional third
+                                    argument <varname>userargs</varname>
                                     passes through any user-specified arguments.
                                 </para>
 
@@ -9968,7 +10219,30 @@ CREATE OR REPLACE FUNCTION sample_callbackfunc(value double precision[][][], pos
                             <term><varname>mask</varname></term>
                             <listitem>
                                 <para>
-                                    An n-dimensional array (matrix) of numbers used to filter what cells get passed to map algebra call-back function. 0 means a neighbor cell value should be treated as no-data and 1 means value should be treated as data.  If weight is set to true, then the values, are used as multipliers to multiple the pixel value of that value in the neighborhood position.
+                                    A two-dimensional array of mask weights in row, column order.
+                                    Without <varname>maskorigin</varname>, both dimensions must be odd and
+                                    the middle cell is aligned to the output pixel. The callback receives a
+                                    value array with the same row and column counts as the mask.
+                                    Mask NULLs, source NoData and cells outside the source appear as
+                                    NULL in the callback's value array.
+                                </para>
+                            </listitem>
+                        </varlistentry>
+
+                        <varlistentry>
+                            <term><varname>maskorigin</varname></term>
+                            <listitem>
+                                <para>
+                                    Two one-based coordinates <literal>ARRAY[x, y]</literal> within the mask.
+                                    Use an integer array here. A bare string or <literal>NULL</literal>
+                                    in this position specifies the pixel type of a centered mask.
+                                    The column <literal>x</literal> and row <literal>y</literal> are counted
+                                    from the first column and row, regardless of the input array's lower bounds.
+                                    With an explicit origin, each mask dimension can be even or odd.
+                                    For example, the mask <literal>ARRAY[[1,1]]</literal> with origin
+                                    <literal>ARRAY[1,1]</literal> supplies the current pixel and its neighbor
+                                    to the right. An origin of <literal>ARRAY[2,1]</literal> supplies the
+                                    neighbor to the left and the current pixel.
                                 </para>
                             </listitem>
                         </varlistentry>
@@ -9977,7 +10251,12 @@ CREATE OR REPLACE FUNCTION sample_callbackfunc(value double precision[][][], pos
                             <term><varname>weighted</varname></term>
                             <listitem>
                                 <para>
-                                    boolean (true/false) to denote if a mask value should be weighted (multiplied by original value) or not (only applies to proto that takes a mask).
+                                    With a weighted mask, multiply each valid source value by its mask
+                                    weight. Zero gives zero, and even a small weight such as
+                                    <literal>1e-8</literal> contributes to the result.
+                                    An unweighted mask keeps the source value unchanged or excludes it.
+                                    It treats weights within <literal>FLT_EPSILON</literal> of zero
+                                    (about 1.19 × 10<superscript>−7</superscript>) as zero and excludes them.
                                 </para>
                             </listitem>
                         </varlistentry>
@@ -10059,6 +10338,7 @@ CREATE OR REPLACE FUNCTION sample_callbackfunc(value double precision[][][], pos
                         Variant 4 operate upon two rasters with one band per raster. See example Variant 4.
                     </para>
 
+                    <para role="availability" conformance="3.8.0">Availability: 3.8.0 for the mask origin overload.</para>
                     <para role="availability" conformance="2.2.0">Availability: 2.2.0: Ability to add a mask</para>
                     <para role="availability" conformance="2.1.0">Availability: 2.1.0</para>
 
@@ -10066,6 +10346,36 @@ CREATE OR REPLACE FUNCTION sample_callbackfunc(value double precision[][][], pos
 
                 <refsection>
                     <title>Examples</title>
+                    <para>Moving the origin shifts the two-cell window while the output pixel stays fixed. At column 2 of the raster <literal>[10, 20, 30]</literal>, origin <literal>ARRAY[1,1]</literal> sums columns 2 and 3 (20 + 30 = 50); origin <literal>ARRAY[2,1]</literal> sums columns 1 and 2 (10 + 20 = 30).</para>
+                    <programlisting language="sql">WITH src AS (
+    SELECT ST_SetValues(
+        ST_AddBand(
+            ST_MakeEmptyRaster(3, 1, 0, 1, 1, -1, 0, 0, 0),
+            1, '32BF', 0, -999
+        ),
+        1, 1, 1, ARRAY[[10, 20, 30]]::double precision[]
+    ) AS rast
+)
+SELECT
+    ST_Value(
+        ST_MapAlgebra(
+            rast, 1,
+            'ST_Sum4MA(double precision[], integer[], text[])'::regprocedure,
+            ARRAY[[1, 1]]::double precision[], false, ARRAY[1, 1]
+        ), 1, 2, 1
+    ) AS "origin [1,1]",
+    ST_Value(
+        ST_MapAlgebra(
+            rast, 1,
+            'ST_Sum4MA(double precision[], integer[], text[])'::regprocedure,
+            ARRAY[[1, 1]]::double precision[], false, ARRAY[2, 1]
+        ), 1, 2, 1
+    ) AS "origin [2,1]"
+FROM src;</programlisting>
+                    <screen role="text-primary"> origin [1,1] | origin [2,1]
+--------------+--------------
+           50 |           30</screen>
+
                     <para>Compare an unmasked mean with neighbor-only and weighted-neighbor masks. The weighted mask multiplies neighboring values by 2 before computing the result.</para>
                     <programlisting language="sql">WITH foo AS (
     SELECT ST_SetBandNoDataValue(
@@ -10310,6 +10620,112 @@ WHERE t1.rid = 1
                     </para>
                 </refsection>
 
+            </refentry>
+
+            <refentry xml:id="RT_ST_Convolution">
+                <refnamediv>
+                    <refname>ST_Convolution</refname>
+                    <refpurpose>Return a raster computed by applying a weighted convolution matrix to a raster band.</refpurpose>
+                </refnamediv>
+
+                <refsynopsisdiv>
+                    <funcsynopsis>
+                        <funcprototype>
+                            <funcdef>raster <function>ST_Convolution</function></funcdef>
+                            <paramdef><type>raster </type> <parameter>rast</parameter></paramdef>
+                            <paramdef><type>double precision[][] </type> <parameter>matrix</parameter></paramdef>
+                            <paramdef choice="opt"><type>text </type> <parameter>pixeltype=32BF</parameter></paramdef>
+                        </funcprototype>
+
+                        <funcprototype>
+                            <funcdef>raster <function>ST_Convolution</function></funcdef>
+                            <paramdef><type>raster </type> <parameter>rast</parameter></paramdef>
+                            <paramdef><type>integer </type> <parameter>nband</parameter></paramdef>
+                            <paramdef><type>double precision[][] </type> <parameter>matrix</parameter></paramdef>
+                            <paramdef><type>text </type> <parameter>pixeltype</parameter></paramdef>
+                        </funcprototype>
+                    </funcsynopsis>
+                </refsynopsisdiv>
+
+                <refsection>
+                    <title>Description</title>
+                    <para>
+                        Applies <varname>matrix</varname> as a weighted mask over the selected
+                        band of <varname>rast</varname> and returns the summed result as a
+                        single-band raster. The band-1 form defaults to <literal>32BF</literal>
+                        so fractional weights can produce fractional values from integer inputs.
+                        The form with <varname>nband</varname> requires a pixel type.
+                        Pass <literal>NULL</literal> for <varname>pixeltype</varname> in either
+                        form to preserve the selected input band's pixel type.
+                    </para>
+                    <para>
+                        The matrix must be a nonempty two-dimensional array with an odd number
+                        of rows and columns, up to 65535 on either axis and subject to
+                        the map algebra neighborhood size limit. Weights must be finite.
+                        Null weights omit the corresponding cells from the sum. A null raster
+                        or matrix returns null.
+                    </para>
+                    <para>
+                        This function applies weights in mask order through
+                        <xref linkend="RT_ST_MapAlgebra"/> with <varname>weighted</varname> set
+                        to true and <xref linkend="RT_ST_Sum4ma"/> as the callback.
+                        An asymmetric mask therefore computes cross-correlation.
+                        To compute mathematical convolution with an asymmetric kernel,
+                        reverse its rows and columns before passing it as the mask.
+                    </para>
+
+                    <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+                </refsection>
+
+                <refsection>
+                    <title>Examples</title>
+                    <programlisting language="sql">WITH src AS (
+    SELECT ST_SetValues(
+        ST_AddBand(
+            ST_MakeEmptyRaster(3, 3, 0, 0, 1, -1, 0, 0, 0),
+            1, '32BF', 0, NULL
+        ),
+        1, 1, 1, ARRAY[
+            [1, 2, 3],
+            [4, 5, 6],
+            [7, 8, 9]
+        ]::double precision[][]
+    ) AS rast
+)
+SELECT ST_Value(
+    ST_Convolution(
+        rast,
+        ARRAY[
+            [0, 1, 0],
+            [1, 1, 1],
+            [0, 1, 0]
+        ]::double precision[][]
+    ),
+    2, 2
+)
+FROM src;</programlisting>
+                    <screen>25</screen>
+
+                    <para>Highlight edges in the green band of the CC0
+                    <link xlink:href="https://libreshot.com/red-apple/">Libreshot apple photo</link>.
+                    The kernel subtracts the eight surrounding values from eight times
+                    the center value. Uniform areas turn black. The unsigned output clips
+                    negative values to zero.</para>
+                    <programlisting language="sql">SELECT ST_AsPNG(ST_Band(rast, 2)) AS "green band",
+       ST_AsPNG(ST_Convolution(rast, 2,
+           ARRAY[[-1,-1,-1],[-1,8,-1],[-1,-1,-1]]::double precision[],
+           '8BUI')) AS edges
+FROM (SELECT :visual_fixture_apple AS rast) AS src;</programlisting>
+                    <screen xml:id="RT_ST_Convolution_edges" role="visual-primary">PNG image, 199 x 140 pixels | PNG image, 199 x 140 pixels</screen>
+                </refsection>
+
+                <refsection>
+                    <title>See Also</title>
+                    <para>
+                        <xref linkend="RT_ST_MapAlgebra"/>,
+                        <xref linkend="RT_ST_Sum4ma"/>
+                    </para>
+                </refsection>
             </refentry>
 
             <refentry xml:id="RT_ST_Circle">
