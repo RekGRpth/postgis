@@ -420,7 +420,7 @@ VALUES (1,
       <refnamediv>
         <refname>AddRasterConstraints</refname>
 
-        <refpurpose>Adds raster constraints to a loaded raster table for a specific column that constrains spatial ref, scaling, blocksize, alignment, bands, band type and a flag to denote if raster column is regularly blocked. The table must be loaded with data for the constraints to be inferred. Returns true if the constraint setting was accomplished and issues a notice otherwise.</refpurpose>
+        <refpurpose>Adds raster constraints to a loaded raster table for a specific column that constrains spatial ref, scaling, blocksize, alignment, bands, band type and a flag to denote if raster column is regularly blocked. The table must contain raster data to infer constraints.</refpurpose>
       </refnamediv>
 
       <refsynopsisdiv>
@@ -547,6 +547,141 @@ VALUES (1,
                 <parameter>extent=true</parameter>
             </paramdef>
           </funcprototype>
+          <funcprototype>
+            <funcdef>procedure <function>AddRasterConstraintsInSteps</function></funcdef>
+
+            <paramdef><type>name </type>
+            <parameter>rasttable</parameter></paramdef>
+
+            <paramdef><type>name </type>
+            <parameter>rastcolumn</parameter></paramdef>
+
+            <paramdef><type>boolean </type>
+            <parameter>srid</parameter></paramdef>
+
+            <paramdef><type>boolean </type>
+            <parameter>scale_x</parameter></paramdef>
+
+            <paramdef><type>boolean </type>
+            <parameter>scale_y</parameter></paramdef>
+
+            <paramdef><type>boolean </type>
+            <parameter>blocksize_x</parameter></paramdef>
+
+            <paramdef><type>boolean </type>
+            <parameter>blocksize_y</parameter></paramdef>
+
+            <paramdef><type>boolean </type>
+            <parameter>same_alignment</parameter></paramdef>
+
+            <paramdef><type>boolean </type>
+            <parameter>regular_blocking</parameter></paramdef>
+
+            <paramdef><type>boolean </type>
+                <parameter>num_bands</parameter>
+            </paramdef>
+            <paramdef><type>boolean </type>
+                <parameter>pixel_types</parameter>
+            </paramdef>
+            <paramdef><type>boolean </type>
+                <parameter>nodata_values</parameter>
+            </paramdef>
+            <paramdef><type>boolean </type>
+                <parameter>out_db</parameter>
+            </paramdef>
+            <paramdef><type>boolean </type>
+                <parameter>extent</parameter>
+            </paramdef>
+            <paramdef><type>boolean </type>
+                <parameter>commit_between_constraints</parameter>
+            </paramdef>
+          </funcprototype>
+          <funcprototype>
+            <funcdef>procedure <function>AddRasterConstraintsInSteps</function></funcdef>
+            <paramdef><type>name </type>
+            <parameter>rasttable</parameter></paramdef>
+
+            <paramdef><type>name </type>
+            <parameter>rastcolumn</parameter></paramdef>
+
+            <paramdef><type>boolean </type>
+            <parameter>commit_between_constraints</parameter></paramdef>
+
+            <paramdef><type>text[] </type>
+            <parameter>VARIADIC constraints</parameter></paramdef>
+          </funcprototype>
+
+          <funcprototype>
+            <funcdef>procedure <function>AddRasterConstraintsInSteps</function></funcdef>
+
+            <paramdef><type>name </type>
+            <parameter>rastschema</parameter></paramdef>
+
+            <paramdef><type>name </type>
+            <parameter>rasttable</parameter></paramdef>
+
+            <paramdef><type>name </type>
+            <parameter>rastcolumn</parameter></paramdef>
+
+            <paramdef><type>boolean </type>
+            <parameter>commit_between_constraints</parameter></paramdef>
+
+            <paramdef><type>text[] </type>
+            <parameter>VARIADIC constraints</parameter></paramdef>
+          </funcprototype>
+
+          <funcprototype>
+            <funcdef>procedure <function>AddRasterConstraintsInSteps</function></funcdef>
+
+            <paramdef><type>name </type>
+            <parameter>rastschema</parameter></paramdef>
+
+            <paramdef><type>name </type>
+            <parameter>rasttable</parameter></paramdef>
+
+            <paramdef><type>name </type>
+            <parameter>rastcolumn</parameter></paramdef>
+
+            <paramdef><type>boolean </type>
+            <parameter>srid</parameter></paramdef>
+
+            <paramdef><type>boolean </type>
+            <parameter>scale_x</parameter></paramdef>
+
+            <paramdef><type>boolean </type>
+            <parameter>scale_y</parameter></paramdef>
+
+            <paramdef><type>boolean </type>
+            <parameter>blocksize_x</parameter></paramdef>
+
+            <paramdef><type>boolean </type>
+            <parameter>blocksize_y</parameter></paramdef>
+
+            <paramdef><type>boolean </type>
+            <parameter>same_alignment</parameter></paramdef>
+
+            <paramdef><type>boolean </type>
+            <parameter>regular_blocking</parameter></paramdef>
+
+            <paramdef><type>boolean </type>
+                <parameter>num_bands</parameter>
+            </paramdef>
+            <paramdef><type>boolean </type>
+                <parameter>pixel_types</parameter>
+            </paramdef>
+            <paramdef><type>boolean </type>
+                <parameter>nodata_values</parameter>
+            </paramdef>
+            <paramdef><type>boolean </type>
+                <parameter>out_db</parameter>
+            </paramdef>
+            <paramdef><type>boolean </type>
+                <parameter>extent</parameter>
+            </paramdef>
+            <paramdef><type>boolean </type>
+                <parameter>commit_between_constraints</parameter>
+            </paramdef>
+          </funcprototype>
         </funcsynopsis>
       </refsynopsisdiv>
 
@@ -554,11 +689,17 @@ VALUES (1,
         <title>Description</title>
 
         <para>Generates constraints on a raster column that are used to display information in the <varname>raster_columns</varname> raster catalog.
-        The <varname>rastschema</varname> is the name of the table schema the table resides in. The <varname>srid</varname>
-        must be an integer value reference to an entry in the SPATIAL_REF_SYS
-        table.</para>
+        The optional <varname>rastschema</varname> names the schema containing the table.
+        The <varname>srid</varname> flag checks future raster values against the SRID inferred from a sample.
+        The <function>AddRasterConstraints</function> functions return a boolean and run in the caller's transaction.</para>
 
-        <para><varname>raster2pgsql</varname> loader uses this function to register raster tables</para>
+        <para>With <option>-C -e</option>, <varname>raster2pgsql</varname> uses the <function>AddRasterConstraintsInSteps</function> procedure to commit each requested constraint independently when the procedure is available. Older raster installations use the function and commit the constraints together. For large raster tables, call the procedure with <varname>commit_between_constraints</varname> set to <code>true</code> outside an explicit transaction block. Pass it before <code>VARIADIC constraints</code> in the variadic overloads or after <varname>extent</varname> in the boolean-flag overloads.</para>
+        <para>To diagnose a slow constraint, run <code>SET client_min_messages = DEBUG1</code> before calling the function or procedure. For a loader script, set <envar>PGOPTIONS</envar> to <literal>-c client_min_messages=DEBUG1</literal> when running <command>psql</command>. Each constraint reports its start, result and elapsed time, including its commit when enabled.
+        The <literal>scale</literal> and <literal>blocksize</literal> aliases each request two constraints.
+        The X and Y constraints are timed and, if requested, committed separately. With the function, the Y step determines whether each alias counts as failed. If every requested constraint or alias fails, the function raises an error and its changes roll back.
+        A step reports <literal>skipped</literal> when its helper returns NULL. Missing sample data can also produce <literal>failed</literal> when a helper returns false.
+        The coverage tile and spatial uniqueness constraints for regular blocking are also timed and committed separately.
+        If a constraint helper raises an error, the timing message includes the SQLSTATE and error text before the error is re-raised. The server can record the same messages with <varname>log_min_messages</varname> set to <literal>DEBUG1</literal>.</para>
         <para>Valid constraint names to pass in: refer to <xref linkend="RT_Raster_Columns"/> for more details.</para>
         <itemizedlist>
             <listitem><para><varname>blocksize</varname> sets both X and Y blocksize</para></listitem>
@@ -584,6 +725,8 @@ VALUES (1,
             </para>
         </note>
         <para role="availability" conformance="2.0.0">Availability: 2.0.0</para>
+        <para>Availability: 3.8.0 for the procedure overloads.</para>
+        <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 added debug messages to diagnose slow constraints.</para>
       </refsection>
 
         <refsection>
@@ -602,6 +745,18 @@ SELECT srid, scale_x, scale_y, blocksize_x, blocksize_y, num_bands, pixel_types,
 <screen role="text-primary"> srid | scale_x | scale_y | blocksize_x | blocksize_y | num_bands | pixel_types| nodata_values
 ------+---------+---------+-------------+-------------+-----------+-------------+---------------
  4326 |       2 |       2 |        1000 |        1000 |         1 | {8BSI}      | {0}</screen>
+
+        <para>Commit each requested constraint separately by calling the procedure outside an explicit transaction.</para>
+        <programlisting language="sql">CREATE TABLE public.myrasters3(rid SERIAL primary key, rast raster);
+INSERT INTO myrasters3(rast)
+SELECT ST_AddBand(
+    ST_MakeEmptyRaster(10, 10, 0, 0, 1, -1, 0, 0, 4326),
+    1, '8BUI'::text, 0, NULL);
+CALL AddRasterConstraintsInSteps(
+    'public'::name, 'myrasters3'::name, 'rast'::name,
+    TRUE, 'srid'::text, 'extent'::text);</programlisting>
+<screen role="text-primary">NOTICE:  Adding SRID constraint
+NOTICE:  Adding maximum extent constraint</screen>
 
         <para>Apply single constraint.</para>
 
@@ -9797,7 +9952,49 @@ CROSS JOIN LATERAL (VALUES
                     <title>Description</title>
 
                     <para>
-                        Create a raster with one 8BUI band given three input bands (from one or more rasters). Any input band whose pixel type is not 8BUI will be reclassified using <xref linkend="RT_ST_Reclass"/>.
+                        Create a raster with one 8BUI band given three input bands
+                        from one or more rasters. Each non-8BUI input band is
+                        scaled from its observed finite range to 0–255. Constant bands
+                        map to zero. Missing and non-finite samples are excluded from the
+                        range. A non-finite channel produces NODATA only at its pixels
+                        inside the selected output extent.
+                    </para>
+
+                    <para>
+                        When a source band declares NODATA or the output extent includes missing
+                        channels, the output uses 255 for NODATA. Valid 8BUI channel values are
+                        used unchanged in the luminance calculation. A luminance that rounds to
+                        255 is stored as 254 when 255 is reserved.
+                    </para>
+
+                    <para>
+                        Changed in 3.8.0. Before upgrading, identify stored results,
+                        indexes, CHECK constraints and partition keys that depend on
+                        either <function>ST_Grayscale</function> signature, including
+                        calls through user-defined wrappers. Keep the affected objects
+                        out of use until the upgrade and maintenance are complete.
+                    </para>
+
+                    <para>
+                        After upgrading <varname>postgis_raster</varname>, use
+                        <command>REINDEX</command> on affected expression and partial
+                        indexes. Recompute stored generated values by updating an
+                        input column even if its value stays the same, and recompute
+                        any other persisted results from their source data. Use
+                        <command>REFRESH MATERIALIZED VIEW</command> for affected
+                        materialized views. Recreate affected CHECK constraints and
+                        verify that existing rows satisfy them.
+                    </para>
+
+                    <para>
+                        If a partition key uses <function>ST_Grayscale</function>, save the table,
+                        partition and dependent object definitions. Within the upgrade transaction,
+                        lock the partitioned table and move its rows to a staging table without
+                        that partition key. Verify the staged rows before removing the empty
+                        partition hierarchy. After the upgrade, recreate the hierarchy and insert
+                        the staged rows through the partitioned parent so PostgreSQL routes them
+                        using the new values. Verify the restored rows and dependencies before
+                        committing.
                     </para>
 
                     <note>
@@ -9913,15 +10110,29 @@ FROM (SELECT :visual_fixture_apple AS rast) AS source;</programlisting>
                     </para>
 
                     <para>
-                        The first three variants, returning a setof geomval, works in vector space. The raster is first vectorized (using <xref linkend="RT_ST_DumpAsPolygons"/>) into a set of geomval rows and those rows are then intersected with the geometry using the <xref linkend="ST_Intersection"/> (geometry, geometry) PostGIS function. Geometries intersecting only with a nodata value area of a raster returns an empty geometry. They are normally excluded from the results by the proper usage of <xref linkend="RT_ST_Intersects"/> in the WHERE clause.
+                        The first three variants return a set of <varname>geomval</varname> rows.
+                        They intersect the geometry with regions of equal pixel value
+                        produced by <xref linkend="RT_ST_DumpAsPolygons"/>.
+                        If the geometry intersects only NoData pixels, the result is an
+                        empty geometry. Use <xref linkend="RT_ST_Intersects"/> with a
+                        band number to exclude these rows.
                     </para>
 
                     <para>
-                        You can access the geometry and the value parts of the resulting set of geomval by surrounding them with parenthesis and adding '.geom' or '.val' at the end of the expression. e.g. (ST_Intersection(rast, geom)).geom
+                        The vector-space variants include line and point intersections with pixel boundaries.
+                        When a smaller raster window safely retains complete equal-valued pixel regions, the
+                        function can vectorize that window. It uses the full raster when cropping could split
+                        a region or change its coordinates.
                     </para>
 
                     <para>
-                        The other variants, returning a raster, works in raster space. They are using the two rasters version of ST_MapAlgebraExpr to perform the intersection.
+                        Use the <varname>geom</varname> and <varname>val</varname> fields to
+                        read the intersection geometry and the pixel value. For example,
+                        <code>(ST_Intersection(rast, geom)).val</code> returns the value.
+                    </para>
+
+                    <para>
+                        The variants that return a raster use map algebra to intersect two rasters.
                     </para>
 
                     <para>
@@ -9953,7 +10164,56 @@ FROM (SELECT :visual_fixture_apple AS rast) AS source;</programlisting>
                 </refsection>
 
                 <refsection>
-                    <title>Examples: Geometry, Raster -- resulting in geometry vals</title>
+                    <title>Examples with a geometry and a raster</title>
+                    <para>This two-by-two raster has four different pixel values.
+                    The query covers the upper left pixel (1). It also shares
+                    an edge with pixels 2 and 3 and a corner with pixel 4.</para>
+                    <programlisting language="sql">WITH r AS (
+    SELECT ST_SetValues(
+        ST_AddBand(ST_MakeEmptyRaster(2, 2, 0, 2, 1), 1, '8BUI', 0, 0),
+        1, 1, 1, ARRAY[[1,2],[3,4]]::float8[]) AS rast
+)
+SELECT 'Pixel ' || val AS label, ST_Normalize(geom) AS geom
+FROM r, ST_Intersection(rast, ST_MakeEnvelope(0, 1, 1, 2))
+ORDER BY val;</programlisting>
+                    <screen role="visual-primary visual-output-only visual-row-panels">  label  |              geom
+---------+--------------------------------
+ Pixel 1 | POLYGON((0 1,0 2,1 2,1 1,0 1))
+ Pixel 2 | LINESTRING(1 1,1 2)
+ Pixel 3 | LINESTRING(0 1,1 1)
+ Pixel 4 | POINT(1 1)
+(4 rows)</screen>
+
+                    <para>
+                        Clipping to the exact query geometry before intersecting can omit boundary-only results.
+                        Expanding the clip envelope by half a pixel on a north-up raster retains the boundary
+                        contacts in the example below. It can still split a region that connects outside the
+                        window, changing the number and grouping of results.
+                    </para>
+                    <programlisting language="sql">WITH r AS (
+    SELECT ST_MapAlgebra(
+        ST_AddBand(ST_MakeEmptyRaster(16, 16, 0, 16, 1, -1, 0, 0, 4326),
+                   1, '8BUI', 1, 0),
+        1, '8BUI', '(([rast.x] + [rast.y]) % 8) + 1'
+    ) AS rast
+), g AS (
+    SELECT ST_MakeEnvelope(4, 4, 12, 12, 4326) AS geom
+)
+SELECT method, count(gv.geom) AS geomval_rows
+FROM r, g
+CROSS JOIN LATERAL (VALUES
+    (1, 'ST_Intersection', r.rast),
+    (2, 'Exact clip', ST_Clip(r.rast, 1, g.geom)),
+    (3, 'Expanded clip', ST_Clip(r.rast, 1, ST_Expand(g.geom, 0.5, 0.5), touched => true))
+) AS v(sort, method, rast)
+LEFT JOIN LATERAL ST_Intersection(v.rast, g.geom) AS gv ON true
+GROUP BY sort, method
+ORDER BY sort;</programlisting>
+                    <screen role="text-primary visual-skip">     method      | geomval_rows
+-----------------+--------------
+ ST_Intersection |          100
+ Exact clip      |           64
+ Expanded clip   |          100</screen>
 
                     <programlisting language="sql">
 SELECT
@@ -10199,7 +10459,16 @@ CREATE OR REPLACE FUNCTION sample_callbackfunc(value double precision[][][], pos
                                 </para>
 
                                 <para>
-                                    The callback return value is used as the value of the output pixel. If the callback returns <varname>NULL</varname>, the output pixel is set to NODATA when the output band has a NODATA value. If the output band has no NODATA value, a <varname>NULL</varname> callback result raises an error.
+                                    The callback return value is used as the output pixel value.
+                                    A <varname>NULL</varname> return writes NODATA if the output
+                                    band inherits a NODATA value. If the output band has no such
+                                    value and a source pixel at the output location is missing,
+                                    PostGIS chooses an unused value in the output pixel type.
+                                    PostGIS checks only the centre of each neighbourhood for
+                                    missing source data, before applying the mask.
+                                    The call raises an error if no unused value exists, or if the
+                                    callback returns <varname>NULL</varname> with all centre pixels
+                                    present and no inherited NODATA value.
                                 </para>
 
                                 <para>
@@ -11058,6 +11327,15 @@ FROM test;</programlisting>
                             </listitem>
                         </varlistentry>
                     </variablelist>
+
+                    <para>
+                        If the output band has no NODATA value and the pixel result
+                        remains <varname>NULL</varname> after applying any
+                        <varname>nodatanodataval</varname> fallback, PostGIS chooses
+                        an unused value in the output pixel type for a gap between
+                        the inputs, preserving valid zeros. An error is raised if
+                        every value is in use or if both input pixels are present.
+                    </para>
 
                     <itemizedlist>
                         <listitem><para>Keywords permitted in <varname>expression</varname>, <varname>nodata1expr</varname> and <varname>nodata2expr</varname></para>

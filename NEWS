@@ -220,6 +220,8 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
  - #2629, GT-1289, [raster] Read only active cells of sparse ST_MapAlgebra masks
           (reported by Nathaniel Clay; fixed by Darafei Praliaskouski)
+ - #1583, GT-1208, GH-1105, [raster] Speed up windowed ST_Intersection
+          (reported by Pierre Racine; fixed by Darafei Praliaskouski)
  - GT-1385, Reuse the spherical distance between geography tree nodes
           when computing distance bounds (Darafei Praliaskouski)
  - GT-1304, [topology] Combine ALTER TABLE column changes in UpgradeTopology
@@ -341,6 +343,8 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (Darafei Praliaskouski)
  - #5958, [raster] Document the VRT loading workflow for tile-set overviews
           (Darafei Praliaskouski)
+ - #4402, GT-1207, GH-1106, [raster] Time and commit raster constraints in steps
+          (reported by osgeoap; fixed by Darafei Praliaskouski)
  - GT-1048, [raster] Keep ST_NearestValue, ST_Neighborhood and callback-based
           ST_MapAlgebra nearest-pixel scans interruptible (Aleksander Alekseev /
           Tiger Data, Darafei Praliaskouski)
@@ -414,6 +418,12 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
  - #6168, GT-1328, Reject non-finite (NaN and Infinity) coordinates in
           ST_AsGeoJSON and geometry JSON casts (reported by Colin McDonnell;
           fixed by Darafei Praliaskouski)
+ - #2807, GT-1209, GH-1100, [raster] Preserve ST_MapAlgebra and ST_Grayscale
+          values beside NODATA gaps. After upgrading, REINDEX affected
+          ST_Grayscale expression and partial indexes, recompute stored
+          results, and refresh materialized views. See ST_Grayscale for
+          rebuilding CHECK constraints and rerouting partitioned rows
+          (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
  - GT-1371, Fix stale boxes on linear geometries in ST_QuantizeCoordinates,
           ST_AsMVTGeom, ST_WrapX, ST_SetStartM, ST_SetEndM and ST_SwapOrdinates.
           REINDEX expression indexes. Rewrite stored results to clear stale
@@ -637,6 +647,13 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (Darafei Praliaskouski)
  - GT-416, #785, [topology] ST_NewEdgesSplit honors non-zero topology precision
           when splitting near an edge (Darafei Praliaskouski)
+ - GT-1460, All geometry ST_Union forms use the sole nonzero SRID and reject
+          conflicting known SRIDs. After upgrading, REINDEX affected indexes
+          whose expressions or predicates depend on scalar ST_Union or on
+          an aggregate through an IMMUTABLE wrapper. Reroute affected rows
+          through the partitioned table if their keys change. Recompute
+          stored results and refresh materialized views as needed.
+          (Darafei Praliaskouski)
 
 * Security *
 
@@ -913,6 +930,8 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Developer Experience *
 
+ - #4584, GT-1240, GH-1034, Generate the WKT parser for Git builds
+          (reported by Raúl Marín Rodríguez; fixed by Darafei Praliaskouski)
  - #5796, GH-986, Build SQL extension bundles without PGXS
           (Darafei Praliaskouski)
  - GT-887, Check contributor credits for duplicates and ordering

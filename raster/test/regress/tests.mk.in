@@ -36,6 +36,7 @@ endif
 RASTER_TEST_METADATA = \
 	$(top_srcdir)/raster/test/regress/security_raster_columns \
 	$(top_srcdir)/raster/test/regress/check_raster_columns \
+	$(top_srcdir)/raster/test/regress/check_raster_constraints_debug \
 	$(top_srcdir)/raster/test/regress/check_raster_overviews
 
 RASTER_TEST_IO = \
@@ -119,6 +120,7 @@ RASTER_TEST_MAPALGEBRA = \
 	$(top_srcdir)/raster/test/regress/rt_mapalgebrafctngb \
 	$(top_srcdir)/raster/test/regress/rt_mapalgebrafctngb_userfunc \
 	$(top_srcdir)/raster/test/regress/rt_intersection \
+	$(top_srcdir)/raster/test/regress/rt_intersection_window \
 	$(top_srcdir)/raster/test/regress/rt_clip \
 	$(top_srcdir)/raster/test/regress/rt_mapalgebra \
 	$(top_srcdir)/raster/test/regress/rt_mapalgebra_expr \
@@ -146,6 +148,7 @@ RASTER_TEST_BUGS = \
 
 RASTER_TEST_LOADER = \
 	$(top_srcdir)/raster/test/regress/loader/Basic \
+	$(top_srcdir)/raster/test/regress/loader/BasicNoTransaction \
 	$(top_srcdir)/raster/test/regress/loader/AppendBand \
 	$(top_srcdir)/raster/test/regress/loader/Projected \
 	$(top_srcdir)/raster/test/regress/loader/AppendWarpedBand \
