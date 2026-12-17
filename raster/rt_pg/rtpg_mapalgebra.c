@@ -31,13 +31,18 @@
 #include <assert.h>
 
 #include <postgres.h> /* for palloc */
+#include <float.h>
+#include <gmp.h>
 #include <fmgr.h>
 #include <funcapi.h>
+#include <miscadmin.h> /* for CHECK_FOR_INTERRUPTS */
 #include <executor/spi.h>
+#include <nodes/bitmapset.h>
 #include <utils/lsyscache.h>   /* for get_typlenbyvalalign */
 #include <utils/array.h>       /* for ArrayType */
 #include <utils/builtins.h>    /* for cstring_to_text */
 #include <utils/float.h>       /* for float8in */
+#include <utils/fmgrprotos.h>  /* for exact arithmetic on distant line endpoints */
 #include <catalog/pg_type.h>   /* for INT2OID, INT4OID, FLOAT4OID, FLOAT8OID and TEXTOID */
 #include <executor/executor.h> /* for GetAttributeByName */
 
@@ -71,6 +76,7 @@ Datum RASTER_union_finalfn(PG_FUNCTION_ARGS);
 
 /* raster clip */
 Datum RASTER_clip(PG_FUNCTION_ARGS);
+Datum RASTER_clip_geom_array(PG_FUNCTION_ARGS);
 
 /* reclassify specified bands of a raster */
 Datum RASTER_reclass(PG_FUNCTION_ARGS);
@@ -558,7 +564,7 @@ rtpg_nmapalgebra_callback(rt_iterator_arg arg, void *userarg, double *value, int
 	dim[2] = arg->columns;
 
 	_values = palloc(sizeof(Datum) * arg->rasters * arg->rows * arg->columns);
-	_nodata = palloc(sizeof(bool) * arg->rasters * arg->rows * arg->columns);
+	_nodata = palloc(sizeof(*_nodata) * arg->rasters * arg->rows * arg->columns);
 	if (_values == NULL || _nodata == NULL)
 	{
 		elog(ERROR, "rtpg_nmapalgebra_callback: Could not allocate memory for values array");
@@ -736,7 +742,8 @@ RASTER_nMapAlgebra(PG_FUNCTION_ARGS)
 
 	uint32_t i = 0;
 	uint32_t raster_index = 0;
-	int noerr = 0;
+	bool success = false;
+	int error_code = 0;
 	uint32_t allnull = 0;
 	uint32_t allempty = 0;
 	uint32_t noband = 0;
@@ -955,11 +962,11 @@ RASTER_nMapAlgebra(PG_FUNCTION_ARGS)
 
 		/* allocate mem for mask array */
 		arg->mask->values = palloc(sizeof(double *) * maskDims[0]);
-		arg->mask->nodata = palloc(sizeof(int *) * maskDims[0]);
+		arg->mask->nodata = palloc(sizeof(*arg->mask->nodata) * maskDims[0]);
 		for (int i = 0; i < maskDims[0]; i++)
 		{
 			arg->mask->values[i] = (double *)palloc(sizeof(double) * maskDims[1]);
-			arg->mask->nodata[i] = (int *)palloc(sizeof(int) * maskDims[1]);
+			arg->mask->nodata[i] = (bool *)palloc(sizeof(*arg->mask->nodata[i]) * maskDims[1]);
 		}
 
 		/* place values in to mask */
@@ -971,7 +978,7 @@ RASTER_nMapAlgebra(PG_FUNCTION_ARGS)
 				if (maskNulls[i])
 				{
 					arg->mask->values[y][x] = 0;
-					arg->mask->nodata[y][x] = 1;
+					arg->mask->nodata[y][x] = true;
 				}
 				else
 				{
@@ -979,11 +986,11 @@ RASTER_nMapAlgebra(PG_FUNCTION_ARGS)
 					{
 					case FLOAT4OID:
 						arg->mask->values[y][x] = (double)DatumGetFloat4(maskElements[i]);
-						arg->mask->nodata[y][x] = 0;
+						arg->mask->nodata[y][x] = false;
 						break;
 					case FLOAT8OID:
 						arg->mask->values[y][x] = (double)DatumGetFloat8(maskElements[i]);
-						arg->mask->nodata[y][x] = 0;
+						arg->mask->nodata[y][x] = false;
 					}
 				}
 				i++;
@@ -1006,21 +1013,21 @@ RASTER_nMapAlgebra(PG_FUNCTION_ARGS)
 			arg->mask->weighted = 1;
 	}
 
-	noerr = 1;
+	success = true;
 
 	/* all rasters are empty, return empty raster */
 	if (allempty == arg->numraster)
 	{
 		elog(NOTICE, "All input rasters are empty. Returning empty raster");
-		noerr = 0;
+		success = false;
 	}
 	/* all rasters don't have indicated band, return empty raster */
 	else if (noband == arg->numraster)
 	{
 		elog(NOTICE, "All input rasters do not have bands at indicated indexes. Returning empty raster");
-		noerr = 0;
+		success = false;
 	}
-	if (!noerr)
+	if (!success)
 	{
 		rtpg_nmapalgebra_arg_destroy(arg);
 
@@ -1050,27 +1057,27 @@ RASTER_nMapAlgebra(PG_FUNCTION_ARGS)
 		fmgr_info(arg->callback.ufc_noid, &(arg->callback.ufl_info));
 
 		/* function cannot return set */
-		noerr = 0;
+		error_code = 0;
 		if (arg->callback.ufl_info.fn_retset)
 		{
-			noerr = 1;
+			error_code = 1;
 		}
 		/* function should have correct # of args */
 		else if (arg->callback.ufl_info.fn_nargs < 2 || arg->callback.ufl_info.fn_nargs > 3)
 		{
-			noerr = 2;
+			error_code = 2;
 		}
 
 		/* check that callback function return type is supported */
 		if (get_func_result_type(arg->callback.ufc_noid, &(arg->callback.ufc_rettype), NULL) != TYPEFUNC_SCALAR)
 		{
-			noerr = 3;
+			error_code = 3;
 		}
 
 		if (!(arg->callback.ufc_rettype == FLOAT8OID || arg->callback.ufc_rettype == FLOAT4OID ||
 		      arg->callback.ufc_rettype == INT4OID || arg->callback.ufc_rettype == INT2OID))
 		{
-			noerr = 4;
+			error_code = 4;
 		}
 
 		/*
@@ -1078,10 +1085,10 @@ RASTER_nMapAlgebra(PG_FUNCTION_ARGS)
 				should be able to use get_fn_expr_argtype() of fmgr.c
 		*/
 
-		if (noerr != 0)
+		if (error_code != 0)
 		{
 			rtpg_nmapalgebra_arg_destroy(arg);
-			switch (noerr)
+			switch (error_code)
 			{
 			case 4:
 				elog(
@@ -1227,25 +1234,25 @@ RASTER_nMapAlgebra(PG_FUNCTION_ARGS)
 	}
 
 	/* pass everything to iterator */
-	noerr = rt_raster_iterator(itrset,
-				   arg->numraster,
-				   arg->extenttype,
-				   arg->cextent,
-				   arg->pixtype,
-				   arg->hasnodata,
-				   arg->nodataval,
-				   arg->distance[0],
-				   arg->distance[1],
-				   arg->mask,
-				   &(arg->callback),
-				   rtpg_nmapalgebra_callback,
-				   &raster);
+	success = rt_raster_iterator(itrset,
+				     arg->numraster,
+				     arg->extenttype,
+				     arg->cextent,
+				     arg->pixtype,
+				     arg->hasnodata,
+				     arg->nodataval,
+				     arg->distance[0],
+				     arg->distance[1],
+				     arg->mask,
+				     &(arg->callback),
+				     rtpg_nmapalgebra_callback,
+				     &raster);
 
 	/* cleanup */
 	pfree(itrset);
 	rtpg_nmapalgebra_arg_destroy(arg);
 
-	if (noerr != ES_NONE)
+	if (!success)
 	{
 		elog(ERROR, "RASTER_nMapAlgebra: Could not run raster iterator function");
 		PG_RETURN_NULL();
@@ -1470,7 +1477,7 @@ rtpg_nmapalgebraexpr_callback(rt_iterator_arg arg, void *userarg, double *value,
 	{
 		Datum values[12];
 		char nulls[12];
-		int err = 0;
+		int spi_result = 0;
 
 		TupleDesc tupdesc;
 		SPITupleTable *tuptable = NULL;
@@ -1563,8 +1570,8 @@ rtpg_nmapalgebraexpr_callback(rt_iterator_arg arg, void *userarg, double *value,
 		}
 
 		/* run prepared plan */
-		err = SPI_execute_plan(plan, values, nulls, TRUE, 1);
-		if (err != SPI_OK_SELECT || SPI_tuptable == NULL || SPI_processed != 1)
+		spi_result = SPI_execute_plan(plan, values, nulls, TRUE, 1);
+		if (spi_result != SPI_OK_SELECT || !SPI_tuptable || SPI_processed != 1)
 		{
 			elog(ERROR,
 			     "rtpg_nmapalgebraexpr_callback: Unexpected error when running prepared statement %d",
@@ -1645,7 +1652,9 @@ RASTER_nMapAlgebraExpr(PG_FUNCTION_ARGS)
 	int k = 0;
 
 	uint32_t numraster = 0;
-	int err = 0;
+	int spi_result = 0;
+	bool nothing_to_do = false;
+	bool success = false;
 	uint32_t allnull = 0;
 	uint32_t allempty = 0;
 	uint32_t noband = 0;
@@ -1758,20 +1767,20 @@ RASTER_nMapAlgebraExpr(PG_FUNCTION_ARGS)
 		arg->callback.nodatanodata.val = PG_GETARG_FLOAT8(6);
 	}
 
-	err = 0;
+	nothing_to_do = false;
 	/* all rasters are empty, return empty raster */
 	if (allempty == arg->bandarg->numraster)
 	{
 		elog(NOTICE, "All input rasters are empty. Returning empty raster");
-		err = 1;
+		nothing_to_do = true;
 	}
 	/* all rasters don't have indicated band, return empty raster */
 	else if (noband == arg->bandarg->numraster)
 	{
 		elog(NOTICE, "All input rasters do not have bands at indicated indexes. Returning empty raster");
-		err = 1;
+		nothing_to_do = true;
 	}
-	if (err)
+	if (nothing_to_do)
 	{
 		rtpg_nmapalgebraexpr_arg_destroy(arg);
 
@@ -1914,10 +1923,10 @@ RASTER_nMapAlgebraExpr(PG_FUNCTION_ARGS)
 		else
 		{
 			POSTGIS_RT_DEBUGF(3, "expression parameter %d has no args, simply executing", exprpos[i]);
-			err = SPI_execute(sql, TRUE, 0);
+			spi_result = SPI_execute(sql, TRUE, 0);
 			pfree(sql);
 
-			if (err != SPI_OK_SELECT || SPI_tuptable == NULL || SPI_processed != 1)
+			if (spi_result != SPI_OK_SELECT || !SPI_tuptable || SPI_processed != 1)
 			{
 				rtpg_nmapalgebraexpr_arg_destroy(arg);
 				SPI_finish();
@@ -2021,24 +2030,24 @@ RASTER_nMapAlgebraExpr(PG_FUNCTION_ARGS)
 	}
 
 	/* pass everything to iterator */
-	err = rt_raster_iterator(itrset,
-				 numraster,
-				 arg->bandarg->extenttype,
-				 arg->bandarg->cextent,
-				 arg->bandarg->pixtype,
-				 arg->bandarg->hasnodata,
-				 arg->bandarg->nodataval,
-				 0,
-				 0,
-				 NULL,
-				 &(arg->callback),
-				 rtpg_nmapalgebraexpr_callback,
-				 &raster);
+	success = rt_raster_iterator(itrset,
+				     numraster,
+				     arg->bandarg->extenttype,
+				     arg->bandarg->cextent,
+				     arg->bandarg->pixtype,
+				     arg->bandarg->hasnodata,
+				     arg->bandarg->nodataval,
+				     0,
+				     0,
+				     NULL,
+				     &(arg->callback),
+				     rtpg_nmapalgebraexpr_callback,
+				     &raster);
 
 	pfree(itrset);
 	rtpg_nmapalgebraexpr_arg_destroy(arg);
 
-	if (err != ES_NONE)
+	if (!success)
 	{
 		SPI_finish();
 		elog(ERROR, "RASTER_nMapAlgebraExpr: Could not run raster iterator function");
@@ -2113,6 +2122,12 @@ struct rtpg_union_band_arg_t {
 	int nband; /* source raster's band index, 0-based */
 	rtpg_union_type uniontype;
 
+	/* Arithmetic uses the input type, independently of NoData storage. */
+	bool has_input;
+	rt_pixtype result_pixtype;
+	double result_nodata;
+	Bitmapset *scaled; /* SUM pixels outside the range of double precision */
+
 	uint32_t numraster;
 	rt_raster *raster;
 };
@@ -2154,153 +2169,290 @@ rtpg_union_arg_destroy(rtpg_union_arg arg)
 	pfree(arg);
 }
 
+typedef struct {
+	rtpg_union_type type;
+	rt_pixtype result_pixtype;
+	bool hasnodata;
+	double nodataval;
+	bool collision;
+	bool missing;
+	bool promote;
+	bool final;
+	const Bitmapset *scaled;
+	Bitmapset *next_scaled;
+	uint16_t src_width;
+	int32_t dst_index;
+} rtpg_union_pixel;
+
+/* Conversion precedes the choice of a spare NoData marker. A gap in
+ * another part of the raster must not change the resulting values. */
+static double
+rtpg_union_convert(rt_pixtype type, double value)
+{
+	switch (type)
+	{
+	case PT_1BB:
+		return rt_util_clamp_to_1BB(value);
+	case PT_2BUI:
+		return rt_util_clamp_to_2BUI(value);
+	case PT_4BUI:
+		return rt_util_clamp_to_4BUI(value);
+	case PT_8BSI:
+		return rt_util_clamp_to_8BSI(value);
+	case PT_8BUI:
+		return rt_util_clamp_to_8BUI(value);
+	case PT_16BSI:
+		return rt_util_clamp_to_16BSI(value);
+	case PT_16BUI:
+		return rt_util_clamp_to_16BUI(value);
+	case PT_32BSI:
+		return rt_util_clamp_to_32BSI(value);
+	case PT_32BUI:
+		return rt_util_clamp_to_32BUI(value);
+	case PT_16BF:
+		return rt_util_float16_to_float(rt_util_float_to_float16(rt_util_clamp_to_16F(value)));
+	case PT_32BF:
+		return rt_util_clamp_to_32F(value);
+	default:
+		return value;
+	}
+}
+
+/* A sum can exceed DBL_MAX before cancellation or division. Only those
+ * pixels use units of 2^64, enough headroom for any int64 row count.
+ * Keep ordinary values, including subnormal ones, in their own units. */
+enum
+{
+	UNION_SUM_SHIFT = 64
+};
+
+static double
+rtpg_union_add(double a, double b, bool *scaled)
+{
+	double sum;
+
+	if (!*scaled)
+	{
+		sum = a + b;
+		if (!isinf(sum) || !isfinite(a) || !isfinite(b))
+			return sum;
+		a = ldexp(a, -UNION_SUM_SHIFT);
+	}
+
+	sum = a + ldexp(b, -UNION_SUM_SHIFT);
+	*scaled = isfinite(sum) && fabs(sum) > ldexp(DBL_MAX, -UNION_SUM_SHIFT);
+	return *scaled ? sum : ldexp(sum, UNION_SUM_SHIFT);
+}
+
 static int
 rtpg_union_callback(rt_iterator_arg arg, void *userarg, double *value, int *nodata)
 {
-	rtpg_union_type *utype = (rtpg_union_type *)userarg;
+	rtpg_union_pixel *pixel = userarg;
+	bool missing_a, missing_b, scaled;
+	double a, b;
 
-	if (arg == NULL)
-		return 0;
-
-	if (arg->rasters != 2 || arg->rows != 1 || arg->columns != 1)
-	{
+	if (!arg || arg->rasters != 2 || arg->rows != 1 || arg->columns != 1)
 		elog(ERROR, "rtpg_union_callback: Invalid arguments passed to callback");
-		return 0;
-	}
 
-	*value = 0;
+	missing_a = arg->nodata[0][0][0];
+	missing_b = arg->nodata[1][0][0];
+	a = arg->values[0][0][0];
+	b = arg->values[1][0][0];
 	*nodata = 0;
 
-	/* handle NODATA situations except for COUNT, which is a special case */
-	if (*utype != UT_COUNT)
+	/* The iterator visits every output cell in row-major order. */
+	if (pixel->type == UT_SUM)
+		pixel->dst_index++;
+
+	if (pixel->type == UT_COUNT)
 	{
-		/* both NODATA */
-		if (arg->nodata[0][0][0] && arg->nodata[1][0][0])
+		*value = (missing_a ? 0 : a) + (missing_b ? 0 : 1);
+		return 1;
+	}
+
+	/* MEAN and RANGE combine two intermediate bands in the final pass. */
+	if ((missing_a && missing_b) ||
+	    ((pixel->type == UT_MEAN || pixel->type == UT_RANGE) && (missing_a || missing_b)) ||
+	    (pixel->type == UT_MEAN && a == 0))
+	{
+		*nodata = 1;
+		pixel->missing = true;
+		return 1;
+	}
+
+	scaled = pixel->scaled && !missing_a &&
+		 bms_is_member(arg->src_pixel[0][1] * pixel->src_width + arg->src_pixel[0][0], pixel->scaled);
+	if (missing_a)
+		*value = b;
+	else if (missing_b)
+		*value = a;
+	else
+	{
+		switch (pixel->type)
 		{
-			*nodata = 1;
-			POSTGIS_RT_DEBUGF(4, "value, nodata = %f, %d", *value, *nodata);
-			return 1;
-		}
-		/* second NODATA */
-		else if (!arg->nodata[0][0][0] && arg->nodata[1][0][0])
-		{
-			*value = arg->values[0][0][0];
-			POSTGIS_RT_DEBUGF(4, "value, nodata = %f, %d", *value, *nodata);
-			return 1;
-		}
-		/* first NODATA */
-		else if (arg->nodata[0][0][0] && !arg->nodata[1][0][0])
-		{
-			*value = arg->values[1][0][0];
-			POSTGIS_RT_DEBUGF(4, "value, nodata = %f, %d", *value, *nodata);
-			return 1;
+		case UT_FIRST:
+			*value = a;
+			break;
+		case UT_MIN:
+			*value = float8_min(a, b);
+			break;
+		case UT_MAX:
+			*value = float8_max(a, b);
+			break;
+		case UT_SUM:
+			*value = rtpg_union_add(a, b, &scaled);
+			break;
+		case UT_MEAN:
+			*value = b / a;
+			break;
+		case UT_RANGE:
+			*value = b - a;
+			break;
+		default:
+			*value = b;
+			break;
 		}
 	}
 
-	switch (*utype)
+	if (scaled)
 	{
-	case UT_FIRST:
-		*value = arg->values[0][0][0];
-		break;
-	case UT_MIN:
-		if (arg->values[0][0][0] < arg->values[1][0][0])
-			*value = arg->values[0][0][0];
+		if (pixel->final)
+			*value = ldexp(*value, UNION_SUM_SHIFT);
 		else
-			*value = arg->values[1][0][0];
-		break;
-	case UT_MAX:
-		if (arg->values[0][0][0] > arg->values[1][0][0])
-			*value = arg->values[0][0][0];
-		else
-			*value = arg->values[1][0][0];
-		break;
-	case UT_COUNT:
-		/* both NODATA */
-		if (arg->nodata[0][0][0] && arg->nodata[1][0][0])
-			*value = 0;
-		/* second NODATA */
-		else if (!arg->nodata[0][0][0] && arg->nodata[1][0][0])
-			*value = arg->values[0][0][0];
-		/* first NODATA */
-		else if (arg->nodata[0][0][0] && !arg->nodata[1][0][0])
-			*value = 1;
-		/* has value, increment */
-		else
-			*value = arg->values[0][0][0] + 1;
-		break;
-	case UT_SUM:
-		*value = arg->values[0][0][0] + arg->values[1][0][0];
-		break;
-	case UT_MEAN:
-	case UT_RANGE:
-		break;
-	case UT_LAST:
-	default:
-		*value = arg->values[1][0][0];
-		break;
+			pixel->next_scaled = bms_add_member(pixel->next_scaled, pixel->dst_index);
 	}
 
-	POSTGIS_RT_DEBUGF(4, "value, nodata = %f, %d", *value, *nodata);
+	/* The narrow band writers clip infinities. Retry before committing
+	 * such a value to the working band, even if it has no NoData marker. */
+	if ((pixel->result_pixtype == PT_16BF || pixel->result_pixtype == PT_32BF) && isinf(*value))
+	{
+		pixel->promote = true;
+		return 1;
+	}
 
+	/* A valid result may equal the chosen marker, even if neither input
+	 * did. Once stored in the band these two cases are indistinguishable. */
+	if (pixel->final || (pixel->hasnodata && !pixel->collision))
+	{
+		double stored = rtpg_union_convert(pixel->result_pixtype, *value);
+
+		/* A SUM or RANGE can exceed the input type. Preserve it for
+		 * subsequent operations such as a mean of per-row totals. */
+		if (pixel->final && pixel->type != UT_MEAN && stored != *value && isfinite(*value))
+			pixel->promote = true;
+		*value = stored;
+		if (pixel->hasnodata && FLT_EQ(*value, pixel->nodataval))
+			pixel->collision = true;
+	}
 	return 1;
 }
 
-static int
-rtpg_union_mean_callback(rt_iterator_arg arg, void *userarg, double *value, int *nodata)
+/* Normally only the incoming tile needs processing. If the output format
+ * changes, recompute the full extent so existing gaps use the new marker. */
+static bool
+rtpg_union_iterator(rt_iterator inputs,
+		    rtpg_union_band_arg band,
+		    rtpg_union_type type,
+		    rt_pixtype pixtype,
+		    bool hasnodata,
+		    double nodataval,
+		    bool *copy_lines,
+		    rt_raster *result)
 {
-	if (arg == NULL)
-		return 0;
+	rtpg_union_pixel pixel = {0};
+	double spare = -DBL_MAX;
+	bool copy = copy_lines && *copy_lines;
 
-	if (arg->rasters != 2 || arg->rows != 1 || arg->columns != 1)
+	pixel.type = type;
+	pixel.final = !copy_lines;
+	pixel.result_pixtype = pixel.final ? band->result_pixtype : pixtype;
+	pixel.hasnodata = hasnodata;
+	if ((type == UT_SUM || type == UT_MEAN) && band->scaled)
 	{
-		elog(ERROR, "rtpg_union_mean_callback: Invalid arguments passed to callback");
-		return 0;
+		pixel.scaled = band->scaled;
+		pixel.src_width = rt_raster_get_width(inputs[0].raster);
+		copy = false;
 	}
 
-	*value = 0;
-	*nodata = 1;
-
-	POSTGIS_RT_DEBUGF(4, "rast0: %f %d", arg->values[0][0][0], arg->nodata[0][0][0]);
-	POSTGIS_RT_DEBUGF(4, "rast1: %f %d", arg->values[1][0][0], arg->nodata[1][0][0]);
-
-	if (!arg->nodata[0][0][0] && FLT_NEQ(arg->values[0][0][0], 0.0) && !arg->nodata[1][0][0])
+	for (;;)
 	{
-		*value = arg->values[1][0][0] / arg->values[0][0][0];
-		*nodata = 0;
+		rt_extenttype extent = copy ? ET_LAST : ET_UNION;
+		bool retry_extent;
+
+		/* Compare against the marker as stored in this pass. A wider retry
+		 * can still use the original value without narrow conversion. */
+		pixel.nodataval = pixel.hasnodata ? rtpg_union_convert(pixtype, nodataval) : nodataval;
+		pixel.collision = pixel.missing = false;
+		pixel.dst_index = -1;
+		if (!rt_raster_iterator(inputs,
+					2,
+					extent,
+					NULL,
+					pixtype,
+					pixel.hasnodata,
+					pixel.nodataval,
+					0,
+					0,
+					NULL,
+					&pixel,
+					rtpg_union_callback,
+					result))
+			return false;
+		/* A partial tile's bitmap uses different offsets from the union. */
+		retry_extent = copy && pixel.next_scaled;
+		if (!retry_extent && !pixel.promote && !pixel.collision && (pixel.hasnodata || !pixel.missing))
+		{
+			if (copy_lines)
+				*copy_lines = copy;
+			if (type == UT_SUM && !pixel.final)
+			{
+				bms_free(band->scaled);
+				band->scaled = pixel.next_scaled;
+			}
+			return true;
+		}
+
+		rt_band_destroy(rt_raster_get_band(*result, 0));
+		rt_raster_destroy(*result);
+		*result = NULL;
+		copy = false;
+		bms_free(pixel.next_scaled);
+		pixel.next_scaled = NULL;
+		if (retry_extent)
+			continue;
+		if (pixel.promote)
+		{
+			pixtype = pixel.result_pixtype = PT_64BF;
+			pixel.promote = false;
+			continue;
+		}
+		/* A complete result needs no marker. The full pass can reveal
+		 * gaps outside the incoming tile, in which case retry below. */
+		if (!pixel.missing)
+		{
+			pixel.hasnodata = false;
+			continue;
+		}
+
+		/* Keep integer storage when a wider signed type can hold both the
+		 * original values and a marker outside their range. */
+		pixel.hasnodata = true;
+		if (pixtype <= PT_8BUI)
+			pixtype = PT_16BSI;
+		else if (pixtype <= PT_16BUI)
+			pixtype = PT_32BSI;
+		else if (pixtype != PT_64BF)
+			pixtype = PT_64BF;
+		else
+		{
+			/* NaN itself can be valid. Try distinct double values well
+			 * outside the tolerance used for NoData comparisons. */
+			nodataval = spare;
+			spare = nextafter(spare, 0);
+			continue;
+		}
+		nodataval = pixtype == PT_64BF ? get_float8_nan() : rt_pixtype_get_min_value(pixtype);
 	}
-
-	POSTGIS_RT_DEBUGF(4, "value, nodata = (%f, %d)", *value, *nodata);
-
-	return 1;
-}
-
-static int
-rtpg_union_range_callback(rt_iterator_arg arg, void *userarg, double *value, int *nodata)
-{
-	if (arg == NULL)
-		return 0;
-
-	if (arg->rasters != 2 || arg->rows != 1 || arg->columns != 1)
-	{
-		elog(ERROR, "rtpg_union_range_callback: Invalid arguments passed to callback");
-		return 0;
-	}
-
-	*value = 0;
-	*nodata = 1;
-
-	POSTGIS_RT_DEBUGF(4, "rast0: %f %d", arg->values[0][0][0], arg->nodata[0][0][0]);
-	POSTGIS_RT_DEBUGF(4, "rast1: %f %d", arg->values[1][0][0], arg->nodata[1][0][0]);
-
-	if (!arg->nodata[0][0][0] && !arg->nodata[1][0][0])
-	{
-		*value = arg->values[1][0][0] - arg->values[0][0][0];
-		*nodata = 0;
-	}
-
-	POSTGIS_RT_DEBUGF(4, "value, nodata = (%f, %d)", *value, *nodata);
-
-	return 1;
 }
 
 /* called for ST_Union(raster, unionarg[]) */
@@ -2482,6 +2634,24 @@ rtpg_union_noarg(rtpg_union_arg arg, rt_raster raster)
 	return 1;
 }
 
+/* A band without a NoData value covers its whole rectangle. Two aligned
+ * rectangles can also cover their union by spanning it along the same axis. */
+static bool
+rtpg_union_full_coverage(rt_raster a, rt_raster b, rt_raster extent, bool full_a, bool full_b)
+{
+	const uint16_t width = rt_raster_get_width(extent);
+	const uint16_t height = rt_raster_get_height(extent);
+	const uint16_t aw = rt_raster_get_width(a), ah = rt_raster_get_height(a);
+	const uint16_t bw = rt_raster_get_width(b), bh = rt_raster_get_height(b);
+
+	if ((full_a && aw == width && ah == height) || (full_b && bw == width && bh == height))
+		return true;
+
+	return full_a && full_b &&
+	       ((aw == width && bw == width && ah + bh >= height) ||
+		(ah == height && bh == height && aw + bw >= width));
+}
+
 /* UNION aggregate transition function */
 PG_FUNCTION_INFO_V1(RASTER_union_transfn);
 Datum
@@ -2497,7 +2667,7 @@ RASTER_union_transfn(PG_FUNCTION_ARGS)
 	rt_raster _raster = NULL;
 	rt_band _band = NULL;
 	int nband = 1;
-	int noerr = 1;
+	bool success = true;
 	int isempty[2] = {0};
 	int hasband[2] = {0};
 	int nargs = 0;
@@ -2605,8 +2775,8 @@ RASTER_union_transfn(PG_FUNCTION_ARGS)
 				POSTGIS_RT_DEBUGF(4, "Union type: %s", utypename);
 
 				POSTGIS_RT_DEBUGF(4, "iwr->numband: %u", iwr->numband);
-				/* see if we need to append new bands */
-				if (raster)
+				/* Zero-sized rasters can carry bands but contribute no pixels. */
+				if (!rt_raster_is_empty(raster))
 				{
 					idx = iwr->numband;
 					numband = rt_raster_get_num_bands(raster);
@@ -2860,43 +3030,70 @@ RASTER_union_transfn(PG_FUNCTION_ARGS)
 	for (uint32_t i = 0; i < iwr->numband; i++)
 	{
 
+		rtpg_union_band_arg band = &iwr->bandarg[i];
+		bool first_input = false;
+
 		/* by raster */
-		for (uint32_t j = 0; j < iwr->bandarg[i].numraster; j++)
+		for (uint32_t j = 0; j < band->numraster; j++)
 		{
+			rt_raster working = iwr->bandarg[i].raster[j];
+			rt_band input;
+			bool full_working, full_input, copy_lines;
+
+			iraster = NULL;
 			reuserast = 0;
 
 			/* type of union */
 			utype = iwr->bandarg[i].uniontype;
 
 			/* raster flags */
-			isempty[0] = rt_raster_is_empty(iwr->bandarg[i].raster[j]);
+			isempty[0] = rt_raster_is_empty(working);
 			isempty[1] = rt_raster_is_empty(raster);
 
-			if (!isempty[0])
-				hasband[0] = rt_raster_has_band(iwr->bandarg[i].raster[j], 0);
-			if (!isempty[1])
-				hasband[1] = rt_raster_has_band(raster, iwr->bandarg[i].nband);
+			hasband[0] = !isempty[0] && rt_raster_has_band(working, 0);
+			hasband[1] = !isempty[1] && rt_raster_has_band(raster, iwr->bandarg[i].nband);
 
-			/* determine pixtype, hasnodata and nodataval */
-			_band = NULL;
-			if (!isempty[0] && hasband[0])
-				_band = rt_raster_get_band(iwr->bandarg[i].raster[j], 0);
-			else if (!isempty[1] && hasband[1])
-				_band = rt_raster_get_band(raster, iwr->bandarg[i].nband);
-			else
+			input = hasband[1] ? rt_raster_get_band(raster, iwr->bandarg[i].nband) : NULL;
+			_band = hasband[0] ? rt_raster_get_band(working, 0) : input;
+			full_working = hasband[0] && !rt_band_get_hasnodata_flag(_band);
+			full_input = input && !rt_band_get_hasnodata_flag(input);
+
+			pixtype = _band ? rt_band_get_pixtype(_band) : PT_64BF;
+			hasnodata = !_band || rt_band_get_hasnodata_flag(_band);
+			nodataval = rt_pixtype_get_min_value(pixtype);
+			if (_band && hasnodata)
+				rt_band_get_nodata(_band, &nodataval);
+
+			/* A leading bandless raster contributes its extent, but its
+			 * placeholder must not determine the type of the first real band.
+			 * Apply that band's format to both passes of MEAN and RANGE. */
+			if (j == 0)
 			{
-				pixtype = PT_64BF;
-				hasnodata = 1;
-				nodataval = rt_pixtype_get_min_value(pixtype);
+				if (!hasband[0])
+				{
+					band->has_input = false;
+					band->result_pixtype = PT_64BF;
+					band->result_nodata = rt_pixtype_get_min_value(PT_64BF);
+					band->scaled = NULL;
+				}
+				first_input = input && !band->has_input;
 			}
-			if (_band != NULL)
+			if (first_input)
 			{
-				pixtype = rt_band_get_pixtype(_band);
-				hasnodata = 1;
-				if (rt_band_get_hasnodata_flag(_band))
-					rt_band_get_nodata(_band, &nodataval);
-				else
-					nodataval = rt_band_get_min_value(_band);
+				band->has_input = true;
+				pixtype = rt_band_get_pixtype(input);
+				nodataval = rt_pixtype_get_min_value(pixtype);
+				if (!full_input)
+					rt_band_get_nodata(input, &nodataval);
+				band->result_pixtype = pixtype;
+				band->result_nodata = nodataval;
+			}
+			else if (input && (band->result_pixtype == PT_64BF ||
+					   band->result_pixtype != rt_band_get_pixtype(input)))
+			{
+				/* Every supported pixel type can be represented by a double. */
+				band->result_pixtype = PT_64BF;
+				pixtype = PT_64BF;
 			}
 
 			/* UT_MEAN and UT_RANGE require two passes */
@@ -2927,6 +3124,36 @@ RASTER_union_transfn(PG_FUNCTION_ARGS)
 				nodataval = 0;
 			}
 
+			if (!isempty[0] && !isempty[1] && ((hasband[0] && hasband[1]) || full_working || full_input))
+			{
+				/* generate empty out raster */
+				if (!rt_raster_from_two_rasters(working, raster, ET_UNION, &iraster, _offset))
+				{
+					pfree(itrset);
+					rtpg_union_arg_destroy(iwr);
+					rt_raster_destroy(raster);
+					PG_FREE_IF_COPY(pgraster, 1);
+
+					MemoryContextSwitchTo(oldcontext);
+					elog(ERROR, "RASTER_union_transfn: Could not create internal raster");
+					PG_RETURN_NULL();
+				}
+				POSTGIS_RT_DEBUGF(
+				    4, "_offset = %f, %f, %f, %f", _offset[0], _offset[1], _offset[2], _offset[3]);
+
+				if (utype != UT_COUNT && (full_working || full_input))
+				{
+					hasnodata = !rtpg_union_full_coverage(
+					    working, raster, iraster, full_working, full_input);
+				}
+			}
+
+			if (utype == UT_SUM)
+			{
+				pixtype = PT_64BF;
+				nodataval = get_float8_nan();
+			}
+
 			POSTGIS_RT_DEBUGF(4,
 					  "(pixtype, hasnodata, nodataval) = (%s, %d, %f)",
 					  rt_pixtype_name(pixtype),
@@ -2952,30 +3179,18 @@ RASTER_union_transfn(PG_FUNCTION_ARGS)
 				itrset[1].nbnodata = 0;
 			}
 
-			/* if rasters AND bands are present, use copy approach */
-			if (!isempty[0] && !isempty[1] && hasband[0] && hasband[1])
+			/* Raw scanlines can only be copied between matching band formats. */
+			copy_lines = hasband[0] && hasband[1] && pixtype == rt_band_get_pixtype(_band) &&
+				     hasnodata == rt_band_get_hasnodata_flag(_band) &&
+				     (!hasnodata || rt_band_clamped_value_is_nodata(_band, nodataval));
+			success = rtpg_union_iterator(
+			    itrset, band, utype, pixtype, hasnodata, nodataval, &copy_lines, &_raster);
+			if (!success)
+				elog(ERROR, "RASTER_union_transfn: Could not run raster iterator function");
+
+			if (copy_lines)
 			{
 				POSTGIS_RT_DEBUG(3, "using line method");
-
-				/* generate empty out raster */
-				if (rt_raster_from_two_rasters(
-					iwr->bandarg[i].raster[j], raster, ET_UNION, &iraster, _offset) != ES_NONE)
-				{
-
-					pfree(itrset);
-					rtpg_union_arg_destroy(iwr);
-					if (raster != NULL)
-					{
-						rt_raster_destroy(raster);
-						PG_FREE_IF_COPY(pgraster, 1);
-					}
-
-					MemoryContextSwitchTo(oldcontext);
-					elog(ERROR, "RASTER_union_transfn: Could not create internal raster");
-					PG_RETURN_NULL();
-				}
-				POSTGIS_RT_DEBUGF(
-				    4, "_offset = %f, %f, %f, %f", _offset[0], _offset[1], _offset[2], _offset[3]);
 
 				/* rasters are spatially the same? */
 				if (rt_raster_get_width(iwr->bandarg[i].raster[j]) == rt_raster_get_width(iraster) &&
@@ -3024,8 +3239,7 @@ RASTER_union_transfn(PG_FUNCTION_ARGS)
 						    "Getting pixel line of working raster at (x, y, length) = (0, %d, %d)",
 						    y,
 						    _dim[0]);
-						if (rt_band_get_pixel_line(_band, 0, y, _dim[0], &vals, &nvals) !=
-						    ES_NONE)
+						if (!rt_band_get_pixel_line(_band, 0, y, _dim[0], &vals, &nvals))
 						{
 
 							pfree(itrset);
@@ -3050,9 +3264,8 @@ RASTER_union_transfn(PG_FUNCTION_ARGS)
 								  (int)_offset[0],
 								  (int)_offset[1] + y,
 								  nvals);
-						if (rt_band_set_pixel_line(
-							iband, (int)_offset[0], (int)_offset[1] + y, vals, nvals) !=
-						    ES_NONE)
+						if (!rt_band_set_pixel_line(
+							iband, (int)_offset[0], (int)_offset[1] + y, vals, nvals))
 						{
 
 							pfree(itrset);
@@ -3071,6 +3284,7 @@ RASTER_union_transfn(PG_FUNCTION_ARGS)
 							    "RASTER_union_transfn: Could not set pixel line to band of internal raster");
 							PG_RETURN_NULL();
 						}
+						pfree(vals);
 					}
 				}
 				else
@@ -3078,41 +3292,6 @@ RASTER_union_transfn(PG_FUNCTION_ARGS)
 					rt_raster_destroy(iraster);
 					iraster = iwr->bandarg[i].raster[j];
 					iband = rt_raster_get_band(iraster, 0);
-				}
-
-				/* run iterator for extent of input raster */
-				noerr = rt_raster_iterator(itrset,
-							   2,
-							   ET_LAST,
-							   NULL,
-							   pixtype,
-							   hasnodata,
-							   nodataval,
-							   0,
-							   0,
-							   NULL,
-							   &utype,
-							   rtpg_union_callback,
-							   &_raster);
-				if (noerr != ES_NONE)
-				{
-
-					pfree(itrset);
-					rtpg_union_arg_destroy(iwr);
-					if (!reuserast)
-					{
-						rt_band_destroy(iband);
-						rt_raster_destroy(iraster);
-					}
-					if (raster != NULL)
-					{
-						rt_raster_destroy(raster);
-						PG_FREE_IF_COPY(pgraster, 1);
-					}
-
-					MemoryContextSwitchTo(oldcontext);
-					elog(ERROR, "RASTER_union_transfn: Could not run raster iterator function");
-					PG_RETURN_NULL();
 				}
 
 				/* with iterator raster, copy data to output raster */
@@ -3126,7 +3305,7 @@ RASTER_union_transfn(PG_FUNCTION_ARGS)
 					    "Getting pixel line of iterator raster at (x, y, length) = (0, %d, %d)",
 					    y,
 					    _dim[0]);
-					if (rt_band_get_pixel_line(_band, 0, y, _dim[0], &vals, &nvals) != ES_NONE)
+					if (!rt_band_get_pixel_line(_band, 0, y, _dim[0], &vals, &nvals))
 					{
 
 						pfree(itrset);
@@ -3154,8 +3333,8 @@ RASTER_union_transfn(PG_FUNCTION_ARGS)
 							  (int)_offset[2],
 							  (int)_offset[3] + y,
 							  nvals);
-					if (rt_band_set_pixel_line(
-						iband, (int)_offset[2], (int)_offset[3] + y, vals, nvals) != ES_NONE)
+					if (!rt_band_set_pixel_line(
+						iband, (int)_offset[2], (int)_offset[3] + y, vals, nvals))
 					{
 
 						pfree(itrset);
@@ -3177,6 +3356,7 @@ RASTER_union_transfn(PG_FUNCTION_ARGS)
 						    "RASTER_union_transfn: Could not set pixel line to band of internal raster");
 						PG_RETURN_NULL();
 					}
+					pfree(vals);
 				}
 
 				/* free _raster */
@@ -3186,41 +3366,8 @@ RASTER_union_transfn(PG_FUNCTION_ARGS)
 				/* replace working raster with output raster */
 				_raster = iraster;
 			}
-			else
-			{
-				POSTGIS_RT_DEBUG(3, "using pixel method");
-
-				/* pass everything to iterator */
-				noerr = rt_raster_iterator(itrset,
-							   2,
-							   ET_UNION,
-							   NULL,
-							   pixtype,
-							   hasnodata,
-							   nodataval,
-							   0,
-							   0,
-							   NULL,
-							   &utype,
-							   rtpg_union_callback,
-							   &_raster);
-
-				if (noerr != ES_NONE)
-				{
-
-					pfree(itrset);
-					rtpg_union_arg_destroy(iwr);
-					if (raster != NULL)
-					{
-						rt_raster_destroy(raster);
-						PG_FREE_IF_COPY(pgraster, 1);
-					}
-
-					MemoryContextSwitchTo(oldcontext);
-					elog(ERROR, "RASTER_union_transfn: Could not run raster iterator function");
-					PG_RETURN_NULL();
-				}
-			}
+			else if (iraster)
+				rt_raster_destroy(iraster);
 
 			/* replace working raster */
 			if (iwr->bandarg[i].raster[j] != NULL && !reuserast)
@@ -3260,7 +3407,7 @@ RASTER_union_finalfn(PG_FUNCTION_ARGS)
 
 	rt_iterator itrset = NULL;
 	rt_band _band = NULL;
-	int noerr = 1;
+	bool success = true;
 	int status = 0;
 	rt_pixtype pixtype = PT_END;
 	int hasnodata = 0;
@@ -3282,7 +3429,7 @@ RASTER_union_finalfn(PG_FUNCTION_ARGS)
 	iwr = (rtpg_union_arg)PG_GETARG_POINTER(0);
 
 	/* init itrset */
-	itrset = palloc(sizeof(struct rt_iterator_t) * 2);
+	itrset = palloc0(sizeof(struct rt_iterator_t) * 2);
 	if (itrset == NULL)
 	{
 		rtpg_union_arg_destroy(iwr);
@@ -3292,67 +3439,34 @@ RASTER_union_finalfn(PG_FUNCTION_ARGS)
 
 	for (uint32_t i = 0; i < iwr->numband; i++)
 	{
-		if (iwr->bandarg[i].uniontype == UT_MEAN || iwr->bandarg[i].uniontype == UT_RANGE)
+		rtpg_union_band_arg band = &iwr->bandarg[i];
+		bool finalize = band->uniontype == UT_SUM || band->uniontype == UT_MEAN || band->uniontype == UT_RANGE;
+
+		/* Zero-sized inputs can leave a working raster without a band. */
+		_raster = band->raster[0];
+		if (!rt_raster_has_band(_raster, 0))
+			continue;
+
+		if (finalize)
 		{
-			/* nothing was unioned for this band */
-			if (iwr->bandarg[i].raster[0] == NULL || iwr->bandarg[i].raster[1] == NULL ||
-			    !rt_raster_has_band(iwr->bandarg[i].raster[0], 0) ||
-			    !rt_raster_has_band(iwr->bandarg[i].raster[1], 0))
+			rt_raster values = band->raster[band->numraster - 1];
+
+			if (band->numraster > 1 && !rt_raster_has_band(values, 0))
 				continue;
 
-			/* raster containing the SUM or MAX is at index 1 */
-			_band = rt_raster_get_band(iwr->bandarg[i].raster[1], 0);
-
-			pixtype = rt_band_get_pixtype(_band);
+			_band = rt_raster_get_band(values, 0);
+			pixtype = band->result_pixtype;
 			hasnodata = rt_band_get_hasnodata_flag(_band);
-			if (hasnodata)
-				rt_band_get_nodata(_band, &nodataval);
-			POSTGIS_RT_DEBUGF(4,
-					  "(pixtype, hasnodata, nodataval) = (%s, %d, %f)",
-					  rt_pixtype_name(pixtype),
-					  hasnodata,
-					  nodataval);
-
-			itrset[0].raster = iwr->bandarg[i].raster[0];
+			nodataval = band->result_nodata;
+			itrset[0].raster = band->raster[0];
 			itrset[0].nband = 0;
-			itrset[1].raster = iwr->bandarg[i].raster[1];
+			itrset[1].raster = band->uniontype == UT_SUM ? NULL : values;
 			itrset[1].nband = 0;
 
-			/* pass everything to iterator */
-			if (iwr->bandarg[i].uniontype == UT_MEAN)
-			{
-				noerr = rt_raster_iterator(itrset,
-							   2,
-							   ET_UNION,
-							   NULL,
-							   pixtype,
-							   hasnodata,
-							   nodataval,
-							   0,
-							   0,
-							   NULL,
-							   NULL,
-							   rtpg_union_mean_callback,
-							   &_raster);
-			}
-			else if (iwr->bandarg[i].uniontype == UT_RANGE)
-			{
-				noerr = rt_raster_iterator(itrset,
-							   2,
-							   ET_UNION,
-							   NULL,
-							   pixtype,
-							   hasnodata,
-							   nodataval,
-							   0,
-							   0,
-							   NULL,
-							   NULL,
-							   rtpg_union_range_callback,
-							   &_raster);
-			}
+			success = rtpg_union_iterator(
+			    itrset, band, band->uniontype, pixtype, hasnodata, nodataval, NULL, &_raster);
 
-			if (noerr != ES_NONE)
+			if (!success)
 			{
 				pfree(itrset);
 				rtpg_union_arg_destroy(iwr);
@@ -3361,12 +3475,6 @@ RASTER_union_finalfn(PG_FUNCTION_ARGS)
 				elog(ERROR, "RASTER_union_finalfn: Could not run raster iterator function");
 				PG_RETURN_NULL();
 			}
-		}
-		else
-		{
-			_raster = iwr->bandarg[i].raster[0];
-			if (_raster == NULL)
-				continue;
 		}
 
 		/* The first available band creates the result raster. */
@@ -3379,20 +3487,12 @@ RASTER_union_finalfn(PG_FUNCTION_ARGS)
 		else
 			status = rt_raster_copy_band(_rtn, _raster, 0, rt_raster_get_num_bands(_rtn));
 
-		POSTGIS_RT_DEBUG(4, "destroying source rasters");
-
-		/* destroy source rasters */
-		if (iwr->bandarg[i].uniontype == UT_MEAN || iwr->bandarg[i].uniontype == UT_RANGE)
+		/* Only the final pass creates a temporary raster. The aggregate
+		 * context owns the input bands and later window frames reuse them. */
+		if (finalize)
 		{
+			rt_band_destroy(rt_raster_get_band(_raster, 0));
 			rt_raster_destroy(_raster);
-		}
-
-		for (uint32_t j = 0; j < iwr->bandarg[i].numraster; j++)
-		{
-			if (iwr->bandarg[i].raster[j] == NULL)
-				continue;
-			rt_raster_destroy(iwr->bandarg[i].raster[j]);
-			iwr->bandarg[i].raster[j] = NULL;
 		}
 
 		if (status < 0)
@@ -3404,13 +3504,7 @@ RASTER_union_finalfn(PG_FUNCTION_ARGS)
 		}
 	}
 
-	/* cleanup */
-	/* For Windowing functions, it is important to leave */
-	/* the state intact, knowing that the aggcontext will be */
-	/* freed by PgSQL when the statement is complete. */
-	/* https://trac.osgeo.org/postgis/ticket/4770 */
-	// pfree(itrset);
-	// rtpg_union_arg_destroy(iwr);
+	pfree(itrset);
 
 	if (!_rtn)
 		PG_RETURN_NULL();
@@ -3483,10 +3577,850 @@ rtpg_clip_arg_destroy(rtpg_clip_arg arg)
 	pfree(arg);
 }
 
-PG_FUNCTION_INFO_V1(RASTER_clip);
-Datum
-RASTER_clip(PG_FUNCTION_ARGS)
+static LWGEOM *
+rtpg_clip_geom_2d(const GSERIALIZED *gser)
 {
+	LWGEOM *geom = lwgeom_from_gserialized(gser);
+	LWGEOM *geom2d;
+
+	if (lwgeom_ndims(geom) <= 2)
+		return geom;
+
+	geom2d = lwgeom_force_2d(geom);
+	lwgeom_free(geom);
+	return geom2d;
+}
+
+/* Burn the visible part of the same integer line GDAL draws. The major
+ * axis advances by one pixel and the minor coordinate rounds to nearest.
+ * A half-step tie stays on the side nearer the original first endpoint.
+ * Compute the phase at the first visible step instead of visiting pixels
+ * outside the raster. */
+static void
+rtpg_clip_burn_cell(uint8_t *data, const int size[2], int axis, int major, int64_t minor)
+{
+	if (minor >= 0 && minor < size[1 - axis])
+	{
+		size_t x = axis ? (size_t)minor : (size_t)major;
+		size_t y = axis ? (size_t)major : (size_t)minor;
+		data[y * size[0] + x] = 1;
+	}
+}
+
+/* GDAL's integer coordinate range gives differences of at most UINT32_MAX.
+ * A product of two such differences plus half a difference fits in uint64_t. */
+static void
+rtpg_clip_burn_segment(uint8_t *data, const int size[2], const int64_t start[2], const int64_t end[2])
+{
+	uint64_t dx = llabs(end[0] - start[0]);
+	uint64_t dy = llabs(end[1] - start[1]);
+	int axis = dy > dx;
+	int minor_axis = 1 - axis;
+	bool reversed = start[axis] > end[axis];
+	const int64_t *lo = reversed ? end : start;
+	const int64_t *hi = reversed ? start : end;
+	uint64_t major_delta = axis ? dy : dx;
+	uint64_t minor_delta = axis ? dx : dy;
+	int first = Max(lo[axis], 0);
+	int last = Min(hi[axis], size[axis] - 1);
+	int sign = hi[minor_axis] < lo[minor_axis] ? -1 : 1;
+	uint64_t phase;
+
+	if (major_delta == 0)
+	{
+		rtpg_clip_burn_cell(data, size, axis, first, lo[minor_axis]);
+		return;
+	}
+
+	phase = (first - lo[axis]) * minor_delta + (major_delta - !reversed) / 2;
+	for (int i = first; i <= last; i++)
+	{
+		int64_t offset = phase / major_delta;
+		rtpg_clip_burn_cell(data, size, axis, i, lo[minor_axis] + sign * offset);
+		phase += minor_delta;
+	}
+}
+
+typedef struct {
+	double gt[6];
+	double det;
+	double det_error;
+	POINT2D corners[4];
+	bool have_corners;
+} rtpg_clip_grid;
+
+/* Bound the roundoff from subtracting the origin, multiplying the two
+ * terms and subtracting the products, including subnormal results. */
+static double
+rtpg_clip_transform_error(double left, double right)
+{ return 8 * (DBL_EPSILON * fabs(left) + DBL_EPSILON * fabs(right) + DBL_MIN); }
+
+static bool
+rtpg_clip_rational_pixel(const rtpg_clip_grid *grid, double x, double y, mpq_t column, mpq_t row)
+{
+	const double *gt = grid->gt;
+	mpq_t sx, sy, kx, ky, dx, dy, det, product;
+	bool valid;
+
+	mpq_inits(sx, sy, kx, ky, dx, dy, det, product, NULL);
+	mpq_set_d(sx, gt[1]);
+	mpq_set_d(sy, gt[5]);
+	mpq_set_d(kx, gt[2]);
+	mpq_set_d(ky, gt[4]);
+	mpq_set_d(dx, x);
+	mpq_set_d(dy, y);
+	mpq_set_d(product, gt[0]);
+	mpq_sub(dx, dx, product);
+	mpq_set_d(product, gt[3]);
+	mpq_sub(dy, dy, product);
+	mpq_mul(det, sx, sy);
+	mpq_mul(product, kx, ky);
+	mpq_sub(det, det, product);
+	valid = mpq_sgn(det) != 0;
+	if (valid)
+	{
+		mpq_mul(column, dx, sy);
+		mpq_mul(product, dy, kx);
+		mpq_sub(column, column, product);
+		mpq_div(column, column, det);
+		mpq_mul(row, dy, sx);
+		mpq_mul(product, dx, ky);
+		mpq_sub(row, row, product);
+		mpq_div(row, row, det);
+	}
+	mpq_clears(sx, sy, kx, ky, dx, dy, det, product, NULL);
+	return valid;
+}
+
+/* GMP truncates toward zero. Preserve floor on the negative side as well
+ * when rounding lands exactly on an integer above the rational coordinate. */
+static double
+rtpg_clip_pixel_to_double(mpq_t pixel)
+{
+	double rounded = mpq_get_d(pixel);
+
+	if (rounded >= INT32_MIN && rounded <= 0 && rounded == floor(rounded) &&
+	    mpq_cmp_si(pixel, (long)rounded, 1) < 0)
+		return nextafter(rounded, -INFINITY);
+	return rounded;
+}
+
+static bool
+rtpg_clip_world_to_pixel(const rtpg_clip_grid *grid, double x, double y, double pixel[2])
+{
+	const double *gt = grid->gt;
+	/* Solve after subtracting the origin to keep large world coordinates
+	 * out of the determinant numerators. */
+	double dx = x - gt[0], dy = y - gt[3];
+	double left[2] = {dx * gt[5], dy * gt[1]};
+	double right[2] = {dy * gt[2], dx * gt[4]};
+	double det_lower = fabs(grid->det) - grid->det_error;
+	bool exact = !(det_lower > 0);
+
+	if (!isfinite(x) || !isfinite(y))
+		return false;
+	for (int axis = 0; axis < 2 && !exact; axis++)
+	{
+		double position = (left[axis] - right[axis]) / grid->det;
+		/* Enclose the quotient before choosing the cell. This bound only
+		 * chooses the arithmetic path. */
+		double error = (rtpg_clip_transform_error(left[axis], right[axis]) + fabs(position) * grid->det_error) /
+				   det_lower +
+			       rtpg_clip_transform_error(position, 0);
+		exact = !isfinite(error) || floor(position - error) != floor(position + error);
+		pixel[axis] = position;
+	}
+	if (exact)
+	{
+		mpq_t column, row;
+		bool valid;
+
+		mpq_inits(column, row, NULL);
+		valid = rtpg_clip_rational_pixel(grid, x, y, column, row);
+		pixel[0] = rtpg_clip_pixel_to_double(column);
+		pixel[1] = rtpg_clip_pixel_to_double(row);
+		mpq_clears(column, row, NULL);
+		return valid;
+	}
+	return true;
+}
+
+static Datum
+rtpg_clip_pixel_numeric(int value)
+{ return DirectFunctionCall1(int4_numeric, Int32GetDatum(value)); }
+
+static void
+rtpg_clip_distant_pixel(const POINT2D *point, const rtpg_clip_grid *grid, Datum pixel[2])
+{
+	mpq_t coordinate[2];
+	mpz_t whole;
+
+	mpq_inits(coordinate[0], coordinate[1], NULL);
+	mpz_init(whole);
+	if (!rtpg_clip_rational_pixel(grid, point->x, point->y, coordinate[0], coordinate[1]))
+	{
+		mpq_clears(coordinate[0], coordinate[1], NULL);
+		mpz_clear(whole);
+		elog(ERROR, "RASTER_clip: Could not invert the raster geotransform");
+	}
+	for (int axis = 0; axis < 2; axis++)
+	{
+		char *str;
+		mpz_fdiv_q(whole, mpq_numref(coordinate[axis]), mpq_denref(coordinate[axis]));
+		str = palloc(mpz_sizeinbase(whole, 10) + 2);
+		mpz_get_str(str, 10, whole);
+		pixel[axis] = DirectFunctionCall3(
+		    numeric_in, CStringGetDatum(str), ObjectIdGetDatum(InvalidOid), Int32GetDatum(-1));
+		pfree(str);
+	}
+	mpq_clears(coordinate[0], coordinate[1], NULL);
+	mpz_clear(whole);
+}
+
+/* When the original vertices are outside GDAL's integer range, apply the same
+ * rule with exact arithmetic. Keep the grid translation even if it is small
+ * compared with the transformed endpoints. */
+static void
+rtpg_clip_burn_distant_segment(uint8_t *data,
+			       const int size[2],
+			       const POINT2D *start,
+			       const POINT2D *end,
+			       const rtpg_clip_grid *grid)
+{
+	Datum a[2], b[2];
+	Datum dx, dy, lower, upper, major_limit;
+	Datum major_delta, minor_delta, bias, first_step, phase;
+	const Datum *lo, *hi;
+	int axis, minor_axis, first, last;
+	bool reversed;
+	PGFunction shift;
+
+	rtpg_clip_distant_pixel(start, grid, a);
+	rtpg_clip_distant_pixel(end, grid, b);
+	dx = DirectFunctionCall1(numeric_abs, DirectFunctionCall2(numeric_sub, b[0], a[0]));
+	dy = DirectFunctionCall1(numeric_abs, DirectFunctionCall2(numeric_sub, b[1], a[1]));
+	axis = DatumGetInt32(DirectFunctionCall2(numeric_cmp, dy, dx)) > 0;
+	minor_axis = 1 - axis;
+	reversed = DatumGetInt32(DirectFunctionCall2(numeric_cmp, a[axis], b[axis])) > 0;
+	lo = reversed ? b : a;
+	hi = reversed ? a : b;
+	lower = rtpg_clip_pixel_numeric(0);
+	major_limit = rtpg_clip_pixel_numeric(size[axis] - 1);
+	if (DatumGetInt32(DirectFunctionCall2(numeric_cmp, hi[axis], lower)) < 0 ||
+	    DatumGetInt32(DirectFunctionCall2(numeric_cmp, lo[axis], major_limit)) > 0)
+		return;
+
+	first = DatumGetInt32(DirectFunctionCall2(numeric_cmp, lo[axis], lower)) > 0
+		    ? DatumGetInt32(DirectFunctionCall1(numeric_int4, lo[axis]))
+		    : 0;
+	last = DatumGetInt32(DirectFunctionCall2(numeric_cmp, hi[axis], major_limit)) < 0
+		   ? DatumGetInt32(DirectFunctionCall1(numeric_int4, hi[axis]))
+		   : size[axis] - 1;
+	major_delta = axis ? dy : dx;
+	minor_delta = axis ? dx : dy;
+	upper = rtpg_clip_pixel_numeric(size[minor_axis]);
+
+	if (DatumGetInt32(DirectFunctionCall2(numeric_cmp, major_delta, lower)) == 0)
+	{
+		if (DatumGetInt32(DirectFunctionCall2(numeric_cmp, lo[minor_axis], lower)) >= 0 &&
+		    DatumGetInt32(DirectFunctionCall2(numeric_cmp, lo[minor_axis], upper)) < 0)
+			rtpg_clip_burn_cell(
+			    data, size, axis, first, DatumGetInt32(DirectFunctionCall1(numeric_int4, lo[minor_axis])));
+		return;
+	}
+
+	bias = reversed ? major_delta : DirectFunctionCall2(numeric_sub, major_delta, rtpg_clip_pixel_numeric(1));
+	bias = DirectFunctionCall2(numeric_div_trunc, bias, rtpg_clip_pixel_numeric(2));
+	first_step = DirectFunctionCall2(numeric_sub, rtpg_clip_pixel_numeric(first), lo[axis]);
+	phase = DirectFunctionCall2(numeric_add, DirectFunctionCall2(numeric_mul, first_step, minor_delta), bias);
+	shift = DatumGetInt32(DirectFunctionCall2(numeric_cmp, hi[minor_axis], lo[minor_axis])) < 0 ? numeric_sub
+												    : numeric_add;
+
+	for (int i = first; i <= last; i++)
+	{
+		Datum offset = DirectFunctionCall2(numeric_div_trunc, phase, major_delta);
+		Datum minor = DirectFunctionCall2(shift, lo[minor_axis], offset);
+		Datum next_phase = DirectFunctionCall2(numeric_add, phase, minor_delta);
+		if (DatumGetInt32(DirectFunctionCall2(numeric_cmp, minor, lower)) >= 0 &&
+		    DatumGetInt32(DirectFunctionCall2(numeric_cmp, minor, upper)) < 0)
+			rtpg_clip_burn_cell(
+			    data, size, axis, i, DatumGetInt32(DirectFunctionCall1(numeric_int4, minor)));
+		pfree(DatumGetPointer(minor));
+		pfree(DatumGetPointer(offset));
+		pfree(DatumGetPointer(phase));
+		phase = next_phase;
+	}
+}
+
+/* Classify world-coordinate segment endpoints before rounding to pixels.
+ * Use the orient2d error bound as a filter and exact rationals when the
+ * sign is uncertain, including cancellation, underflow and overflow. */
+static int
+rtpg_clip_orientation(const POINT2D *a, const POINT2D *b, const POINT2D *p)
+{
+	double left = (a->x - p->x) * (b->y - p->y);
+	double right = (a->y - p->y) * (b->x - p->x);
+	double det = left - right;
+	double bound = (3.0 + 16.0 * DBL_EPSILON) * DBL_EPSILON * (fabs(left) + fabs(right));
+	mpq_t ax, ay, bx, by, px, py;
+	int cmp;
+
+	if (bound >= DBL_MIN && fabs(det) > bound)
+		return det > 0.0 ? 1 : -1;
+	if ((p->x == a->x && p->y == a->y) || (p->x == b->x && p->y == b->y) || (a->x == b->x && a->y == b->y) ||
+	    (a->x == b->x && b->x == p->x) || (a->y == b->y && b->y == p->y))
+		return 0;
+
+	mpq_inits(ax, ay, bx, by, px, py, NULL);
+	mpq_set_d(ax, a->x);
+	mpq_set_d(ay, a->y);
+	mpq_set_d(bx, b->x);
+	mpq_set_d(by, b->y);
+	mpq_set_d(px, p->x);
+	mpq_set_d(py, p->y);
+	mpq_sub(ax, ax, px);
+	mpq_sub(ay, ay, py);
+	mpq_sub(bx, bx, px);
+	mpq_sub(by, by, py);
+	mpq_mul(ax, ax, by);
+	mpq_mul(ay, ay, bx);
+	cmp = mpq_cmp(ax, ay);
+	mpq_clears(ax, ay, bx, by, px, py, NULL);
+	return (cmp > 0) - (cmp < 0);
+}
+
+/* A segment hits the footprint when it meets a shell edge or lies inside.
+ * Check the represented world-coordinate ring, including boundary touches. */
+static bool
+rtpg_clip_segment_hits_hull(const POINT2D *a, const POINT2D *b, const POINT2D corners[4])
+{
+	double xmin = Min(a->x, b->x);
+	double xmax = Max(a->x, b->x);
+	double ymin = Min(a->y, b->y);
+	double ymax = Max(a->y, b->y);
+	int winding = 0;
+
+	for (int i = 0; i < 4; i++)
+	{
+		const POINT2D *c = &corners[i];
+		const POINT2D *d = &corners[(i + 1) % 4];
+		int side = rtpg_clip_orientation(c, d, a);
+
+		if (xmin <= Max(c->x, d->x) && xmax >= Min(c->x, d->x) && ymin <= Max(c->y, d->y) &&
+		    ymax >= Min(c->y, d->y) && side * rtpg_clip_orientation(c, d, b) <= 0 &&
+		    rtpg_clip_orientation(a, b, c) * rtpg_clip_orientation(a, b, d) <= 0)
+			return true;
+
+		if (c->y <= a->y && a->y < d->y && side > 0)
+			winding++;
+		else if (d->y <= a->y && a->y < c->y && side < 0)
+			winding--;
+	}
+
+	return winding != 0;
+}
+
+typedef struct {
+	mpq_t crossing;
+	mpq_t step;
+	int first_row;
+	int end_row;
+} rtpg_clip_edge;
+
+typedef struct {
+	int width;
+	int height;
+	uint8_t *data;
+	uint32_t count;
+	rtpg_clip_edge *edges;
+	mpq_t vertices[2][2];
+	mpq_t half;
+	mpq_t work;
+	mpz_t index;
+} rtpg_clip_scan;
+
+static void
+rtpg_clip_span(rtpg_clip_scan *scan, int row, int first, int end)
+{
+	if (first < end)
+		memset(scan->data + (size_t)row * scan->width + first, 1, end - first);
+}
+
+static int
+rtpg_clip_scan_index(rtpg_clip_scan *scan, const mpq_t coordinate, int limit, bool ceil_index)
+{
+	if (mpq_sgn(coordinate) <= 0)
+		return 0;
+	if (mpq_cmp_ui(coordinate, limit, 1) >= 0)
+		return limit;
+	if (ceil_index)
+		mpz_cdiv_q(scan->index, mpq_numref(coordinate), mpq_denref(coordinate));
+	else
+		mpz_fdiv_q(scan->index, mpq_numref(coordinate), mpq_denref(coordinate));
+	return mpz_get_ui(scan->index);
+}
+
+/* GDAL orients each world-coordinate ring clockwise for horizontal ties.
+ * The turn at its lexicographically least vertex determines the winding. */
+static bool
+rtpg_clip_ring_clockwise(const POINTARRAY *ring)
+{
+	uint32_t count = ring->npoints - 1;
+	uint32_t first = 0;
+	const POINT2D *p = getPoint2d_cp(ring, first);
+	const POINT2D *prev, *next;
+	uint32_t i;
+
+	for (i = 0; i < count; i++)
+	{
+		const POINT2D *q = getPoint2d_cp(ring, i);
+		if (!isfinite(q->x) || !isfinite(q->y))
+			elog(ERROR, "RASTER_clip: Polygon coordinates are not finite");
+		if (q->x < p->x || (q->x == p->x && q->y < p->y))
+		{
+			first = i;
+			p = q;
+		}
+	}
+	i = first;
+	do
+	{
+		i = i ? i - 1 : count - 1;
+		prev = getPoint2d_cp(ring, i);
+	} while (i != first && prev->x == p->x && prev->y == p->y);
+	i = first;
+	do
+	{
+		i = (i + 1) % count;
+		next = getPoint2d_cp(ring, i);
+	} while (i != first && next->x == p->x && next->y == p->y);
+	return rtpg_clip_orientation(prev, p, next) < 0;
+}
+
+/* Use scanline centers as exact rationals. An error in an interpolated
+ * crossing can change the cell even when both vertex coordinates are
+ * far from a center. Retain the GDAL half-open span and horizontal tie. */
+static void
+rtpg_clip_scan_edge(rtpg_clip_scan *scan, mpq_t a[2], mpq_t b[2], bool clockwise)
+{
+	int order = mpq_cmp(a[1], b[1]);
+	int first, end;
+	rtpg_clip_edge *edge;
+
+	if (order == 0)
+	{
+		int row;
+		if ((mpq_cmp(a[0], b[0]) > 0) != clockwise)
+			return;
+		mpq_sub(scan->work, a[1], scan->half);
+		if (mpq_cmp_ui(scan->work, scan->height, 1) >= 0 || mpq_sgn(scan->work) < 0 ||
+		    mpz_cmp_ui(mpq_denref(scan->work), 1) != 0)
+			return;
+		row = mpz_get_ui(mpq_numref(scan->work));
+		mpq_add(scan->work, a[0], scan->half);
+		first = rtpg_clip_scan_index(scan, scan->work, scan->width, false);
+		mpq_add(scan->work, b[0], scan->half);
+		end = rtpg_clip_scan_index(scan, scan->work, scan->width, false);
+		rtpg_clip_span(scan, row, Min(first, end), Max(first, end));
+		return;
+	}
+	if (order > 0)
+	{
+		mpq_t *swap = a;
+		a = b;
+		b = swap;
+	}
+	mpq_sub(scan->work, a[1], scan->half);
+	first = rtpg_clip_scan_index(scan, scan->work, scan->height, true);
+	mpq_sub(scan->work, b[1], scan->half);
+	end = rtpg_clip_scan_index(scan, scan->work, scan->height, true);
+	if (first == end)
+		return;
+
+	edge = &scan->edges[scan->count++];
+	edge->first_row = first;
+	edge->end_row = end;
+	mpq_inits(edge->crossing, edge->step, NULL);
+	mpq_sub(edge->step, b[0], a[0]);
+	mpq_sub(scan->work, b[1], a[1]);
+	mpq_div(edge->step, edge->step, scan->work);
+	mpq_set_ui(edge->crossing, 2 * first + 1, 2);
+	mpq_sub(edge->crossing, edge->crossing, a[1]);
+	mpq_mul(edge->crossing, edge->crossing, edge->step);
+	mpq_add(edge->crossing, edge->crossing, a[0]);
+	mpq_add(edge->crossing, edge->crossing, scan->half);
+}
+
+static int
+rtpg_clip_edge_order(const void *a, const void *b)
+{ return ((const rtpg_clip_edge *)a)->first_row - ((const rtpg_clip_edge *)b)->first_row; }
+
+static int
+rtpg_clip_crossing_order(const void *a, const void *b)
+{ return *(const int *)a - *(const int *)b; }
+
+static void
+rtpg_clip_scan_rows(rtpg_clip_scan *scan)
+{
+	uint32_t *active = palloc(sizeof(*active) * scan->count);
+	int *crossings = palloc(sizeof(*crossings) * scan->count);
+	uint32_t next = 0, nactive = 0;
+
+	qsort(scan->edges, scan->count, sizeof(*scan->edges), rtpg_clip_edge_order);
+	for (int row = 0; next < scan->count || nactive; row++)
+	{
+		uint32_t remaining = 0;
+
+		CHECK_FOR_INTERRUPTS();
+		if (nactive == 0)
+			row = scan->edges[next].first_row;
+		while (next < scan->count && scan->edges[next].first_row == row)
+			active[nactive++] = next++;
+		for (uint32_t i = 0; i < nactive; i++)
+		{
+			rtpg_clip_edge *edge = &scan->edges[active[i]];
+			crossings[i] = rtpg_clip_scan_index(scan, edge->crossing, scan->width, false);
+			if (row + 1 < edge->end_row)
+			{
+				mpq_add(edge->crossing, edge->crossing, edge->step);
+				active[remaining++] = active[i];
+			}
+		}
+		qsort(crossings, nactive, sizeof(*crossings), rtpg_clip_crossing_order);
+		for (uint32_t i = 1; i < nactive; i += 2)
+			rtpg_clip_span(scan, row, crossings[i - 1], crossings[i]);
+		nactive = remaining;
+	}
+	pfree(crossings);
+	pfree(active);
+}
+
+static void
+rtpg_clip_burn_polygon(rt_raster mask, POINTARRAY *const *rings, uint32_t nrings, const rtpg_clip_grid *grid)
+{
+	rtpg_clip_scan *scan = palloc0(sizeof(*scan));
+	size_t capacity = 0;
+
+	for (uint32_t i = 0; i < nrings; i++)
+	{
+		if (rings[i]->npoints > MaxAllocSize / sizeof(*scan->edges) - capacity)
+			elog(ERROR, "RASTER_clip: Too many polygon edges");
+		capacity += rings[i]->npoints;
+	}
+	scan->edges = palloc(sizeof(*scan->edges) * capacity);
+	scan->width = rt_raster_get_width(mask);
+	scan->height = rt_raster_get_height(mask);
+	scan->data = rt_band_get_data(rt_raster_get_band(mask, 0));
+	mpq_inits(scan->vertices[0][0],
+		  scan->vertices[0][1],
+		  scan->vertices[1][0],
+		  scan->vertices[1][1],
+		  scan->half,
+		  scan->work,
+		  NULL);
+	mpq_set_ui(scan->half, 1, 2);
+	mpz_init(scan->index);
+
+	PG_TRY();
+	{
+		for (uint32_t i = 0; i < nrings; i++)
+		{
+			const POINTARRAY *ring = rings[i];
+			bool clockwise;
+
+			if (ring->npoints < 4)
+				continue;
+			clockwise = rtpg_clip_ring_clockwise(ring);
+
+			for (uint32_t j = 0; j < ring->npoints; j++)
+			{
+				const POINT2D *p = getPoint2d_cp(ring, j);
+				mpq_t *current = scan->vertices[j % 2];
+
+				CHECK_FOR_INTERRUPTS();
+				if (!isfinite(p->x) || !isfinite(p->y) ||
+				    !rtpg_clip_rational_pixel(grid, p->x, p->y, current[0], current[1]))
+					elog(ERROR,
+					     "RASTER_clip: Could not transform polygon vertex to raster coordinates");
+				if (j)
+					rtpg_clip_scan_edge(scan, scan->vertices[1 - j % 2], current, clockwise);
+			}
+		}
+		if (scan->count)
+			rtpg_clip_scan_rows(scan);
+	}
+	PG_FINALLY();
+	{
+		for (uint32_t i = 0; i < scan->count; i++)
+			mpq_clears(scan->edges[i].crossing, scan->edges[i].step, NULL);
+		mpq_clears(scan->vertices[0][0],
+			   scan->vertices[0][1],
+			   scan->vertices[1][0],
+			   scan->vertices[1][1],
+			   scan->half,
+			   scan->work,
+			   NULL);
+		mpz_clear(scan->index);
+	}
+	PG_END_TRY();
+	pfree(scan->edges);
+	pfree(scan);
+}
+
+static void
+rtpg_clip_burn_line(rt_raster mask, const POINTARRAY *points, rtpg_clip_grid *grid)
+{
+	int size[2] = {rt_raster_get_width(mask), rt_raster_get_height(mask)};
+	uint8_t *data = rt_band_get_data(rt_raster_get_band(mask, 0));
+	MemoryContext scratch = NULL;
+	double ends[2][2];
+
+	if (!grid->have_corners)
+	{
+		LWGEOM *hull;
+		if (!rt_raster_get_convex_hull(mask, &hull))
+			elog(ERROR, "RASTER_clip: Could not get convex hull of raster");
+		for (uint32_t k = 0; k < 4; k++)
+		{
+			grid->corners[k] = *getPoint2d_cp(((const LWPOLY *)hull)->rings[0], k);
+			if (!isfinite(grid->corners[k].x) || !isfinite(grid->corners[k].y))
+				elog(ERROR, "RASTER_clip: Raster footprint coordinates are not finite");
+		}
+		lwgeom_free(hull);
+		grid->have_corners = true;
+	}
+
+	/* GDAL visits LineString vertices from last to first. */
+	for (uint32_t j = points->npoints; j > 0; j--)
+	{
+		const POINT2D *p = getPoint2d_cp(points, j - 1);
+		const POINT2D *q;
+		double *next = ends[j % 2];
+		const double *prev = ends[1 - j % 2];
+		CHECK_FOR_INTERRUPTS();
+		if (!rtpg_clip_world_to_pixel(grid, p->x, p->y, next))
+			elog(ERROR, "RASTER_clip: Could not transform line vertex to raster coordinates");
+		next[0] = floor(next[0]);
+		next[1] = floor(next[1]);
+		if (j == points->npoints)
+			continue;
+		q = getPoint2d_cp(points, j);
+		/* Reject only disjoint segments. Moving either endpoint would
+		 * alter the line rasterization phase. */
+		if (!rtpg_clip_segment_hits_hull(q, p, grid->corners))
+			continue;
+		if (isfinite(prev[0]) && isfinite(prev[1]) && isfinite(next[0]) && isfinite(next[1]) &&
+		    Min(prev[0], next[0]) >= INT32_MIN && Max(prev[0], next[0]) <= INT32_MAX &&
+		    Min(prev[1], next[1]) >= INT32_MIN && Max(prev[1], next[1]) <= INT32_MAX)
+		{
+			int64_t a[2] = {(int64_t)prev[0], (int64_t)prev[1]};
+			int64_t b[2] = {(int64_t)next[0], (int64_t)next[1]};
+			if (Max(a[0], b[0]) < 0 || Min(a[0], b[0]) >= size[0] || Max(a[1], b[1]) < 0 ||
+			    Min(a[1], b[1]) >= size[1])
+				continue;
+			rtpg_clip_burn_segment(data, size, a, b);
+		}
+		else
+		{
+			MemoryContext old;
+			if (!scratch)
+				scratch =
+				    AllocSetContextCreate(CurrentMemoryContext, "ST_Clip line", ALLOCSET_SMALL_SIZES);
+			old = MemoryContextSwitchTo(scratch);
+			rtpg_clip_burn_distant_segment(data, size, q, p, grid);
+			MemoryContextSwitchTo(old);
+			MemoryContextReset(scratch);
+		}
+	}
+	if (scratch)
+		MemoryContextDelete(scratch);
+}
+
+/* Accumulate each member on the original grid. Overlay can move an edge
+ * across a cell center, or change the phase of a line at a crossing. */
+static void
+rtpg_clip_burn_geometry(rt_raster mask, const LWGEOM *geom, rtpg_clip_grid *grid)
+{
+	CHECK_FOR_INTERRUPTS();
+	check_stack_depth();
+	if (lwgeom_is_empty(geom))
+		return;
+
+	switch (geom->type)
+	{
+	case POINTTYPE: {
+		const POINT2D *p = getPoint2d_cp(((const LWPOINT *)geom)->point, 0);
+		double pixel[2];
+		if (!rtpg_clip_world_to_pixel(grid, p->x, p->y, pixel))
+			elog(ERROR, "RASTER_clip: Could not transform point to raster coordinates");
+		if (pixel[0] >= 0 && pixel[0] < rt_raster_get_width(mask) && pixel[1] >= 0 &&
+		    pixel[1] < rt_raster_get_height(mask))
+		{
+			uint8_t *data = rt_band_get_data(rt_raster_get_band(mask, 0));
+			data[(size_t)pixel[1] * rt_raster_get_width(mask) + (size_t)pixel[0]] = 1;
+		}
+		break;
+	}
+	case LINETYPE:
+		rtpg_clip_burn_line(mask, ((const LWLINE *)geom)->points, grid);
+		break;
+	case POLYGONTYPE: {
+		const LWPOLY *poly = (const LWPOLY *)geom;
+		rtpg_clip_burn_polygon(mask, poly->rings, poly->nrings, grid);
+		break;
+	}
+	case TRIANGLETYPE:
+		rtpg_clip_burn_polygon(mask, &((const LWTRIANGLE *)geom)->points, 1, grid);
+		break;
+	default:
+		if (lwgeom_is_collection(geom) && geom->type != COMPOUNDTYPE && geom->type != CURVEPOLYTYPE)
+		{
+			const LWCOLLECTION *collection = (const LWCOLLECTION *)geom;
+			for (uint32_t i = 0; i < collection->ngeoms; i++)
+				rtpg_clip_burn_geometry(mask, collection->geoms[i], grid);
+		}
+		else if (lwgeom_type_arc(geom))
+		{
+			/* Match the stroking used by LWGEOM2GEOS. */
+			LWGEOM *linear = lwgeom_stroke(geom, 32);
+			if (!linear || linear->type == geom->type)
+				elog(ERROR, "RASTER_clip: Could not linearize input geometry");
+			rtpg_clip_burn_geometry(mask, linear, grid);
+			lwgeom_free(linear);
+		}
+		else
+			elog(ERROR, "RASTER_clip: Unsupported input geometry");
+	}
+}
+
+static rt_raster
+rtpg_clip_array_mask(ArrayType *array, rt_raster raster, int32_t srid, const double gt[6])
+{
+	ArrayIterator iterator = array_create_iterator(array, 0, NULL);
+	rtpg_clip_grid grid = {0};
+	rt_raster mask = NULL;
+	Datum element;
+	bool isnull;
+	bool empty = rt_raster_is_empty(raster) || rt_raster_get_num_bands(raster) == 0;
+
+	while (array_iterate(iterator, &element, &isnull))
+	{
+		GSERIALIZED *member;
+		if (isnull)
+			continue;
+
+		member = (GSERIALIZED *)PG_DETOAST_DATUM(element);
+		if (clamp_srid(gserialized_get_srid(member)) != srid)
+			elog(ERROR, "Geometry provided does not have the same SRID as the raster");
+
+		if (!empty && !gserialized_is_empty(member))
+		{
+			LWGEOM *geom;
+			if (!mask)
+			{
+				double left = gt[1] * gt[5], right = gt[2] * gt[4];
+				for (uint32_t i = 0; i < 6; i++)
+					if (!isfinite(gt[i]))
+						elog(ERROR, "RASTER_clip: The raster geotransform is not finite");
+				memcpy(grid.gt, gt, sizeof(grid.gt));
+				grid.det = left - right;
+				grid.det_error = rtpg_clip_transform_error(left, right);
+				mask = rt_raster_clone(raster, 0);
+				if (!mask || rt_raster_generate_new_band(mask, PT_8BUI, 0, true, 0, 0) < 0)
+					elog(ERROR, "RASTER_clip: Could not create mask");
+				/* Direct writes below bypass the band setter. */
+				rt_band_set_isnodata_flag(rt_raster_get_band(mask, 0), false);
+			}
+			geom = rtpg_clip_geom_2d(member);
+			rtpg_clip_burn_geometry(mask, geom, &grid);
+			lwgeom_free(geom);
+		}
+		if (PointerGetDatum(member) != element)
+			pfree(member);
+	}
+	array_free_iterator(iterator);
+	return mask ? mask : rt_raster_new(0, 0);
+}
+
+/* An empty mask takes the type minimum. Full coverage needs no marker. */
+static bool
+rtpg_clip_array_nodata(rt_band input, rt_band mask, double *nodata)
+{
+	const uint8_t *selected;
+	size_t count = (size_t)rt_band_get_width(input) * rt_band_get_height(input);
+
+	if (!mask)
+		return true;
+	selected = rt_band_get_data(mask);
+	if (!memchr(selected, 0, count))
+		return false;
+	if (!rt_band_find_masked_nodata(input, selected, nodata))
+		ereport(
+		    ERROR,
+		    (errcode(ERRCODE_DATA_EXCEPTION),
+		     errmsg("No unused NODATA value for clipped %s band", rt_pixtype_name(rt_band_get_pixtype(input))),
+		     errhint("Pass an explicit NODATA value to allow that value to mask data pixels.")));
+	return true;
+}
+
+/* Array masks, input and output use the same grid and pixel type. Copy
+ * stored samples directly so infinities and NaN payloads survive the clip. */
+static void
+rtpg_clip_array_copy(rt_band input, rt_band output, rt_band mask)
+{
+	const uint8_t *selected = rt_band_get_data(mask);
+	const uint8_t *src = NULL;
+	uint8_t *dst = rt_band_get_data(output);
+	int pixel_size = rt_pixtype_size_for(__func__, rt_band_get_pixtype(input));
+	uint16_t width = rt_band_get_width(input);
+	uint16_t height = rt_band_get_height(input);
+	bool all_nodata = rt_band_get_isnodata_flag(output);
+	bool input_has_nodata = rt_band_get_hasnodata_flag(input);
+
+	if (pixel_size < 1 || !selected || !dst)
+		elog(ERROR, "RASTER_clip: Invalid mask or output band");
+
+	for (uint32_t y = 0; y < height; y++)
+	{
+		CHECK_FOR_INTERRUPTS();
+		for (uint32_t x = 0; x < width; x++)
+		{
+			size_t pixel = (size_t)y * width + x;
+			size_t offset = pixel * (size_t)pixel_size;
+
+			if (!selected[pixel])
+				continue;
+
+			/* A disjoint mask must not open an out-of-database band. */
+			if (!src)
+			{
+				src = rt_band_get_data(input);
+				if (!src)
+					elog(ERROR, "RASTER_clip: Could not get input band data");
+			}
+			if (input_has_nodata || all_nodata)
+			{
+				double value;
+				bool missing = false;
+				if (!rt_band_get_pixel(input, x, y, &value, &missing))
+					elog(ERROR, "RASTER_clip: Could not get pixel value");
+				if (missing)
+					continue;
+				if (all_nodata && !rt_band_clamped_value_is_nodata(output, value))
+				{
+					all_nodata = false;
+					rt_band_set_isnodata_flag(output, false);
+				}
+			}
+			memcpy(dst + offset, src + offset, (size_t)pixel_size);
+		}
+	}
+}
+
+static Datum
+raster_clip(PG_FUNCTION_ARGS, bool geom_array)
+{
+	const int geom_arg = geom_array ? 1 : 2;
 	rt_pgraster *pgraster = NULL;
 	LWGEOM *rastgeom = NULL;
 	double gt[6] = {0};
@@ -3525,7 +4459,7 @@ RASTER_clip(PG_FUNCTION_ARGS)
 	rt_band mask_band = NULL;
 	rt_band output_band = NULL;
 	double value;
-	int isnodata;
+	bool isnodata;
 	/** Used to send to GDAL if ALL_TOUCHED rasterization is requested **/
 	char **options = NULL;
 	/** How many options we have currently.  Right now we'll have at most 1, but that could change in future **/
@@ -3534,7 +4468,7 @@ RASTER_clip(PG_FUNCTION_ARGS)
 	POSTGIS_RT_DEBUG(3, "Starting...");
 
 	/* raster or geometry is NULL, return NULL */
-	if (PG_ARGISNULL(0) || PG_ARGISNULL(2))
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(geom_arg))
 		PG_RETURN_NULL();
 
 	/* init arg */
@@ -3559,7 +4493,7 @@ RASTER_clip(PG_FUNCTION_ARGS)
 	}
 
 	/* raster is empty, return empty raster */
-	if (rt_raster_is_empty(arg->raster) || rt_raster_get_num_bands(arg->raster) == 0)
+	if (!geom_array && (rt_raster_is_empty(arg->raster) || rt_raster_get_num_bands(arg->raster) == 0))
 	{
 		elog(NOTICE, "Input raster is empty or has no bands. Returning empty raster");
 
@@ -3586,56 +4520,64 @@ RASTER_clip(PG_FUNCTION_ARGS)
 	rt_raster_get_geotransform_matrix(arg->raster, gt);
 	srid = clamp_srid(rt_raster_get_srid(arg->raster));
 
-	/* geometry (2) */
-	gser = PG_GETARG_GSERIALIZED_P(2);
-	geom = lwgeom_from_gserialized(gser);
-
-	/* Get a 2D version of the geometry if necessary */
-	if (lwgeom_ndims(geom) > 2)
+	if (geom_array)
 	{
-		LWGEOM *geom2d = lwgeom_force_2d(geom);
-		lwgeom_free(geom);
-		geom = geom2d;
+		array = PG_GETARG_ARRAYTYPE_P(geom_arg);
+		arg->mask = rtpg_clip_array_mask(array, arg->raster, srid, gt);
+		PG_FREE_IF_COPY(array, geom_arg);
+
+		/* Validate members first, then preserve the grid when there are no samples. */
+		if (rt_raster_is_empty(arg->raster) || rt_raster_get_num_bands(arg->raster) == 0)
+		{
+			rtpg_clip_arg_destroy(arg);
+			PG_FREE_IF_COPY(pgraster, 0);
+			PG_RETURN_DATUM(PG_GETARG_DATUM(0));
+		}
+	}
+	else
+	{
+		gser = PG_GETARG_GSERIALIZED_P(geom_arg);
+		if (srid != clamp_srid(gserialized_get_srid(gser)))
+		{
+			elog(NOTICE, "Geometry provided does not have the same SRID as the raster. Returning NULL");
+
+			rtpg_clip_arg_destroy(arg);
+			PG_FREE_IF_COPY(pgraster, 0);
+			PG_FREE_IF_COPY(gser, 2);
+			PG_RETURN_NULL();
+		}
+		geom = rtpg_clip_geom_2d(gser);
 	}
 
-	/* check that SRIDs match */
-	if (srid != clamp_srid(gserialized_get_srid(gser)))
+	if (!geom_array)
 	{
-		elog(NOTICE, "Geometry provided does not have the same SRID as the raster. Returning NULL");
+		if (!PG_ARGISNULL(4) && !PG_GETARG_BOOL(4))
+			arg->extenttype = ET_FIRST;
 
-		rtpg_clip_arg_destroy(arg);
-		PG_FREE_IF_COPY(pgraster, 0);
+		/* get intersection geometry of input raster and input geometry */
+		if (!rt_raster_get_convex_hull(arg->raster, &rastgeom))
+		{
+			rtpg_clip_arg_destroy(arg);
+			PG_FREE_IF_COPY(pgraster, 0);
+			lwgeom_free(geom);
+			PG_FREE_IF_COPY(gser, 2);
+
+			elog(ERROR, "RASTER_clip: Could not get convex hull of raster");
+			PG_RETURN_NULL();
+		}
+
+		/* Deserialized point arrays may still reference the detoasted inputs. */
+		tmpgeom = lwgeom_intersection(rastgeom, geom);
+		lwgeom_free(rastgeom);
 		lwgeom_free(geom);
 		PG_FREE_IF_COPY(gser, 2);
-
-		PG_RETURN_NULL();
+		geom = tmpgeom;
+		if (!geom)
+			elog(ERROR, "RASTER_clip: Could not compute intersection of raster and geometry");
 	}
 
-	/* crop (4) */
-	if (!PG_ARGISNULL(4) && !PG_GETARG_BOOL(4))
-		arg->extenttype = ET_FIRST;
-
-	/* get intersection geometry of input raster and input geometry */
-	if (rt_raster_get_convex_hull(arg->raster, &rastgeom) != ES_NONE)
-	{
-
-		rtpg_clip_arg_destroy(arg);
-		PG_FREE_IF_COPY(pgraster, 0);
-		lwgeom_free(geom);
-		PG_FREE_IF_COPY(gser, 2);
-
-		elog(ERROR, "RASTER_clip: Could not get convex hull of raster");
-		PG_RETURN_NULL();
-	}
-
-	tmpgeom = lwgeom_intersection(rastgeom, geom);
-	lwgeom_free(rastgeom);
-	lwgeom_free(geom);
-	PG_FREE_IF_COPY(gser, 2);
-	geom = tmpgeom;
-
-	/* intersection is empty AND extent type is INTERSECTION, return empty */
-	if (lwgeom_is_empty(geom) && arg->extenttype == ET_INTERSECTION)
+	/* A cropped scalar clip with no intersection returns an empty raster. */
+	if (!geom_array && lwgeom_is_empty(geom) && arg->extenttype == ET_INTERSECTION)
 	{
 		elog(NOTICE, "The input raster and input geometry do not intersect. Returning empty raster");
 
@@ -3660,7 +4602,7 @@ RASTER_clip(PG_FUNCTION_ARGS)
 	}
 
 	/* nband (1) */
-	if (!PG_ARGISNULL(1))
+	if (!geom_array && !PG_ARGISNULL(1))
 	{
 		uint32_t band_count = 0;
 
@@ -3771,8 +4713,21 @@ RASTER_clip(PG_FUNCTION_ARGS)
 		}
 	}
 
-	/* nodataval (3) */
-	if (!PG_ARGISNULL(3))
+	/* Apply scalar nodata to every band in the array overload. */
+	if (geom_array)
+	{
+		if (!PG_ARGISNULL(2))
+		{
+			double nodata = PG_GETARG_FLOAT8(2);
+			uint32_t band_count = (uint32_t)arg->numbands;
+			for (uint32_t i = 0; i < band_count; i++)
+			{
+				arg->band[i].hasnodata = 1;
+				arg->band[i].nodataval = nodata;
+			}
+		}
+	}
+	else if (!PG_ARGISNULL(3))
 	{
 		array = PG_GETARG_ARRAYTYPE_P(3);
 		etype = ARR_ELEMTYPE(array);
@@ -3818,53 +4773,53 @@ RASTER_clip(PG_FUNCTION_ARGS)
 		}
 	}
 
-	/* get wkb of geometry */
-	POSTGIS_RT_DEBUG(3, "getting wkb of geometry");
-	wkb = lwgeom_to_wkb_varlena(geom, WKB_SFSQL);
-	lwgeom_free(geom);
-
-	/* we want to mark all pixels that are inside or touching the geometry - touched (5) */
-	if (!PG_ARGISNULL(5) && PG_GETARG_BOOL(5) == TRUE)
+	if (!geom_array)
 	{
-		options_len = options_len + 1;
-		options = (char **)palloc(sizeof(char *) * options_len);
-		options[options_len - 1] = palloc(sizeof(char) * (strlen("ALL_TOUCHED=TRUE") + 1));
-		strcpy(options[options_len - 1], "ALL_TOUCHED=TRUE");
+		wkb = lwgeom_to_wkb_varlena(geom, WKB_SFSQL);
+		lwgeom_free(geom);
+
+		/* we want to mark all pixels that are inside or touching the geometry - touched (5) */
+		if (!PG_ARGISNULL(5) && PG_GETARG_BOOL(5) == TRUE)
+		{
+			options_len = options_len + 1;
+			options = (char **)palloc(sizeof(char *) * options_len);
+			options[options_len - 1] = palloc(sizeof(char) * (strlen("ALL_TOUCHED=TRUE") + 1));
+			strcpy(options[options_len - 1], "ALL_TOUCHED=TRUE");
+		}
+
+		if (options_len)
+		{
+			options_len++;
+			options = (char **)repalloc(options, sizeof(char *) * options_len);
+			options[options_len - 1] = NULL;
+		}
+
+		/* rasterize geometry */
+		arg->mask = rt_raster_gdal_rasterize((unsigned char *)wkb->data,
+						     LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+						     NULL,
+						     0,
+						     NULL,
+						     NULL,
+						     NULL,
+						     NULL,
+						     NULL,
+						     NULL,
+						     NULL,
+						     &(gt[1]),
+						     &(gt[5]),
+						     NULL,
+						     NULL,
+						     &(gt[0]),
+						     &(gt[3]),
+						     &(gt[2]),
+						     &(gt[4]),
+						     options);
+
+		if (options_len)
+			pfree(options);
+		pfree(wkb);
 	}
-
-	if (options_len)
-	{
-		options_len++;
-		options = (char **)repalloc(options, sizeof(char *) * options_len);
-		options[options_len - 1] = NULL;
-	}
-
-	/* rasterize geometry */
-	arg->mask = rt_raster_gdal_rasterize((unsigned char *)wkb->data,
-					     LWSIZE_GET(wkb->size) - LWVARHDRSZ,
-					     NULL,
-					     0,
-					     NULL,
-					     NULL,
-					     NULL,
-					     NULL,
-					     NULL,
-					     NULL,
-					     NULL,
-					     &(gt[1]),
-					     &(gt[5]),
-					     NULL,
-					     NULL,
-					     &(gt[0]),
-					     &(gt[3]),
-					     &(gt[2]),
-					     &(gt[4]),
-					     options);
-
-	pfree(wkb);
-
-	if (options_len)
-		pfree(options);
 
 	if (arg->mask == NULL)
 	{
@@ -3874,13 +4829,25 @@ RASTER_clip(PG_FUNCTION_ARGS)
 		PG_RETURN_NULL();
 	}
 
-	/* set SRID */
-	rt_raster_set_srid(arg->mask, srid);
+	if (geom_array)
+	{
+		/* The array mask was built on the input grid. Both offsets are zero.
+		 * Recomputing them through an inverse transform can round the origin
+		 * to an adjacent cell, even when the two transforms are identical. */
+		rtn = rt_raster_clone(arg->raster, 0);
+	}
+	else
+	{
+		/* Set SRID and preserve alignment when the scalar mask is empty. */
+		rt_raster_set_srid(arg->mask, srid);
+		if (rt_raster_is_empty(arg->mask))
+			rt_raster_set_geotransform_matrix(arg->mask, gt);
 
-	mask_width = rt_raster_get_width(arg->mask);
-	mask_height = rt_raster_get_height(arg->mask);
+		if (!rt_raster_from_two_rasters(arg->raster, arg->mask, arg->extenttype, &rtn, offset))
+			rtn = NULL;
+	}
 
-	if (rt_raster_from_two_rasters(arg->raster, arg->mask, arg->extenttype, &rtn, offset) != ES_NONE)
+	if (!rtn)
 	{
 		rtpg_clip_arg_destroy(arg);
 		PG_FREE_IF_COPY(pgraster, 0);
@@ -3890,7 +4857,8 @@ RASTER_clip(PG_FUNCTION_ARGS)
 
 	width = rt_raster_get_width(rtn);
 	height = rt_raster_get_height(rtn);
-
+	mask_width = rt_raster_get_width(arg->mask);
+	mask_height = rt_raster_get_height(arg->mask);
 	mask_band = rt_raster_get_band(arg->mask, 0);
 
 	for (uint32_t i = 0; i < (uint32_t)arg->numbands; i++)
@@ -3919,11 +4887,14 @@ RASTER_clip(PG_FUNCTION_ARGS)
 		}
 		else
 		{
-			hasnodata = 0;
 			nodataval = rt_band_get_min_value(input_band);
+			hasnodata = geom_array && rtpg_clip_array_nodata(input_band, mask_band, &nodataval);
 		}
 
-		rt_raster_generate_new_band(rtn, pixtype, nodataval, hasnodata, nodataval, (int)i);
+		if (geom_array && hasnodata)
+			rt_raster_generate_nodata_band(rtn, pixtype, nodataval, (int)i);
+		else
+			rt_raster_generate_new_band(rtn, pixtype, nodataval, hasnodata, nodataval, (int)i);
 
 		if (rt_band_get_isnodata_flag(input_band))
 		{
@@ -3948,6 +4919,12 @@ RASTER_clip(PG_FUNCTION_ARGS)
 			continue;
 		}
 
+		if (geom_array)
+		{
+			rtpg_clip_array_copy(input_band, output_band, mask_band);
+			continue;
+		}
+
 		for (int y = 0; y < height; y++)
 		{
 			for (int x = 0; x < width; x++)
@@ -3962,7 +4939,7 @@ RASTER_clip(PG_FUNCTION_ARGS)
 					continue;
 				}
 
-				if (rt_band_get_pixel(mask_band, mask_x, mask_y, &value, &isnodata) != ES_NONE)
+				if (!rt_band_get_pixel(mask_band, mask_x, mask_y, &value, &isnodata))
 				{
 					rtpg_clip_arg_destroy(arg);
 					PG_FREE_IF_COPY(pgraster, 0);
@@ -3975,7 +4952,7 @@ RASTER_clip(PG_FUNCTION_ARGS)
 					continue;
 				}
 
-				if (rt_band_get_pixel(input_band, input_x, input_y, &value, &isnodata) != ES_NONE)
+				if (!rt_band_get_pixel(input_band, input_x, input_y, &value, &isnodata))
 				{
 					rtpg_clip_arg_destroy(arg);
 					PG_FREE_IF_COPY(pgraster, 0);
@@ -4007,6 +4984,16 @@ RASTER_clip(PG_FUNCTION_ARGS)
 	SET_VARSIZE(pgrtn, pgrtn->size);
 	PG_RETURN_POINTER(pgrtn);
 }
+
+PG_FUNCTION_INFO_V1(RASTER_clip);
+Datum
+RASTER_clip(PG_FUNCTION_ARGS)
+{ return raster_clip(fcinfo, false); }
+
+PG_FUNCTION_INFO_V1(RASTER_clip_geom_array);
+Datum
+RASTER_clip_geom_array(PG_FUNCTION_ARGS)
+{ return raster_clip(fcinfo, true); }
 
 /**
  * Reclassify the specified bands of the raster
@@ -5127,7 +6114,7 @@ RASTER_colorMap(PG_FUNCTION_ARGS)
 						}
 						else
 						{
-							arg->colormap->entry[arg->colormap->nentry].isnodata = 1;
+							arg->colormap->entry[arg->colormap->nentry].isnodata = true;
 							/* no need to set value as value comes from band's NODATA */
 							arg->colormap->entry[arg->colormap->nentry].value = 0;
 						}
@@ -5321,7 +6308,7 @@ RASTER_mapAlgebraExpr(PG_FUNCTION_ARGS)
 	char *newexpr = NULL;
 	char *initexpr = NULL;
 	char *expression = NULL;
-	int hasnodataval = 0;
+	bool hasnodataval = false;
 	double nodataval = 0.;
 	rt_pixtype newpixeltype;
 	int skipcomputation = 0;
@@ -5561,14 +6548,14 @@ RASTER_mapAlgebraExpr(PG_FUNCTION_ARGS)
 	 **/
 	if (!PG_ARGISNULL(4))
 	{
-		hasnodataval = 1;
+		hasnodataval = true;
 		nodataval = PG_GETARG_FLOAT8(4);
 		newinitialvalue = nodataval;
 
 		POSTGIS_RT_DEBUGF(3, "RASTER_mapAlgebraExpr: new initial value = %f", newinitialvalue);
 	}
 	else
-		hasnodataval = 0;
+		hasnodataval = false;
 
 	/**
 	 * Optimization: If the raster is only filled with nodata values return
@@ -5876,17 +6863,17 @@ RASTER_mapAlgebraExpr(PG_FUNCTION_ARGS)
 	{
 		for (y = 0; y < height; y++)
 		{
-			ret = rt_band_get_pixel(band, x, y, &r, NULL);
+			bool success = rt_band_get_pixel(band, x, y, &r, NULL);
 
 			/**
 			 * We compute a value only for the withdata value pixel since the
 			 * nodata value has already been set by the first optimization
 			 **/
-			if (ret == ES_NONE && FLT_NEQ(r, newnodatavalue))
+			if (success && FLT_NEQ(r, newnodatavalue))
 			{
 				if (skipcomputation == 0)
 				{
-					if (initexpr != NULL)
+					if (initexpr)
 					{
 						/* Reset the null arg flags. */
 						memset(nulls, 'n', argcount);
@@ -6039,7 +7026,6 @@ RASTER_mapAlgebraFct(PG_FUNCTION_ARGS)
 	double newinitialvalue = 0.0;
 	double newval = 0.0;
 	rt_pixtype newpixeltype;
-	int ret = -1;
 	Oid oid;
 	FmgrInfo cbinfo;
 	LOCAL_FCINFO(cbdata, 3);
@@ -6400,13 +7386,13 @@ RASTER_mapAlgebraFct(PG_FUNCTION_ARGS)
 	{
 		for (y = 0; y < height; y++)
 		{
-			ret = rt_band_get_pixel(band, x, y, &r, NULL);
+			bool success = rt_band_get_pixel(band, x, y, &r, NULL);
 
 			/**
 			 * We compute a value only for the withdata value pixel since the
 			 * nodata value has already been set by the first optimization
 			 **/
-			if (ret == ES_NONE)
+			if (success)
 			{
 				if (FLT_EQ(r, newnodatavalue))
 				{
@@ -6501,7 +7487,6 @@ RASTER_mapAlgebraFctNgb(PG_FUNCTION_ARGS)
 	double newinitialvalue = 0.0;
 	double newval = 0.0;
 	rt_pixtype newpixeltype;
-	int ret = -1;
 	Oid oid;
 	FmgrInfo cbinfo;
 	LOCAL_FCINFO(cbdata, 3);
@@ -6971,7 +7956,7 @@ RASTER_mapAlgebraFctNgb(PG_FUNCTION_ARGS)
 
 	/* Allocate room for the neighborhood. */
 	neighborData = (Datum *)palloc(sizeof(Datum) * winwidth * winheight);
-	neighborNulls = (bool *)palloc(sizeof(bool) * winwidth * winheight);
+	neighborNulls = (bool *)palloc(sizeof(*neighborNulls) * winwidth * winheight);
 
 	/* The dimensions of the neighborhood array, for creating a multi-dimensional array. */
 	neighborDims[0] = winwidth;
@@ -6995,8 +7980,8 @@ RASTER_mapAlgebraFctNgb(PG_FUNCTION_ARGS)
 			pixelreplace = false;
 			if (valuereplace)
 			{
-				ret = rt_band_get_pixel(band, x, y, &rpix, NULL);
-				if (ret == ES_NONE && FLT_NEQ(rpix, newnodatavalue))
+				bool success = rt_band_get_pixel(band, x, y, &rpix, NULL);
+				if (success && FLT_NEQ(rpix, newnodatavalue))
 				{
 					pixelreplace = true;
 				}
@@ -7005,8 +7990,8 @@ RASTER_mapAlgebraFctNgb(PG_FUNCTION_ARGS)
 			{
 				for (v = y - ngbheight; v <= y + ngbheight; v++)
 				{
-					ret = rt_band_get_pixel(band, u, v, &r, NULL);
-					if (ret == ES_NONE)
+					bool success = rt_band_get_pixel(band, u, v, &r, NULL);
+					if (success)
 					{
 						if (FLT_NEQ(r, newnodatavalue))
 						{
@@ -7190,9 +8175,9 @@ RASTER_mapAlgebra2(PG_FUNCTION_ARGS)
 	bool isnull = FALSE;
 	int hasargval[3] = {0};
 	double argval[3] = {0.};
-	int hasnodatanodataval = 0;
+	bool hasnodatanodataval = false;
 	double nodatanodataval = 0;
-	int isnodata = 0;
+	bool isnodata = false;
 
 	Oid ufc_noid = InvalidOid;
 	FmgrInfo ufl_info;
@@ -7208,8 +8193,9 @@ RASTER_mapAlgebra2(PG_FUNCTION_ARGS)
 	uint32_t y = 0;
 	int _x = 0;
 	int _y = 0;
-	int err;
-	int aligned = 0;
+	int spi_result;
+	int function_signature_error = 0;
+	bool success = false;
 	int len = 0;
 
 	POSTGIS_RT_DEBUG(3, "Starting RASTER_mapAlgebra2");
@@ -7369,19 +8355,7 @@ RASTER_mapAlgebra2(PG_FUNCTION_ARGS)
 	*/
 
 	/* same alignment */
-	if (rt_raster_same_alignment(_rast[0], _rast[1], &aligned, NULL) != ES_NONE)
-	{
-		for (k = 0; k < set_count; k++)
-		{
-			if (_rast[k] != NULL)
-				rt_raster_destroy(_rast[k]);
-			if (pgrastpos[k] != -1)
-				PG_FREE_IF_COPY(pgrast[k], pgrastpos[k]);
-		}
-		elog(ERROR, "RASTER_mapAlgebra2: Could not test for alignment on the two rasters");
-		PG_RETURN_NULL();
-	}
-	if (!aligned)
+	if (!rt_raster_same_alignment(_rast[0], _rast[1], NULL))
 	{
 		elog(NOTICE, "The two rasters provided do not have the same alignment.  Returning NULL");
 		for (k = 0; k < set_count; k++)
@@ -7423,8 +8397,8 @@ RASTER_mapAlgebra2(PG_FUNCTION_ARGS)
 	POSTGIS_RT_DEBUGF(3, "extenttype: %d %s", extenttype, extenttypename);
 
 	/* computed raster from extent type */
-	err = rt_raster_from_two_rasters(_rast[0], _rast[1], extenttype, &raster, _offset);
-	if (err != ES_NONE)
+	success = rt_raster_from_two_rasters(_rast[0], _rast[1], extenttype, &raster, _offset);
+	if (!success)
 	{
 		for (k = 0; k < set_count; k++)
 		{
@@ -7872,8 +8846,8 @@ RASTER_mapAlgebra2(PG_FUNCTION_ARGS)
 				/* no args, just execute query */
 				else
 				{
-					err = SPI_execute(sql, TRUE, 0);
-					if (err != SPI_OK_SELECT || SPI_tuptable == NULL || SPI_processed != 1)
+					spi_result = SPI_execute(sql, TRUE, 0);
+					if (spi_result != SPI_OK_SELECT || !SPI_tuptable || SPI_processed != 1)
 					{
 
 						pfree(sql);
@@ -7947,11 +8921,11 @@ RASTER_mapAlgebra2(PG_FUNCTION_ARGS)
 		/* nodatanodataval */
 		if (!PG_ARGISNULL(9))
 		{
-			hasnodatanodataval = 1;
+			hasnodatanodataval = true;
 			nodatanodataval = PG_GETARG_FLOAT8(9);
 		}
 		else
-			hasnodatanodataval = 0;
+			hasnodatanodataval = false;
 		break;
 	}
 	case REGPROCEDUREOID: {
@@ -7966,15 +8940,15 @@ RASTER_mapAlgebra2(PG_FUNCTION_ARGS)
 			fmgr_info(ufc_noid, &ufl_info);
 
 			/* function cannot return set */
-			err = 0;
+			function_signature_error = 0;
 			if (ufl_info.fn_retset)
 			{
-				err = 1;
+				function_signature_error = 1;
 			}
 			/* function should have correct # of args */
 			else if (ufl_info.fn_nargs < 3 || ufl_info.fn_nargs > 4)
 			{
-				err = 2;
+				function_signature_error = 2;
 			}
 
 			/*
@@ -7982,7 +8956,7 @@ RASTER_mapAlgebra2(PG_FUNCTION_ARGS)
 					should be able to use get_fn_expr_argtype() of fmgr.c
 			*/
 
-			if (err > 0)
+			if (function_signature_error > 0)
 			{
 				for (k = 0; k < set_count; k++)
 				{
@@ -7993,7 +8967,7 @@ RASTER_mapAlgebra2(PG_FUNCTION_ARGS)
 				}
 				rt_raster_destroy(raster);
 
-				if (err > 1)
+				if (function_signature_error > 1)
 					elog(
 					    ERROR,
 					    "RASTER_mapAlgebra2: Function provided must have three or four input parameters");
@@ -8095,8 +9069,7 @@ RASTER_mapAlgebra2(PG_FUNCTION_ARGS)
 					else if (!_isempty[i] && (_x >= 0 && _x < _dim[i][0]) &&
 						 (_y >= 0 && _y < _dim[i][1]))
 					{
-						err = rt_band_get_pixel(_band[i], _x, _y, &(_pixel[i]), &isnodata);
-						if (err != ES_NONE)
+						if (!rt_band_get_pixel(_band[i], _x, _y, &(_pixel[i]), &isnodata))
 						{
 
 							if (calltype == TEXTOID)
@@ -8224,8 +9197,8 @@ RASTER_mapAlgebra2(PG_FUNCTION_ARGS)
 						}
 
 						/* run prepared plan */
-						err = SPI_execute_plan(spi_plan[i], values, nulls, TRUE, 1);
-						if (err != SPI_OK_SELECT || SPI_tuptable == NULL || SPI_processed != 1)
+						spi_result = SPI_execute_plan(spi_plan[i], values, nulls, TRUE, 1);
+						if (spi_result != SPI_OK_SELECT || !SPI_tuptable || SPI_processed != 1)
 						{
 
 							for (k = 0; k < spi_count; k++)

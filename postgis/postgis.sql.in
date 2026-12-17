@@ -4553,6 +4553,13 @@ CREATE OR REPLACE FUNCTION ST_LineLocatePoint(geom1 geometry, geom2 geometry)
 	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
 	_COST_MEDIUM;
 
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_3DAddMeasure(geometry, float8, float8)
+	RETURNS geometry
+	AS 'MODULE_PATHNAME', 'ST_3DAddMeasure'
+	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
+	_COST_MEDIUM;
+
 -- Availability: 1.5.0
 CREATE OR REPLACE FUNCTION ST_AddMeasure(geometry, float8, float8)
 	RETURNS geometry
@@ -5029,6 +5036,19 @@ CREATE OR REPLACE FUNCTION ST_DelaunayTriangles(g1 geometry, tolerance float8 DE
 	_COST_HIGH;
 
 --------------------------------------------------------------------------------
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_Contour(
+	geom geometry,
+	level_interval float8 DEFAULT 100.0,
+	level_base float8 DEFAULT 0.0,
+	fixed_levels float8[] DEFAULT ARRAY[]::float8[],
+	polygonize boolean DEFAULT false)
+	RETURNS TABLE(geom geometry, id integer, value float8)
+	AS 'MODULE_PATHNAME', 'ST_Contour'
+	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
+	_COST_HIGH;
+
+--------------------------------------------------------------------------------
 -- ST_TriangulatePolygon
 --------------------------------------------------------------------------------
 
@@ -5080,6 +5100,13 @@ CREATE OR REPLACE FUNCTION ST_VoronoiPolygons(g1 geometry, tolerance float8 DEFA
 	   RETURNS geometry
 	   AS $$ SELECT @extschema@._ST_Voronoi(g1, extend_to, tolerance, true) $$
 	   LANGUAGE 'sql' IMMUTABLE PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_VoronoiCell(geom geometry, extend_to geometry DEFAULT NULL)
+	RETURNS geometry
+	AS 'MODULE_PATHNAME', 'ST_VoronoiCell'
+	LANGUAGE 'c' IMMUTABLE WINDOW PARALLEL SAFE
+	_COST_HIGH;
 
 CREATE OR REPLACE FUNCTION ST_VoronoiLines(g1 geometry, tolerance float8 DEFAULT 0.0, extend_to geometry DEFAULT NULL)
 	   RETURNS geometry
@@ -6530,9 +6557,12 @@ CREATE OR REPLACE FUNCTION ST_Dimension(geometry)
 	_COST_LOW;
 
 -- PostGIS equivalent function: ExteriorRing(geometry)
+-- Changed: 3.8.0 Accepts MultiPolygon inputs.
+-- Bind a distinct C symbol so a pre-upgrade backend cannot silently
+-- use the old behavior for the upgraded SQL definition.
 CREATE OR REPLACE FUNCTION ST_ExteriorRing(geometry)
 	RETURNS geometry
-	AS 'MODULE_PATHNAME','LWGEOM_exteriorring_polygon'
+	AS 'MODULE_PATHNAME','LWGEOM_exteriorring_multi'
 	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
 	_COST_LOW;
 

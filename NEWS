@@ -81,6 +81,10 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
  - #2894, GT-1383, [raster] Add ST_KernelDensity for weighted points
           (reported by jpk; fixed by Darafei Praliaskouski)
+ - #3377, GT-1223, GH-1067, Add ST_Simplify support for geography and fix
+          ST_Distance, ST_DWithin, ST_Intersects, ST_ClosestPoint, and
+          ST_ShortestLine underestimation beyond short geography segments
+          (reported by Mike Taves; fixed by Darafei Praliaskouski)
  - #1577, GT-1379, [loader] Read single-layer ZIP archives with shp2pgsql
           by default in raster builds (reported by Sandro Santilli;
           fixed by Darafei Praliaskouski)
@@ -106,6 +110,8 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (reported by James Chamberlain; fixed by Darafei Praliaskouski)
  - #2564, GT-1218, GH-1076, Parse coordinate text with ST_FromLatLonText
           (reported by Andrew W. Hill; fixed by Darafei Praliaskouski)
+ - #3173, GT-1279, GH-935, ST_3DAddMeasure uses 3D length to assign measures.
+          (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
  - GT-1226, GH-1066, #926, Select geometry members, holes, or points by
           index array, or points by range. Cast untyped indexes to integer
           or integer[] (reported by Regina Obe; fixed by Darafei Praliaskouski)
@@ -142,10 +148,17 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (Darafei Praliaskouski)
  - #5314, GT-382, [topology] Add ST_Extent aggregate for TopoGeometry
           (Darafei Praliaskouski)
+ - #2689, GT-716, Rewrite legacy.sql and legacy_minimal.sql aliases as SQL
+          wrappers calling _postgis_deprecate, preserve same-signature user
+          functions, and preserve views using MemGeomUnion and legacy exports
+          during extension upgrades (reported by Sandro Santilli; fixed by
+          Darafei Praliaskouski)
+ - #4392, GT-1366, ST_VoronoiCell returns the cell for each point in a partition
+          (GEOS 3.12+) (Darafei Praliaskouski)
  - #5932, #5933, GT-430, [topology] Add a TopoElementArray constructor and
           accept single TopoElement inputs in CreateTopoGeom
           (Darafei Praliaskouski)
- - GT-1420, GT-121, [topology] Add GetFaceMaximalOuterRing
+ - GT-1420, GT-121, [topology] Add GetFaceExteriorRing
           (Sandro Santilli, Darafei Praliaskouski)
  - #5274, GT-414, [topology] Add GetNodeEdgesWithAzimuth for edge azimuths
           (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
@@ -171,6 +184,9 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (reported by Nathaniel Clay; fixed by Darafei Praliaskouski)
  - #4363, GH-1070, [sfcgal] Add CG_IsValid, CG_IsValidDetail, and SFCGAL 2.3+
           CG_IsSimple and CG_IsSimpleDetail predicates (Darafei Praliaskouski)
+ - #4009, GT-1241, GH-1032, [raster] ST_Clip accepts an array of geometries
+          and preserves the input extent (reported by Bborie Park;
+          fixed by Darafei Praliaskouski)
  - #1662, GT-1236, GH-1078, [raster] ST_RasterExtent bounds aligned tiles
           (reported by Pierre Racine; fixed by Darafei Praliaskouski)
  - #1224, GT-408, [topology] Add SQL/MM ST_ValidateTopoGeo entrypoint
@@ -180,6 +196,9 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
  - #4942, GT-387, [topology] Add RecomputeEdgeLinking repair function
           (Darafei Praliaskouski)
+ - #4400, GT-1362, Add ST_Contour(geometry, ...) to generate contour lines
+          or polygonized elevation bands from a TIN, matching the raster
+          ST_Contour overload (Darafei Praliaskouski)
  - #1291, GT-1219, Build circular strings and compound curves directly
           (requested by Evgeny Morozov; implemented by Darafei Praliaskouski)
  - #1844, GT-383, [topology] Add DropOrphanedTopoGeometries cleanup helper
@@ -193,6 +212,9 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           Darafei Praliaskouski)
  - #2519, GT-390, [topology] Add GetRelatedTopoGeom function
           (Darafei Praliaskouski)
+ - #2474, GT-1213, GH-1083, [raster] Union pairs or arrays of rasters,
+          preserve valid pixels and avoid clipping sums, means and ranges
+          (reported by Regina Obe; fixed by Darafei Praliaskouski)
  - #2843, #5295, GT-1347, [raster] Reproject files before tiling with
           raster2pgsql --warp and optionally align their pixel grids
           (reported by Sandro Santilli, Regina Obe; fixed by
@@ -214,6 +236,11 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (reported by Christopher DeMars; fixed by Darafei Praliaskouski)
  - #1267, Add ST_ResampleToGrid to match an exact raster grid
           (reported by serveralex, Bryce L. Nordgren; fixed by
+          Darafei Praliaskouski)
+ - #1048, #2566, GT-1344, Add ST_ValueCountAgg, ST_HistogramAgg and
+          ST_QuantileAgg for selected tiles, with optional histogram bin edges
+          and quantile probabilities
+          (reported by Pierre Racine, Bborie Park; fixed by
           Darafei Praliaskouski)
 
 * Performance *
@@ -251,7 +278,10 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           once instead of once per tile (requested by Regina Obe;
           implemented by Darafei Praliaskouski)
  - #4688, GT-1041, GH-991, Speed up ST_Intersection of a rectangle with points
-          and lines it covers (requested by Paul Ramsey;
+          and lines it covers (requested by postgispaul;
+          implemented by Darafei Praliaskouski)
+ - #4688, GT-1352, Speed up ST_Intersection for XY single-ring polygons
+          strictly inside a rectangle (GEOS 3.15+) (requested by postgispaul;
           implemented by Darafei Praliaskouski)
  - #6162, GT-957, GH-1199, Cache repeated envelopes and box2d casts in
           ST_TileEnvelope and ST_MakeEnvelope queries (108.5 ms to 72.1 ms on a
@@ -290,6 +320,14 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Enhancements *
 
+ - GT-1449, ST_ExteriorRing returns MultiPolygon shells as a MultiLineString;
+          topology.GetFaceExteriorRing returns all outer rings for a corrupt
+          multi-polygon face. After upgrading, reconnect and REINDEX affected
+          expression and partial indexes. Recompute affected stored results,
+          reconcile and revalidate affected constraints, and reroute affected
+          rows through the parent with partition pruning disabled if partition
+          keys use ST_ExteriorRing. Refresh affected materialized views last,
+          in dependency order. (Darafei Praliaskouski)
  - #4934, GT-1355, [topology] Emit a deprecation notice when calling AddEdge
           (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
  - #2144, GT-1350, [topology] Allow toTopoGeom to reuse existing primitives
@@ -341,6 +379,9 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           application examples to the manual (Darafei Praliaskouski)
  - #5914, GT-718, [raster] Keep ST_Resample responsive to interrupts
           (Darafei Praliaskouski)
+ - #2113, GT-1242, GH-999, [raster] Choose raster2pgsql overview resampling
+          (reported by Davor Racic, Bborie Park / UC Davis Center for
+          Vectorborne Diseases; fixed by Darafei Praliaskouski)
  - #5958, [raster] Document the VRT loading workflow for tile-set overviews
           (Darafei Praliaskouski)
  - #4402, GT-1207, GH-1106, [raster] Time and commit raster constraints in steps
@@ -370,6 +411,18 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Bug Fixes *
 
+ - #2798, GT-1335, [raster] Speed up raster2pgsql COPY output, report write
+          errors, and preserve Unix filename backslashes with -F
+          (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
+ - #2564, GT-1479, GT-1218, Let ST_FromLatLonText read negative zero from
+          ST_AsLatLonText with an explicit format (Darafei Praliaskouski)
+ - GT-1320, [topology] TopoGeo_AddLineString, TopoGeo_AddPolygon and
+          TopoGeo_LoadGeometry load overlapping and nearly coincident linework
+          that failed with "non-boundary intersection", "coincident node" or
+          "curve not simple", keep the stored edges within the requested
+          tolerance of the input, and no longer return success with an invalid
+          topology (reported by Lars Aksel Opsahl; fixed by Darafei
+          Praliaskouski)
  - GT-1218, Fix ST_AsLatLonText rounding at eight or more fractional digits
           of seconds. After upgrading, check for new duplicate keys before
           rebuilding unique indexes. REINDEX affected expression and partial
@@ -380,8 +433,18 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           width or height, including binary COPY (Darafei Praliaskouski)
  - GT-1450, Report query cancellation instead of an internal error when
           a timeout interrupts polygon clipping (Darafei Praliaskouski)
+ - GT-1446, [topology] Keep AddFace working on boundaries with hundreds of
+          edges under the GT-873 collection nesting limit
+          (Darafei Praliaskouski)
  - #4283, GT-1433, Preserve the last segment when ST_CurveToLine closes a circle
           (reported by Dan Baston; fixed by Darafei Praliaskouski)
+ - #3905, GH-989, GT-1283, Simplify polygon rings across the closing vertex
+          in ST_SimplifyVW and ST_SetEffectiveArea. After upgrading, recompute
+          affected stored results, including generated columns, and refresh
+          affected materialized views. REINDEX affected expression and partial
+          indexes. If a partition key uses either function, reroute affected
+          rows through the parent table with partition pruning disabled
+          (reported by Tom van Tilburg; fixed by Darafei Praliaskouski)
  - GT-1444, [raster] Fix ST_CountAgg in views when the raster schema is
           outside the caller's search_path (Darafei Praliaskouski)
  - #6095, GT-1432, [topology] Snap lines to isolated nodes with an unknown
@@ -413,6 +476,9 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           ST_AsGeoJSON, geometry JSON casts, ST_GeomFromGeoJSON and
           ST_Force2D (reported by Colin McDonnell; fixed by Darafei
           Praliaskouski)
+ - #3307, GT-1403, Use the reentrant GEOS API to preserve other
+          extensions' notice and error handlers
+          (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
  - GT-1338, [topology] Report the non-boundary intersection that
           rejected an edge (Darafei Praliaskouski)
  - #6168, GT-1328, Reject non-finite (NaN and Infinity) coordinates in
@@ -522,6 +588,17 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (Darafei Praliaskouski)
  - GT-1095, [raster] Check pixel-search and band-operation results (Darafei
           Praliaskouski)
+ - GT-1095, raster2pgsql stops when alignment cannot be computed
+          (Darafei Praliaskouski)
+ - GT-1095, [raster] ST_Intersects and _ST_Intersects test exact live-pixel
+          footprints rather than boundary-crossing point probes, honoring
+          NODATA across sub-pixel gaps, touching edges and corners, and
+          skewed or negative-scale grids. After upgrading, recompute stale
+          stored values in base tables (running REINDEX first if updates read
+          via affected indexes), run REINDEX on affected expression and
+          partial indexes (including negated predicates) using ST_Intersects
+          or _ST_Intersects, and then refresh dependent materialized views in
+          dependency order (Darafei Praliaskouski)
  - #5786, #6122, GT-1107, [topology] Split nearby edges at input vertices in
           TopoGeo_AddLineString (reported by Lars Aksel Opsahl / Norwegian
           Institute of Bioeconomy Research (NIBIO), Sandro Santilli; fixed by
@@ -561,9 +638,17 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
  - #5895, GT-905, GH-908, [geography] Fix false zero distance from polygons to
           far points (reported by Giovanni Cimolin da Silva;
           fixed by Darafei Praliaskouski)
- - #6130, #6128, GT-1004, [geography] Geography distance and intersection no
-          longer treat antipodal edge endpoints as touching (Esteban Zimányi /
-          Université libre de Bruxelles)
+ - #6130, #6128, GT-1004, GT-1476, [geography] Fix false intersections and
+          distances at antipodal endpoints and small gaps between arcs.
+          This affects ST_Distance, ST_DWithin, ST_Intersects, ST_Covers,
+          ST_CoveredBy, ST_ShortestLine, ST_ClosestPoint, ST_LineLocatePoint,
+          geography <->, ST_DistanceSphere and ST_DistanceSpheroid.
+          After upgrading, REINDEX affected expression and partial
+          indexes before using them for repairs. Recompute stored generated
+          values and rebuild indexes on those values, then refresh dependent
+          materialized views in dependency order. Ordinary geography GiST
+          indexes do not need a rebuild (Esteban Zimányi / Université libre
+          de Bruxelles, Darafei Praliaskouski)
  - #6133, GT-1028, [geography] Fix geography interpolation on meridians and
           preserve Z/M in ST_LineInterpolatePoint, ST_LineInterpolatePoints, and
           ST_LineSubstring (Esteban Zimányi, Darafei Praliaskouski)

@@ -110,19 +110,35 @@ typedef struct LWT_EDGERING_T {
   (a)->elems[(a)->size++] = (r); \
 }
 
-#define LWT_EDGERING_CLEAN(a) { \
-  int i; for (i=0; i<(a)->size; ++i) { \
-    if ( (a)->elems[i] ) { \
-      /* lwdebug(1, "freeing elem %d (%p) of edgering %p", i, (a)->elems[i], (a)); */ \
-      lwfree((a)->elems[i]); \
-    } \
-  } \
-  if ( (a)->elems ) { lwfree((a)->elems); (a)->elems = NULL; } \
-  (a)->size = 0; \
-  (a)->capacity = 0; \
-  if ( (a)->env ) { lwfree((a)->env); (a)->env = NULL; } \
-  if ( (a)->genv ) { GEOSGeom_destroy((a)->genv); (a)->genv = NULL; } \
-}
+#define LWT_EDGERING_CLEAN(a) \
+	{ \
+		int i; \
+		for (i = 0; i < (a)->size; ++i) \
+		{ \
+			if ((a)->elems[i]) \
+			{ \
+				/* lwdebug(1, "freeing elem %d (%p) of edgering %p", i, (a)->elems[i], (a)); */ \
+				lwfree((a)->elems[i]); \
+			} \
+		} \
+		if ((a)->elems) \
+		{ \
+			lwfree((a)->elems); \
+			(a)->elems = NULL; \
+		} \
+		(a)->size = 0; \
+		(a)->capacity = 0; \
+		if ((a)->env) \
+		{ \
+			lwfree((a)->env); \
+			(a)->env = NULL; \
+		} \
+		if ((a)->genv) \
+		{ \
+			GEOSGeom_destroy_r(lwgeom_geos_context(), (a)->genv); \
+			(a)->genv = NULL; \
+		} \
+	}
 
 /* An array of pointers to EDGERING structures */
 typedef struct LWT_EDGERING_ARRAY_T {
@@ -146,7 +162,7 @@ typedef struct LWT_EDGERING_ARRAY_T {
 		int j; \
 		if ((a)->tree) \
 		{ \
-			GEOSSTRtree_destroy((a)->tree); \
+			GEOSSTRtree_destroy_r(lwgeom_geos_context(), (a)->tree); \
 			(a)->tree = NULL; \
 		} \
 		for (j = 0; j < (a)->size; ++j) \
@@ -1020,7 +1036,7 @@ _lwt_FindFaceContainingRing(LWT_TOPOLOGY* topo, LWT_EDGERING *ring,
   {
     static const int STRTREE_NODE_CAPACITY = 10;
     LWDEBUG(1, "Building STRtree");
-	  shells->tree = GEOSSTRtree_create(STRTREE_NODE_CAPACITY);
+    shells->tree = GEOSSTRtree_create_r(lwgeom_geos_context(), STRTREE_NODE_CAPACITY);
     if (shells->tree == NULL)
     {
       lwerror("Could not create GEOS STRTree: %s", lwgeom_geos_errmsg);
@@ -1047,14 +1063,14 @@ _lwt_FindFaceContainingRing(LWT_TOPOLOGY* topo, LWT_EDGERING *ring,
       /* making valid, probably not needed */
       sring->genv = LWGEOM2GEOS( lwline_as_lwgeom(diag), 1 );
       lwline_free(diag);
-      GEOSSTRtree_insert(shells->tree, sring->genv, sring);
+      GEOSSTRtree_insert_r(lwgeom_geos_context(), shells->tree, sring->genv, sring);
     }
     LWDEBUG(1, "STRtree build completed");
   }
 
   LWT_EDGERING_ARRAY candidates;
   LWT_EDGERING_ARRAY_INIT(&candidates);
-	GEOSSTRtree_query(shells->tree, ghole, &_lwt_AccumulateCanditates, &candidates);
+  GEOSSTRtree_query_r(lwgeom_geos_context(), shells->tree, ghole, &_lwt_AccumulateCanditates, &candidates);
   LWDEBUGF(1, "Found %d candidate shells containing first point of ring's originating edge %lld",
           candidates.size, ring->elems[0]->edge->edge_id * ( ring->elems[0]->left ? 1 : -1 ) );
 
@@ -1117,17 +1133,16 @@ _lwt_FindFaceContainingRing(LWT_TOPOLOGY* topo, LWT_EDGERING *ring,
   /* Candidates borrow rings from shells. */
   lwfree(candidates.rings);
 
-  GEOSGeom_destroy(ghole);
+  GEOSGeom_destroy_r(lwgeom_geos_context(), ghole);
 
   return foundInFace;
 }
 
 /*
- * @return -1 on error (and report error),
- *          1 if faces beside the universal one exist
- *          0 otherwise
+ * @return true if faces beside the universal one exist or an error occurred;
+ *         false if no faces exist
  */
-static int
+static bool
 _lwt_CheckFacesExist(LWT_TOPOLOGY *topo)
 {
   LWT_ISO_FACE *faces;
@@ -1141,7 +1156,7 @@ _lwt_CheckFacesExist(LWT_TOPOLOGY *topo)
   if (nelems == UINT64_MAX)
   {
 	  PGTOPO_BE_ERROR();
-	  return -1;
+	  return true;
   }
   if ( faces )
   {
@@ -1149,7 +1164,12 @@ _lwt_CheckFacesExist(LWT_TOPOLOGY *topo)
      * for the MBR so there are no nested objects to release */
     lwfree(faces);
   }
-  return nelems;
+  if (nelems != 0)
+  {
+	  lwerror("Polygonize: face table is not empty.");
+	  return true;
+  }
+  return false;
 }
 
 int
@@ -1174,28 +1194,21 @@ lwt_Polygonize(LWT_TOPOLOGY* topo)
 
   const LWT_BE_IFACE *iface = topo->be_iface;
   LWT_ISO_EDGE *edge;
-  int numfaces = -1;
   LWT_ISO_EDGE_TABLE edgetable;
   LWT_EDGERING_ARRAY holes, shells;
   int i;
-  int err = 0;
+  int error_code = 0;
 
-  initGEOS(lwnotice, lwgeom_geos_error);
+  lwgeom_geos_init(lwnotice);
 
   /*
    Check if Topology already contains some Face
    (ignoring the Universal Face)
   */
-  numfaces = _lwt_CheckFacesExist(topo);
-  if ( numfaces != 0 ) {
-    if ( numfaces > 0 ) {
-      /* Faces exist */
-      lwerror("Polygonize: face table is not empty.");
-    }
-    /* Backend error, message should have been printed already */
-    return -1;
+  if (_lwt_CheckFacesExist(topo))
+  {
+	  return -1;
   }
-
 
   edgetable.edges = _lwt_FetchAllEdges(topo, &(edgetable.size));
   if ( ! edgetable.edges ) {
@@ -1230,25 +1243,23 @@ lwt_Polygonize(LWT_TOPOLOGY* topo)
                edge->edge_id, edge->face_left, edge->face_right);
     if ( edge->face_left == -1 )
     {
-      err = _lwt_RegisterFaceOnEdgeSide(topo, edge, 1, &edgetable,
-                                        &holes, &shells, &newface);
-      if ( err ) break;
-      LWDEBUGF(1, "New face on the left of edge %lld is %lld",
-                 edge->edge_id, newface);
-      edge->face_left = newface;
+	    error_code = _lwt_RegisterFaceOnEdgeSide(topo, edge, 1, &edgetable, &holes, &shells, &newface);
+	    if (error_code)
+		    break;
+	    LWDEBUGF(1, "New face on the left of edge %lld is %lld", edge->edge_id, newface);
+	    edge->face_left = newface;
     }
     if ( edge->face_right == -1 )
     {
-      err = _lwt_RegisterFaceOnEdgeSide(topo, edge, -1, &edgetable,
-                                        &holes, &shells, &newface);
-      if ( err ) break;
-      LWDEBUGF(1, "New face on the right of edge %lld is %lld",
-                 edge->edge_id, newface);
-      edge->face_right = newface;
+	    error_code = _lwt_RegisterFaceOnEdgeSide(topo, edge, -1, &edgetable, &holes, &shells, &newface);
+	    if (error_code)
+		    break;
+	    LWDEBUGF(1, "New face on the right of edge %lld is %lld", edge->edge_id, newface);
+	    edge->face_right = newface;
     }
   }
 
-  if ( err )
+  if (error_code)
   {
       _lwt_release_edges(edgetable.edges, edgetable.size);
       LWT_EDGERING_ARRAY_CLEAN( &holes );

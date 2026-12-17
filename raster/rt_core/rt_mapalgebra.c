@@ -96,9 +96,9 @@ rt_band_reclass_impl(rt_band srcband,
 	void *mem = NULL;
 	uint32_t src_hasnodata = 0;
 	double src_nodataval = 0.0;
-	int isnodata = 0;
+	bool isnodata = false;
 
-	int rtn;
+	bool success;
 	uint32_t x;
 	uint32_t y;
 	int i;
@@ -147,10 +147,10 @@ rt_band_reclass_impl(rt_band srcband,
 	{
 		for (y = 0; y < height; y++)
 		{
-			rtn = rt_band_get_pixel(srcband, x, y, &ov, &isnodata);
+			success = rt_band_get_pixel(srcband, x, y, &ov, &isnodata);
 
 			/* error getting value, skip */
-			if (rtn != ES_NONE)
+			if (!success)
 			{
 				RASTER_DEBUGF(3, "Cannot get value at %d, %d", x, y);
 				continue;
@@ -266,7 +266,7 @@ rt_band_reclass_impl(rt_band srcband,
 				      (NULL != expr) ? expr->dst.min : 0,
 				      (NULL != expr) ? expr->dst.max : 0,
 				      nv);
-			if (rt_band_set_pixel(band, x, y, nv, NULL) != ES_NONE)
+			if (!rt_band_set_pixel(band, x, y, nv, NULL))
 			{
 				rterror("rt_band_reclass: Could not assign value to new band");
 				rt_band_destroy(band);
@@ -320,8 +320,8 @@ rt_band_reclass_grayscale(rt_band srcband)
 			for (int x = 0; x < width; x++)
 			{
 				double value;
-				int isnodata;
-				if (rt_band_get_pixel(srcband, x, y, &value, &isnodata) != ES_NONE)
+				bool isnodata;
+				if (!rt_band_get_pixel(srcband, x, y, &value, &isnodata))
 					return NULL;
 				if (isnodata || !isfinite(value))
 				{
@@ -446,13 +446,13 @@ rt_band_reclass_exact(rt_band srcband, rt_reclassmap map, uint32_t hasnodata, do
 	{
 		for (uint32_t y = 0; y < height; y++)
 		{
-			int isnodata;
+			bool isnodata;
 			double nv = nodataval;
 			struct rt_classpair_t query = {0.0, 0.0};
 			struct rt_classpair_t *rslt;
 
 			/* get pixel, skip on error */
-			if (rt_band_get_pixel(srcband, x, y, &query.src, &isnodata) != ES_NONE)
+			if (!rt_band_get_pixel(srcband, x, y, &query.src, &isnodata))
 				continue;
 
 			/* output was already initialized to nodataval */
@@ -472,7 +472,7 @@ rt_band_reclass_exact(rt_band srcband, rt_reclassmap map, uint32_t hasnodata, do
 			/* round the new value for integer pixel types */
 			nv = rt_band_reclass_round_integer(pixtype, nv);
 
-			if (rt_band_set_pixel(band, x, y, nv, NULL) != ES_NONE)
+			if (!rt_band_set_pixel(band, x, y, nv, NULL))
 			{
 				rterror("%s: Could not assign value to new band", __func__);
 				rt_band_destroy(band);
@@ -505,8 +505,8 @@ struct _rti_iterator_arg_t {
 
 	struct {
 		rt_band *rtband;
-		int *hasnodata;
-		int *isnodata;
+		bool *hasnodata;
+		bool *isnodata;
 		double *nodataval;
 		double *minval;
 	} band;
@@ -518,7 +518,7 @@ struct _rti_iterator_arg_t {
 
 	struct {
 		double **values;
-		int **nodata;
+		bool **nodata;
 	} empty;
 
 	struct _rti_mask_cell *cells;
@@ -660,7 +660,7 @@ _rti_iterator_arg_destroy(_rti_iterator_arg _param)
 	rtdealloc(_param);
 }
 
-static rt_errorstate
+static bool
 _rti_iterator_fail(_rti_iterator_arg _param, rt_band rtnband, rt_raster rtnrast, const char *message)
 {
 	_rti_iterator_arg_destroy(_param);
@@ -669,7 +669,7 @@ _rti_iterator_fail(_rti_iterator_arg _param, rt_band rtnband, rt_raster rtnrast,
 	rt_raster_destroy(rtnrast);
 	if (message)
 		rterror("rt_raster_iterator: %s", message);
-	return ES_ERROR;
+	return false;
 }
 
 static bool
@@ -766,25 +766,60 @@ _rti_mark_nodata_candidates(uint8_t *used, size_t count, rt_pixtype pixtype, dou
 		_rti_mark_pixel(used, (size_t)key);
 }
 
+/*
+ * GDAL mask bands compare both float and double samples with a relative
+ * tolerance of 2 * FLT_EPSILON * abs(sample + marker). Keep a marker in
+ * the middle of an empty group of 32 consecutive floats. Even
+ * after rounding a double to float, the nearest sample in another group
+ * is over 15 float steps away, while the tolerance is at most 8 steps.
+ * Starting at 2 also avoids PostGIS's absolute tolerance. Stay below
+ * 2^103 so adding the marker to FLT_MAX cannot overflow the GDAL sum.
+ */
+#define RT_MASK_GROUP_SIZE 32u
+#define RT_MASK_GROUP_COUNT (2 * ((0x73000000u - RT_NODATA_FLOAT32_FIRST) / RT_MASK_GROUP_SIZE))
+
+static double
+_rti_mask_candidate(size_t index)
+{
+	uint32_t bits = RT_NODATA_FLOAT32_FIRST + (index / 2) * RT_MASK_GROUP_SIZE + RT_MASK_GROUP_SIZE / 2;
+	float value;
+	memcpy(&value, &bits, sizeof(value));
+	return (index & 1) ? -value : value;
+}
+
+static void
+_rti_mark_mask_candidate(uint8_t *used, size_t count, double value)
+{
+	if (!(fabs(value) >= 2.0 && fabs(value) < 0x1p103))
+		return;
+
+	float sample = (float)fabs(value);
+	uint32_t bits;
+	memcpy(&bits, &sample, sizeof(bits));
+	size_t index = 2 * ((bits - RT_NODATA_FLOAT32_FIRST) / RT_MASK_GROUP_SIZE) + (value < 0);
+	if (index < count)
+		_rti_mark_pixel(used, index);
+}
+
 /* Each valid stored pixel blocks at most one candidate except for half-float,
  * whose entire domain fits in a small bitmap. Even the largest candidate
  * bitmap uses at most one bit per output pixel for the other types. */
 static bool
 _rti_find_unused_nodata(rt_band band,
 			const uint8_t *missing,
-			size_t width,
-			size_t output_count,
-			size_t missing_count,
+			const uint8_t *selected,
+			size_t candidate_count,
 			double *sentinel)
 {
 	rt_pixtype pixtype = rt_band_get_pixtype(band);
 	double minimum = rt_pixtype_get_min_value(pixtype);
-	*sentinel = minimum;
-	if (missing_count == output_count)
-		return true;
+	size_t width = rt_band_get_width(band);
+	size_t output_count = width * rt_band_get_height(band);
+	bool wide_mask = selected && (pixtype == PT_32BF || pixtype == PT_64BF);
+	bool nan_used = false;
+	size_t limit = wide_mask ? RT_MASK_GROUP_COUNT : SIZE_MAX;
 
-	size_t candidate_count = output_count - missing_count + 1;
-	size_t limit = SIZE_MAX;
+	*sentinel = minimum;
 	switch (pixtype)
 	{
 	case PT_1BB:
@@ -810,7 +845,8 @@ _rti_find_unused_nodata(rt_band band,
 	case PT_32BF:
 		/* A band has at most UINT32_MAX bytes. Both signs together
 		 * give more candidates than a four-byte band can have pixels. */
-		limit = 2 * (size_t)RT_NODATA_FLOAT32_COUNT;
+		if (!wide_mask)
+			limit = 2 * (size_t)RT_NODATA_FLOAT32_COUNT;
 		break;
 	default:
 		break;
@@ -831,77 +867,103 @@ _rti_find_unused_nodata(rt_band band,
 	bool minimum_used = false;
 	for (size_t pixel = 0; pixel < output_count; pixel++)
 	{
-		if (_rti_pixel_is_marked(missing, pixel))
+		if (selected && !(pixel & 0xffff))
+			LW_ON_INTERRUPT(rtdealloc(used); return false);
+		if (selected ? !selected[pixel] : _rti_pixel_is_marked(missing, pixel))
 			continue;
 		double value;
-		if (rt_band_get_pixel(band, pixel % width, pixel / width, &value, NULL) != ES_NONE)
+		if (!rt_band_get_pixel(band, pixel % width, pixel / width, &value, NULL))
 		{
 			rtdealloc(used);
 			rterror("Could not read output pixel for NODATA selection");
 			return false;
 		}
+		if (wide_mask)
+		{
+			nan_used |= isnan(value);
+			_rti_mark_mask_candidate(used, candidate_count, value);
+			continue;
+		}
+		/* The band's NODATA comparison also checks clamped values,
+		 * so a selected infinity rules out the finite half-float limit. */
+		if (selected && pixtype == PT_16BF)
+			value = rt_util_clamp_to_16F(value);
 		minimum_used |= FLT_EQ(value, minimum);
 		_rti_mark_nodata_candidates(used, candidate_count, pixtype, minimum, value);
 	}
 
 	size_t index = 0;
-	if (minimum_used)
+	if (wide_mask || minimum_used)
 	{
 		while (index < candidate_count && _rti_pixel_is_marked(used, index))
 			index++;
 		if (index < candidate_count)
-			*sentinel = _rti_nodata_candidate(pixtype, minimum, index);
+			*sentinel =
+			    wide_mask ? _rti_mask_candidate(index) : _rti_nodata_candidate(pixtype, minimum, index);
 	}
 	rtdealloc(used);
-	if (index == candidate_count)
+	if (index < candidate_count)
+		return true;
+	if (wide_mask && !nan_used)
 	{
-		rterror("rt_raster_iterator: No unused pixel value is available for output NODATA");
-		return false;
+		*sentinel = NAN;
+		return true;
 	}
-
-	return true;
+	return false;
 }
 
-static rt_errorstate
+bool
+rt_band_find_masked_nodata(rt_band band, const uint8_t *selected, double *nodata)
+{
+	size_t count = (size_t)rt_band_get_width(band) * rt_band_get_height(band);
+	if (!count || !selected)
+		return false;
+	return _rti_find_unused_nodata(band, NULL, selected, count, nodata);
+}
+
+static bool
 _rti_materialize_dynamic_nodata(_rti_iterator_arg _param,
 				rt_band rtnband,
 				size_t width,
 				size_t output_pixel_count,
 				size_t dynamic_nodata_count)
 {
-	double output_nodata;
-	if (!_rti_find_unused_nodata(rtnband,
+	double output_nodata = rt_band_get_min_value(rtnband);
+	if (dynamic_nodata_count < output_pixel_count &&
+	    !_rti_find_unused_nodata(rtnband,
 				     _param->dynamic_nodata_pixels,
-				     width,
-				     output_pixel_count,
-				     dynamic_nodata_count,
+				     NULL,
+				     output_pixel_count - dynamic_nodata_count + 1,
 				     &output_nodata))
-		return ES_ERROR;
+	{
+		rterror("rt_raster_iterator: No unused pixel value is available for output NODATA");
+		return false;
+	}
 
 	for (size_t pixel = 0; pixel < output_pixel_count; pixel++)
 	{
 		if (!_rti_pixel_is_marked(_param->dynamic_nodata_pixels, pixel))
 			continue;
-		if (rt_band_set_pixel(rtnband, pixel % width, pixel / width, output_nodata, NULL) != ES_NONE)
+		if (!rt_band_set_pixel(rtnband, pixel % width, pixel / width, output_nodata, NULL))
 		{
 			rterror("Could not materialize output NODATA pixel");
-			return ES_ERROR;
+			return false;
 		}
 	}
 
-	if (rt_band_set_nodata(rtnband, output_nodata, NULL) != ES_NONE)
+	if (!rt_band_set_nodata(rtnband, output_nodata, NULL))
 	{
 		rterror("Could not set output NODATA value");
-		return ES_ERROR;
+		return false;
 	}
 
-	if (dynamic_nodata_count == output_pixel_count && rt_band_set_isnodata_flag(rtnband, 1) != ES_NONE)
+	if (dynamic_nodata_count == output_pixel_count && !rt_band_set_isnodata_flag(rtnband, 1))
 	{
 		rterror("Could not mark all-NODATA output band");
-		return ES_ERROR;
+		return false;
 	}
 
-	return ES_NONE;
+	return true;
 }
 
 static int
@@ -930,8 +992,8 @@ _rti_iterator_arg_populate(_rti_iterator_arg _param,
 	_param->offset = rtalloc(sizeof(double *) * itrcount);
 
 	_param->band.rtband = rtalloc(sizeof(rt_band) * itrcount);
-	_param->band.hasnodata = rtalloc(sizeof(int) * itrcount);
-	_param->band.isnodata = rtalloc(sizeof(int) * itrcount);
+	_param->band.hasnodata = rtalloc(sizeof(*_param->band.hasnodata) * itrcount);
+	_param->band.isnodata = rtalloc(sizeof(*_param->band.isnodata) * itrcount);
 	_param->band.nodataval = rtalloc(sizeof(double) * itrcount);
 	_param->band.minval = rtalloc(sizeof(double) * itrcount);
 
@@ -962,8 +1024,8 @@ _rti_iterator_arg_populate(_rti_iterator_arg _param,
 		_param->offset[i] = NULL;
 
 		_param->band.rtband[i] = NULL;
-		_param->band.hasnodata[i] = 0;
-		_param->band.isnodata[i] = 0;
+		_param->band.hasnodata[i] = false;
+		_param->band.isnodata[i] = false;
 		_param->band.nodataval[i] = 0;
 		_param->band.minval[i] = 0;
 
@@ -1057,7 +1119,7 @@ _rti_iterator_arg_empty_init(_rti_iterator_arg _param)
 	uint32_t y = 0;
 
 	_param->empty.values = rtalloc(sizeof(double *) * _param->dimension.rows);
-	_param->empty.nodata = rtalloc(sizeof(int *) * _param->dimension.rows);
+	_param->empty.nodata = rtalloc(sizeof(*_param->empty.nodata) * _param->dimension.rows);
 	if (_param->empty.values == NULL || _param->empty.nodata == NULL)
 	{
 		rterror("_rti_iterator_arg_empty_init: Could not allocate memory for empty values and NODATA");
@@ -1067,7 +1129,7 @@ _rti_iterator_arg_empty_init(_rti_iterator_arg _param)
 	for (y = 0; y < _param->dimension.rows; y++)
 	{
 		_param->empty.values[y] = rtalloc(sizeof(double) * _param->dimension.columns);
-		_param->empty.nodata[y] = rtalloc(sizeof(int) * _param->dimension.columns);
+		_param->empty.nodata[y] = rtalloc(sizeof(*_param->empty.nodata[y]) * _param->dimension.columns);
 
 		if (_param->empty.values[y] == NULL || _param->empty.nodata[y] == NULL)
 		{
@@ -1079,7 +1141,7 @@ _rti_iterator_arg_empty_init(_rti_iterator_arg _param)
 		for (x = 0; x < _param->dimension.columns; x++)
 		{
 			_param->empty.values[y][x] = 0;
-			_param->empty.nodata[y][x] = 1;
+			_param->empty.nodata[y][x] = true;
 		}
 	}
 
@@ -1104,7 +1166,7 @@ _rti_iterator_arg_callback_init(_rti_iterator_arg _param)
 
 	/* initialize argument components */
 	_param->arg->values = rtalloc(sizeof(double **) * _param->count);
-	_param->arg->nodata = rtalloc(sizeof(int **) * _param->count);
+	_param->arg->nodata = rtalloc(sizeof(*_param->arg->nodata) * _param->count);
 	_param->arg->src_pixel = rtalloc(sizeof(int *) * _param->count);
 	if (_param->arg->values == NULL || _param->arg->nodata == NULL || _param->arg->src_pixel == NULL)
 	{
@@ -1112,7 +1174,7 @@ _rti_iterator_arg_callback_init(_rti_iterator_arg _param)
 		return 0;
 	}
 	memset(_param->arg->values, 0, sizeof(double **) * _param->count);
-	memset(_param->arg->nodata, 0, sizeof(int **) * _param->count);
+	memset(_param->arg->nodata, 0, sizeof(*_param->arg->nodata) * _param->count);
 
 	/* initialize pos */
 	for (i = 0; i < _param->count; i++)
@@ -1195,7 +1257,7 @@ _rti_mask_needs_pixel(_rti_iterator_arg param, rt_mask mask, uint16_t row, uint1
 
 /* Index only masks where we can skip at least as many cells as we visit.
  * The callback still receives a full rectangle, initialized to NoData once. */
-static rt_errorstate
+static bool
 _rti_index_mask(_rti_iterator_arg param, rt_mask mask)
 {
 	const uint32_t limit = (uint32_t)mask->dimx * mask->dimy / 2;
@@ -1204,28 +1266,28 @@ _rti_index_mask(_rti_iterator_arg param, rt_mask mask)
 
 	for (uint16_t row = 0; row < mask->dimy; row++)
 	{
-		LW_ON_INTERRUPT(return ES_ERROR);
+		LW_ON_INTERRUPT(return false);
 		for (uint16_t col = 0; col < mask->dimx; col++)
 			if (_rti_mask_needs_pixel(param, mask, row, col) && ++count > limit)
 			{
 				param->optimize_weighted_zeros = false;
-				return ES_NONE;
+				return true;
 			}
 	}
 
 	param->sparse = true;
 	if (!count)
-		return ES_NONE;
+		return true;
 	if (!rt_util_size_mul(count, sizeof(*param->cells), &bytes))
-		return ES_ERROR;
+		return false;
 
 	param->cells = rtalloc(bytes);
 	if (!param->cells)
-		return ES_ERROR;
+		return false;
 
 	for (uint16_t row = 0; row < mask->dimy; row++)
 	{
-		LW_ON_INTERRUPT(return ES_ERROR);
+		LW_ON_INTERRUPT(return false);
 		for (uint16_t col = 0; col < mask->dimx; col++)
 		{
 			if (!_rti_mask_needs_pixel(param, mask, row, col))
@@ -1234,29 +1296,29 @@ _rti_index_mask(_rti_iterator_arg param, rt_mask mask)
 			param->cells[param->ncell++].col = col;
 		}
 	}
-	return ES_NONE;
+	return true;
 }
 
-static inline rt_errorstate
+static inline bool
 _rti_read_mask_cell(_rti_iterator_arg param, rt_mask mask, int64_t left, int64_t top, uint16_t row, uint16_t col)
 {
 	const int64_t sx = left + col;
 	const int64_t sy = top + row;
 	double *value = &param->empty.values[row][col];
-	int *nodata = &param->empty.nodata[row][col];
+	bool *nodata = &param->empty.nodata[row][col];
 
 	*nodata = 1;
 	if (sx < 0 || sx >= param->width[0] || sy < 0 || sy >= param->height[0])
-		return ES_NONE;
-	if (rt_band_get_pixel(param->band.rtband[0], (int)sx, (int)sy, value, nodata) != ES_NONE)
-		return ES_ERROR;
+		return true;
+	if (!rt_band_get_pixel(param->band.rtband[0], (int)sx, (int)sy, value, nodata))
+		return false;
 	if (!*nodata && mask->weighted)
 		*value *= mask->values[row][col];
-	return ES_NONE;
+	return true;
 }
 
 /* Reuse the same callback window for centered and explicitly anchored masks. */
-static rt_errorstate
+static bool
 _rti_read_mask_window(_rti_iterator_arg param, rt_mask mask, int x, int y)
 {
 	const int64_t left = (int64_t)x - (mask->has_origin ? mask->origin_x : mask->dimx / 2);
@@ -1273,7 +1335,7 @@ _rti_read_mask_window(_rti_iterator_arg param, rt_mask mask, int x, int y)
 		{
 			for (uint16_t row = 0; row < mask->dimy; row++)
 			{
-				LW_ON_INTERRUPT(return ES_ERROR);
+				LW_ON_INTERRUPT(return false);
 				for (uint16_t col = 0; col < mask->dimx; col++)
 				{
 					if (mask->nodata[row][col] || !_rti_prefill_weight(&mask->values[row][col]))
@@ -1294,28 +1356,28 @@ _rti_read_mask_window(_rti_iterator_arg param, rt_mask mask, int x, int y)
 		for (uint32_t i = 0; i < param->ncell; i++)
 		{
 			const struct _rti_mask_cell *cell = &param->cells[i];
-			LW_ON_INTERRUPT(return ES_ERROR);
-			if (_rti_read_mask_cell(param, mask, left, top, cell->row, cell->col) != ES_NONE)
-				return ES_ERROR;
+			LW_ON_INTERRUPT(return false);
+			if (!_rti_read_mask_cell(param, mask, left, top, cell->row, cell->col))
+				return false;
 		}
 	}
 	else
 	{
 		for (uint16_t row = 0; row < mask->dimy; row++)
 		{
-			LW_ON_INTERRUPT(return ES_ERROR);
+			LW_ON_INTERRUPT(return false);
 			for (uint16_t col = 0; col < mask->dimx; col++)
 			{
 				if (_rti_mask_needs_pixel(param, mask, row, col) &&
-				    _rti_read_mask_cell(param, mask, left, top, row, col) != ES_NONE)
-					return ES_ERROR;
+				    !_rti_read_mask_cell(param, mask, left, top, row, col))
+					return false;
 			}
 		}
 	}
 
 	param->arg->values[0] = param->empty.values;
 	param->arg->nodata[0] = param->empty.nodata;
-	return ES_NONE;
+	return true;
 }
 
 /**
@@ -1356,9 +1418,9 @@ _rti_read_mask_window(_rti_iterator_arg param, rt_mask mask, int x, int y)
  *   NODATA. Mixing 1 and RT_ITERATOR_ENABLE_NODATA when hasnodata is 0 is
  *   rejected.
  *
- * @return ES_NONE on success, ES_ERROR on error
+ * @return true on success, false on error
  */
-rt_errorstate
+bool
 rt_raster_iterator(rt_iterator itrset,
 		   uint16_t itrcount,
 		   rt_extenttype extenttype,
@@ -1384,12 +1446,13 @@ rt_raster_iterator(rt_iterator itrset,
 	_rti_iterator_arg _param = NULL;
 	int allnull = 0;
 	int allempty = 0;
-	int aligned = 0;
+	bool aligned = false;
 	double offset[4] = {0.};
 	rt_pixel npixels;
 
 	int i = 0;
-	int64_t status = 0;
+	int callback_result = 0;
+	bool success;
 	int inextent = 0;
 	int x = 0;
 	int y = 0;
@@ -1401,17 +1464,17 @@ rt_raster_iterator(rt_iterator itrset,
 
 	double minval;
 	double value;
-	int isnodata;
+	bool isnodata;
 	int nodata;
-	int pixel_nodata;
+	bool pixel_nodata;
 	bool burned_minval_for_nodata = false;
 	size_t output_pixel_count;
 	size_t dynamic_nodata_count = 0;
 	/* The expression overloads accept at most two input rasters. */
 	double single_values[2];
-	int single_nodatas[2];
+	bool single_nodatas[2];
 	double *single_value_rows[2] = {&single_values[0], &single_values[1]};
-	int *single_nodata_rows[2] = {&single_nodatas[0], &single_nodatas[1]};
+	bool *single_nodata_rows[2] = {&single_nodatas[0], &single_nodatas[1]};
 	bool single_pixel_path = itrcount <= 2 && distancex == 0 && distancey == 0 && !mask;
 	bool mask_window;
 
@@ -1428,35 +1491,35 @@ rt_raster_iterator(rt_iterator itrset,
 	     !mask->nodata))
 	{
 		rterror("rt_raster_iterator: Invalid single-raster mask origin");
-		return ES_ERROR;
+		return false;
 	}
 
 	/* check that callback function is not NULL */
 	if (callback == NULL)
 	{
 		rterror("rt_raster_iterator: Callback function not provided");
-		return ES_ERROR;
+		return false;
 	}
 
 	/* check that custom extent is provided if extenttype = ET_CUSTOM */
 	if (extenttype == ET_CUSTOM && rt_raster_is_empty(customextent))
 	{
 		rterror("rt_raster_iterator: Custom extent cannot be empty if extent type is ET_CUSTOM");
-		return ES_ERROR;
+		return false;
 	}
 
 	/* check that pixtype != PT_END */
 	if (pixtype == PT_END)
 	{
 		rterror("rt_raster_iterator: Pixel type cannot be PT_END");
-		return ES_ERROR;
+		return false;
 	}
 
 	/* initialize _param */
 	if ((_param = _rti_iterator_arg_init()) == NULL)
 	{
 		rterror("rt_raster_iterator: Could not initialize internal variables");
-		return ES_ERROR;
+		return false;
 	}
 
 	/* fill _param */
@@ -1464,7 +1527,7 @@ rt_raster_iterator(rt_iterator itrset,
 	{
 		rterror("rt_raster_iterator: Could not populate for internal variables");
 		_rti_iterator_arg_destroy(_param);
-		return ES_ERROR;
+		return false;
 	}
 
 	/* shortcut if all null, return NULL */
@@ -1474,7 +1537,7 @@ rt_raster_iterator(rt_iterator itrset,
 
 		_rti_iterator_arg_destroy(_param);
 
-		return ES_NONE;
+		return true;
 	}
 	/* shortcut if all empty, return empty raster */
 	else if (allempty == itrcount)
@@ -1487,12 +1550,12 @@ rt_raster_iterator(rt_iterator itrset,
 		if (rtnrast == NULL)
 		{
 			rterror("rt_raster_iterator: Could not create empty raster");
-			return ES_ERROR;
+			return false;
 		}
 		rt_raster_set_scale(rtnrast, 0, 0);
 
 		*rtnraster = rtnrast;
-		return ES_NONE;
+		return true;
 	}
 
 	/* check that all rasters are aligned */
@@ -1527,26 +1590,17 @@ rt_raster_iterator(rt_iterator itrset,
 
 		_rti_iterator_arg_destroy(_param);
 
-		return ES_ERROR;
+		return false;
 	}
 
 	do
 	{
-		aligned = 1;
+		aligned = true;
 
 		/* check custom first if set. also skip if rasters are the same */
 		if (extenttype == ET_CUSTOM && rast != customextent)
 		{
-			if (rt_raster_same_alignment(rast, customextent, &aligned, NULL) != ES_NONE)
-			{
-				rterror(
-				    "rt_raster_iterator: Could not test for alignment between reference raster and custom extent");
-
-				_rti_iterator_arg_destroy(_param);
-
-				return ES_ERROR;
-			}
-
+			aligned = rt_raster_same_alignment(rast, customextent, NULL);
 			RASTER_DEBUGF(5, "custom extent alignment: %d", aligned);
 			if (!aligned)
 				break;
@@ -1558,16 +1612,7 @@ rt_raster_iterator(rt_iterator itrset,
 			if (_param->isempty[i] || rast == _param->raster[i])
 				continue;
 
-			if (rt_raster_same_alignment(rast, _param->raster[i], &aligned, NULL) != ES_NONE)
-			{
-				rterror(
-				    "rt_raster_iterator: Could not test for alignment between reference raster and raster %d",
-				    i);
-
-				_rti_iterator_arg_destroy(_param);
-
-				return ES_ERROR;
-			}
+			aligned = rt_raster_same_alignment(rast, _param->raster[i], NULL);
 			RASTER_DEBUGF(5, "raster at index %d alignment: %d", i, aligned);
 
 			/* abort checking since a raster isn't aligned */
@@ -1584,7 +1629,7 @@ rt_raster_iterator(rt_iterator itrset,
 
 		_rti_iterator_arg_destroy(_param);
 
-		return ES_ERROR;
+		return false;
 	}
 
 	/* use extenttype to build output raster (no bands though) */
@@ -1601,7 +1646,7 @@ rt_raster_iterator(rt_iterator itrset,
 
 			_rti_iterator_arg_destroy(_param);
 
-			return ES_ERROR;
+			return false;
 		}
 
 		for (i = 0; i < itrcount; i++)
@@ -1622,17 +1667,17 @@ rt_raster_iterator(rt_iterator itrset,
 			if (_param->isempty[i])
 				continue;
 
-			status = rt_raster_from_two_rasters(rtnrast, _param->raster[i], extenttype, &rast, NULL);
+			success = rt_raster_from_two_rasters(rtnrast, _param->raster[i], extenttype, &rast, NULL);
 			rtdealloc(rtnrast);
 
-			if (rast == NULL || status != ES_NONE)
+			if (!rast || !success)
 			{
 				rterror("rt_raster_iterator: Could not compute %s extent of rasters",
 					extenttype == ET_UNION ? "union" : "intersection");
 
 				_rti_iterator_arg_destroy(_param);
 
-				return ES_ERROR;
+				return false;
 			}
 			else if (rt_raster_is_empty(rast))
 			{
@@ -1642,7 +1687,7 @@ rt_raster_iterator(rt_iterator itrset,
 				_rti_iterator_arg_destroy(_param);
 
 				*rtnraster = rast;
-				return ES_NONE;
+				return true;
 			}
 
 			rtnrast = rast;
@@ -1680,7 +1725,7 @@ rt_raster_iterator(rt_iterator itrset,
 
 			_rti_iterator_arg_destroy(_param);
 
-			return ES_NONE;
+			return true;
 		}
 		/* input raster is empty, return empty raster */
 		else if (_param->isempty[i])
@@ -1696,12 +1741,12 @@ rt_raster_iterator(rt_iterator itrset,
 			if (rtnrast == NULL)
 			{
 				rterror("rt_raster_iterator: Could not create empty raster");
-				return ES_ERROR;
+				return false;
 			}
 			rt_raster_set_scale(rtnrast, 0, 0);
 
 			*rtnraster = rtnrast;
-			return ES_NONE;
+			return true;
 		}
 		/* FALLTHROUGH */
 	/* copy the custom extent raster */
@@ -1713,7 +1758,7 @@ rt_raster_iterator(rt_iterator itrset,
 
 			_rti_iterator_arg_destroy(_param);
 
-			return ES_ERROR;
+			return false;
 		}
 
 		switch (extenttype)
@@ -1757,7 +1802,7 @@ rt_raster_iterator(rt_iterator itrset,
 		_rti_iterator_arg_destroy(_param);
 		rt_raster_destroy(rtnrast);
 
-		return ES_ERROR;
+		return false;
 	}
 
 	mask_window = mask && itrcount == 1 && mask->values && mask->nodata &&
@@ -1769,12 +1814,12 @@ rt_raster_iterator(rt_iterator itrset,
 					pixtype == PT_8BUI || pixtype == PT_16BUI || pixtype == PT_32BUI;
 
 		_param->optimize_weighted_zeros = mask->weighted && !_param->band.hasnodata[0] && unsigned_integer;
-		if (_rti_index_mask(_param, mask) != ES_NONE)
+		if (!_rti_index_mask(_param, mask))
 		{
 			rterror("rt_raster_iterator: Could not index mask");
 			_rti_iterator_arg_destroy(_param);
 			rt_raster_destroy(rtnrast);
-			return ES_ERROR;
+			return false;
 		}
 	}
 
@@ -1786,7 +1831,7 @@ rt_raster_iterator(rt_iterator itrset,
 		_rti_iterator_arg_destroy(_param);
 		rt_raster_destroy(rtnrast);
 
-		return ES_ERROR;
+		return false;
 	}
 
 	/* get output band */
@@ -1798,7 +1843,7 @@ rt_raster_iterator(rt_iterator itrset,
 		_rti_iterator_arg_destroy(_param);
 		rt_raster_destroy(rtnrast);
 
-		return ES_ERROR;
+		return false;
 	}
 
 	/* output band's minimum value */
@@ -1813,7 +1858,7 @@ rt_raster_iterator(rt_iterator itrset,
 		rt_band_destroy(rtnband);
 		rt_raster_destroy(rtnrast);
 
-		return ES_ERROR;
+		return false;
 	}
 
 	/* fill _param->offset */
@@ -1822,9 +1867,9 @@ rt_raster_iterator(rt_iterator itrset,
 		if (_param->isempty[i])
 			continue;
 
-		status = rt_raster_from_two_rasters(rtnrast, _param->raster[i], ET_FIRST, &rast, offset);
+		success = rt_raster_from_two_rasters(rtnrast, _param->raster[i], ET_FIRST, &rast, offset);
 		rtdealloc(rast);
-		if (status != ES_NONE)
+		if (!success)
 		{
 			rterror("rt_raster_iterator: Could not compute raster offsets");
 
@@ -1832,7 +1877,7 @@ rt_raster_iterator(rt_iterator itrset,
 			rt_band_destroy(rtnband);
 			rt_raster_destroy(rtnrast);
 
-			return ES_ERROR;
+			return false;
 		}
 
 		_param->offset[i][0] = offset[2];
@@ -1898,22 +1943,21 @@ rt_raster_iterator(rt_iterator itrset,
 					    x < 0 || x >= _param->width[i] || y < 0 || y >= _param->height[i];
 					if (!missing_source_pixel && _param->band.hasnodata[i])
 					{
-						if (rt_band_get_pixel(
-							_param->band.rtband[i], x, y, &value, &isnodata) != ES_NONE)
+						if (!rt_band_get_pixel(_param->band.rtband[i], x, y, &value, &isnodata))
 							return _rti_iterator_fail(
 							    _param,
 							    rtnband,
 							    rtnrast,
 							    "Could not get the pixel value of band");
-						missing_source_pixel = isnodata != 0;
+						missing_source_pixel = isnodata;
 					}
-					if (_rti_read_mask_window(_param, mask, x, y) != ES_NONE)
+					if (!_rti_read_mask_window(_param, mask, x, y))
 					{
 						rterror("rt_raster_iterator: Could not read masked neighborhood");
 						_rti_iterator_arg_destroy(_param);
 						rt_band_destroy(rtnband);
 						rt_raster_destroy(rtnrast);
-						return ES_ERROR;
+						return false;
 					}
 					continue;
 				}
@@ -1937,8 +1981,7 @@ rt_raster_iterator(rt_iterator itrset,
 				if ((x >= 0 && x < _param->width[i]) && (y >= 0 && y < _param->height[i]))
 				{
 					RASTER_DEBUG(4, "getting value of POI");
-					if (rt_band_get_pixel(_param->band.rtband[i], x, y, &value, &isnodata) !=
-					    ES_NONE)
+					if (!rt_band_get_pixel(_param->band.rtband[i], x, y, &value, &isnodata))
 					{
 						rterror("rt_raster_iterator: Could not get the pixel value of band");
 
@@ -1946,7 +1989,7 @@ rt_raster_iterator(rt_iterator itrset,
 						rt_band_destroy(rtnband);
 						rt_raster_destroy(rtnrast);
 
-						return ES_ERROR;
+						return false;
 					}
 					inextent = 1;
 				}
@@ -1962,11 +2005,11 @@ rt_raster_iterator(rt_iterator itrset,
 						value = _param->band.minval[i];
 
 					inextent = 0;
-					isnodata = 1;
+					isnodata = true;
 				}
 
-				pixel_nodata = ((!_param->band.hasnodata[i] && inextent) || !isnodata) ? 0 : 1;
-				missing_source_pixel |= pixel_nodata != 0;
+				pixel_nodata = (_param->band.hasnodata[i] || !inextent) && isnodata;
+				missing_source_pixel |= pixel_nodata;
 
 				/* A 1x1 callback window needs no pixel record or conversion. */
 				if (single_pixel_path)
@@ -1993,7 +2036,7 @@ rt_raster_iterator(rt_iterator itrset,
 					rt_band_destroy(rtnband);
 					rt_raster_destroy(rtnrast);
 
-					return ES_ERROR;
+					return false;
 				}
 
 				npixels[pixel_count - 1].x = x;
@@ -2003,19 +2046,19 @@ rt_raster_iterator(rt_iterator itrset,
 				RASTER_DEBUGF(4, "value, nodata: %f, %d", value, npixels[pixel_count - 1].nodata);
 
 				/* convert set of rt_pixel to 2D array */
-				status = rt_pixel_set_to_array(npixels,
-							       pixel_count,
-							       mask,
-							       x,
-							       y,
-							       distancex,
-							       distancey,
-							       &(_param->arg->values[i]),
-							       &(_param->arg->nodata[i]),
-							       NULL,
-							       NULL);
+				success = rt_pixel_set_to_array(npixels,
+								pixel_count,
+								mask,
+								x,
+								y,
+								distancex,
+								distancey,
+								&(_param->arg->values[i]),
+								&(_param->arg->nodata[i]),
+								NULL,
+								NULL);
 				rtdealloc(npixels);
-				if (status != ES_NONE)
+				if (!success)
 				{
 					rterror("rt_raster_iterator: Could not create 2D array of neighborhood");
 
@@ -2023,7 +2066,7 @@ rt_raster_iterator(rt_iterator itrset,
 					rt_band_destroy(rtnband);
 					rt_raster_destroy(rtnrast);
 
-					return ES_ERROR;
+					return false;
 				}
 			}
 
@@ -2032,14 +2075,14 @@ rt_raster_iterator(rt_iterator itrset,
 			RASTER_DEBUG(4, "calling callback function");
 			value = 0;
 			nodata = 0;
-			status = callback(_param->arg, userarg, &value, &nodata);
+			callback_result = callback(_param->arg, userarg, &value, &nodata);
 
 			/* free memory from callback */
 			if (!single_pixel_path)
 				_rti_iterator_arg_callback_clean(_param);
 
 			/* handle callback status */
-			if (status == 0)
+			if (callback_result == 0)
 			{
 				rterror("rt_raster_iterator: Callback function returned an error");
 
@@ -2047,11 +2090,11 @@ rt_raster_iterator(rt_iterator itrset,
 				rt_band_destroy(rtnband);
 				rt_raster_destroy(rtnrast);
 
-				return ES_ERROR;
+				return false;
 			}
 
 			/* burn value to pixel */
-			status = ES_NONE;
+			bool set_pixel_success = true;
 			bool deferred = nodata == RT_ITERATOR_ENABLE_NODATA;
 			if (!hasnodata && nodata &&
 			    (deferred ? burned_minval_for_nodata : !!_param->dynamic_nodata_pixels))
@@ -2081,20 +2124,20 @@ rt_raster_iterator(rt_iterator itrset,
 			}
 			else if (!nodata)
 			{
-				status = rt_band_set_pixel(rtnband, _x, _y, value, NULL);
+				set_pixel_success = rt_band_set_pixel(rtnband, _x, _y, value, NULL);
 				RASTER_DEBUGF(4, "burning pixel (%d, %d) with value: %f", _x, _y, value);
 			}
 			else if (!hasnodata)
 			{
 				burned_minval_for_nodata = true;
-				status = rt_band_set_pixel(rtnband, _x, _y, minval, NULL);
+				set_pixel_success = rt_band_set_pixel(rtnband, _x, _y, minval, NULL);
 				RASTER_DEBUGF(4, "burning pixel (%d, %d) with minval: %f", _x, _y, minval);
 			}
 			else
 			{
 				RASTER_DEBUGF(4, "NOT burning pixel (%d, %d)", _x, _y);
 			}
-			if (status != ES_NONE)
+			if (!set_pixel_success)
 			{
 				rterror("rt_raster_iterator: Could not set pixel value");
 
@@ -2102,21 +2145,20 @@ rt_raster_iterator(rt_iterator itrset,
 				rt_band_destroy(rtnband);
 				rt_raster_destroy(rtnrast);
 
-				return ES_ERROR;
+				return false;
 			}
 		}
 	}
 
 	if (_param->dynamic_nodata_pixels &&
-	    _rti_materialize_dynamic_nodata(_param, rtnband, _width, output_pixel_count, dynamic_nodata_count) !=
-		ES_NONE)
+	    !_rti_materialize_dynamic_nodata(_param, rtnband, _width, output_pixel_count, dynamic_nodata_count))
 		return _rti_iterator_fail(_param, rtnband, rtnrast, NULL);
 
 	/* lots of cleanup */
 	_rti_iterator_arg_destroy(_param);
 
 	*rtnraster = rtnrast;
-	return ES_NONE;
+	return true;
 }
 
 /******************************************************************************

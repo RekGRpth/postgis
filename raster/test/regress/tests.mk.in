@@ -11,6 +11,7 @@
 # **********************************************************************
 
 POSTGIS_GEOS_VERSION=@POSTGIS_GEOS_VERSION@
+POSTGIS_GDAL_VERSION=@POSTGIS_GDAL_VERSION@
 INTERRUPTTESTS=@INTERRUPTTESTS@
 
 override RUNTESTFLAGS := $(RUNTESTFLAGS) --raster
@@ -82,6 +83,7 @@ RASTER_TEST_BANDPROPS = \
 	$(top_srcdir)/raster/test/regress/rt_histogram \
 	$(top_srcdir)/raster/test/regress/rt_quantile \
 	$(top_srcdir)/raster/test/regress/rt_valuecount \
+	$(top_srcdir)/raster/test/regress/rt_valuecountagg \
 	$(top_srcdir)/raster/test/regress/rt_valuepercent \
 	$(top_srcdir)/raster/test/regress/rt_bandmetadata \
 	$(top_srcdir)/raster/test/regress/rt_pixelvalue \
@@ -167,10 +169,13 @@ RASTER_TEST_LOADER = \
 	$(top_srcdir)/raster/test/regress/loader/OverviewAlignedFence \
 	$(top_srcdir)/raster/test/regress/loader/OverviewAlignedGrid \
 	$(top_srcdir)/raster/test/regress/loader/OverviewAlignedSourceOverview \
+	$(top_srcdir)/raster/test/regress/loader/LoaderStopsOnSingularAlignment \
 	$(top_srcdir)/raster/test/regress/loader/SignedPadding \
 	$(top_srcdir)/raster/test/regress/loader/Float64Padding \
 	$(top_srcdir)/raster/test/regress/loader/BasicCopy \
 	$(top_srcdir)/raster/test/regress/loader/MultibyteNames \
+	$(top_srcdir)/raster/test/regress/loader/OutputFailure \
+	$(top_srcdir)/raster/test/regress/loader/FilenameEscapes \
 	$(top_srcdir)/raster/test/regress/loader/BasicFilename \
 	$(top_srcdir)/raster/test/regress/loader/BasicOutDB \
 	$(top_srcdir)/raster/test/regress/loader/OutDBBandIndex257 \
@@ -202,4 +207,38 @@ TESTS += $(RASTER_TESTS)
 ifeq ($(shell expr "$(POSTGIS_GEOS_VERSION)" ">=" 31400),1)
     TESTS += \
         $(top_srcdir)/raster/test/regress/rt_intersection_fractions
+endif
+
+ifeq ($(shell expr "$(POSTGIS_GDAL_VERSION)" ">=" 30500),1)
+    TESTS += \
+        $(top_srcdir)/raster/test/regress/loader/WarpGridOverview \
+        $(top_srcdir)/raster/test/regress/loader/OverviewResampling \
+        $(top_srcdir)/raster/test/regress/loader/OverviewPartial \
+        $(top_srcdir)/raster/test/regress/loader/OverviewGridPhase \
+        $(top_srcdir)/raster/test/regress/loader/OverviewDecimalMax \
+        $(top_srcdir)/raster/test/regress/loader/OverviewCubicEdges \
+        $(top_srcdir)/raster/test/regress/loader/OverviewAppendEmpty \
+        $(top_srcdir)/raster/test/regress/loader/OverviewNoData \
+        $(top_srcdir)/raster/test/regress/loader/OverviewNoDataFloat32 \
+        $(top_srcdir)/raster/test/regress/loader/OverviewNoDataFloat32Copy \
+        $(top_srcdir)/raster/test/regress/loader/OverviewNoDataFloat32Q1 \
+        $(top_srcdir)/raster/test/regress/loader/OverviewNoDataFloat32Sum \
+        $(top_srcdir)/raster/test/regress/loader/OverviewNoDataFloat32Rms \
+        $(top_srcdir)/raster/test/regress/loader/OverviewNoDataFloat32VRT \
+        $(top_srcdir)/raster/test/regress/loader/OverviewNoDataInt16 \
+        $(top_srcdir)/raster/test/regress/loader/OverviewNoDataByte \
+        $(top_srcdir)/raster/test/regress/loader/OverviewNoDataFloat64 \
+        $(top_srcdir)/raster/test/regress/loader/OverviewNoDataNaN \
+        $(top_srcdir)/raster/test/regress/loader/OverviewMask \
+        $(top_srcdir)/raster/test/regress/loader/OverviewMaskCopy \
+        $(top_srcdir)/raster/test/regress/loader/OverviewMixedNoData \
+        $(top_srcdir)/raster/test/regress/loader/OverviewReducer \
+        $(top_srcdir)/raster/test/regress/loader/SourceOverviewNearAverage \
+        $(top_srcdir)/raster/test/regress/loader/SourceOverviewCubic \
+        $(top_srcdir)/raster/test/regress/loader/SourceOverviewFactor4
+endif
+
+ifeq ($(shell expr "$(POSTGIS_GDAL_VERSION)" ">=" 31100),1)
+    TESTS += \
+        $(top_srcdir)/raster/test/regress/loader/OverviewNoDataFloat16
 endif

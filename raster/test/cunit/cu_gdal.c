@@ -415,6 +415,46 @@ test_raster_to_gdal(void)
 	cu_free_raster(raster);
 }
 
+/* #4009: test the validity mask that a GDAL reader actually sees. */
+static void
+test_gdal_clip_nodata(void)
+{
+	const rt_pixtype types[] = {PT_32BF, PT_64BF};
+	const uint8_t selected[] = {1, 1, 1, 1, 1, 1, 0};
+
+	for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++)
+	{
+		rt_raster rast = rt_raster_new(7, 1);
+		rt_band band = cu_add_band(rast, types[i], 0, 0);
+		double marker;
+		double maximum = -rt_band_get_min_value(band);
+		const double values[] = {-maximum, maximum, 2.0, 2.0 + 32 * FLT_EPSILON, -2.0 - 32 * FLT_EPSILON, NAN};
+		for (uint16_t x = 0; x < 6; x++)
+			CU_ASSERT_TRUE(rt_band_set_pixel(band, x, 0, values[x], NULL));
+		CU_ASSERT_TRUE_FATAL(rt_band_find_masked_nodata(band, selected, &marker));
+		CU_ASSERT_TRUE(rt_band_set_pixel(band, 6, 0, marker, NULL));
+		CU_ASSERT_TRUE(rt_band_set_nodata(band, marker, NULL));
+
+		GDALDriverH driver = NULL;
+		int destroy = 0;
+		GDALDatasetH ds = rt_raster_to_gdal_mem(rast, NULL, NULL, NULL, 0, &driver, &destroy);
+		CU_ASSERT_PTR_NOT_NULL_FATAL(ds);
+		GDALRasterBandH mask = GDALGetMaskBand(GDALGetRasterBand(ds, 1));
+		uint8_t flags[7] = {0};
+		CU_ASSERT_EQUAL(GDALRasterIO(mask, GF_Read, 0, 0, 7, 1, flags, 7, 1, GDT_Byte, 0, 0), CE_None);
+		for (uint16_t x = 0; x < 7; x++)
+			CU_ASSERT_EQUAL(flags[x], selected[x] ? 255 : 0);
+
+		GDALClose(ds);
+		if (destroy)
+		{
+			GDALDeregisterDriver(driver);
+			GDALDestroyDriver(driver);
+		}
+		cu_free_raster(rast);
+	}
+}
+
 static void
 test_gdal_to_raster(void)
 {
@@ -429,7 +469,6 @@ test_gdal_to_raster(void)
 	uint32_t y;
 	int v;
 	double values[width][height];
-	int rtn = 0;
 	double value;
 
 	GDALDriverH gddrv = NULL;
@@ -468,8 +507,7 @@ test_gdal_to_raster(void)
 	{
 		for (y = 0; y < height; y++)
 		{
-			rtn = rt_band_get_pixel(band, x, y, &value, NULL);
-			CU_ASSERT_EQUAL(rtn, ES_NONE);
+			CU_ASSERT_TRUE(rt_band_get_pixel(band, x, y, &value, NULL));
 			CU_ASSERT_DOUBLE_EQUAL(value, values[x][y], DBL_EPSILON);
 		}
 	}
@@ -526,12 +564,11 @@ test_gdal_to_raster(void)
 	{
 		for (y = 0; y < height; y++)
 		{
-			rtn = rt_band_get_pixel(band, x, y, &value, NULL);
+			CU_ASSERT_TRUE(rt_band_get_pixel(band, x, y, &value, NULL));
 #if POSTGIS_GDAL_VERSION < 30700
 			CU_ASSERT_DOUBLE_EQUAL(value, values[x][y], 1.);
 			CU_ASSERT_DOUBLE_EQUAL(value, values[x][y], DBL_EPSILON);
 #else
-			CU_ASSERT_EQUAL(rtn, ES_NONE);
 			CU_ASSERT_DOUBLE_EQUAL(value, values[x][y], DBL_EPSILON);
 #endif
 		}
@@ -614,7 +651,7 @@ test_gdal_warp(void)
 	rt_band_get_nodata(band, &value);
 	CU_ASSERT_DOUBLE_EQUAL(value, 0., DBL_EPSILON);
 
-	CU_ASSERT_EQUAL(rt_band_get_pixel(band, 0, 0, &value, NULL), ES_NONE);
+	CU_ASSERT_TRUE(rt_band_get_pixel(band, 0, 0, &value, NULL));
 	CU_ASSERT_DOUBLE_EQUAL(value, 0., DBL_EPSILON);
 
 	cu_free_raster(rast);
@@ -632,14 +669,14 @@ test_gdal_warp_default_upperleft(void)
 	double ul_x = 0;
 	double ul_y = 0;
 	double value = 0;
-	int converted = 0;
+	bool converted = false;
 
 	raster = rt_raster_new(width, height);
 	CU_ASSERT_FATAL(raster != NULL);
 
 	band = cu_add_band(raster, PT_8BUI, 1, 0);
 	CU_ASSERT_FATAL(band != NULL);
-	CU_ASSERT_EQUAL(rt_band_set_pixel(band, 5, 5, 9, &converted), ES_NONE);
+	CU_ASSERT_TRUE(rt_band_set_pixel(band, 5, 5, 9, &converted));
 
 	rast = rt_raster_gdal_warp(raster,
 				   NULL,
@@ -663,7 +700,7 @@ test_gdal_warp_default_upperleft(void)
 	CU_ASSERT_DOUBLE_EQUAL(rt_raster_get_y_offset(rast), 0, DBL_EPSILON);
 	band = rt_raster_get_band(rast, 0);
 	CU_ASSERT_FATAL(band != NULL);
-	CU_ASSERT_EQUAL(rt_band_get_pixel(band, 5, 5, &value, NULL), ES_NONE);
+	CU_ASSERT_TRUE(rt_band_get_pixel(band, 5, 5, &value, NULL));
 	CU_ASSERT_DOUBLE_EQUAL(value, 9, 0);
 
 	cu_free_raster(rast);
@@ -683,7 +720,7 @@ test_gdal_warp_default_signed_scale_skew(void)
 	double skew_y = 0;
 	int valid_pixels = 0;
 	int marker_pixels = 0;
-	int converted = 0;
+	bool converted = false;
 
 	raster = rt_raster_new(10, 10);
 	CU_ASSERT_FATAL(raster != NULL);
@@ -691,8 +728,8 @@ test_gdal_warp_default_signed_scale_skew(void)
 	CU_ASSERT_FATAL(band != NULL);
 	for (int y = 0; y < 10; y++)
 		for (int x = 0; x < 10; x++)
-			CU_ASSERT_EQUAL(rt_band_set_pixel(band, x, y, 1, &converted), ES_NONE);
-	CU_ASSERT_EQUAL(rt_band_set_pixel(band, 2, 3, 9, &converted), ES_NONE);
+			CU_ASSERT_TRUE(rt_band_set_pixel(band, x, y, 1, &converted));
+	CU_ASSERT_TRUE(rt_band_set_pixel(band, 2, 3, 9, &converted));
 
 	rast = rt_raster_gdal_warp(raster,
 				   NULL,
@@ -716,7 +753,7 @@ test_gdal_warp_default_signed_scale_skew(void)
 		for (int x = 0; x < rt_raster_get_width(rast); x++)
 		{
 			double value = 0;
-			CU_ASSERT_EQUAL(rt_band_get_pixel(outband, x, y, &value, NULL), ES_NONE);
+			CU_ASSERT_TRUE(rt_band_get_pixel(outband, x, y, &value, NULL));
 			if (value != 0)
 				valid_pixels++;
 			if (value == 9)
@@ -759,7 +796,7 @@ test_gdal_warp_default_signed_scale_skew(void)
 		for (int x = 0; x < rt_raster_get_width(rast); x++)
 		{
 			double value = 0;
-			CU_ASSERT_EQUAL(rt_band_get_pixel(outband, x, y, &value, NULL), ES_NONE);
+			CU_ASSERT_TRUE(rt_band_get_pixel(outband, x, y, &value, NULL));
 			if (value != 0)
 				valid_pixels++;
 			if (value == 9)
@@ -791,13 +828,13 @@ test_gdal_warp_default_signed_scale_explicit_upperleft(void)
 	double ul_y = 0;
 	double gt[6] = {0};
 	double value = 0;
-	int converted = 0;
+	bool converted = false;
 
 	raster = rt_raster_new(10, 10);
 	CU_ASSERT_FATAL(raster != NULL);
 	band = cu_add_band(raster, PT_8BUI, 1, 0);
 	CU_ASSERT_FATAL(band != NULL);
-	CU_ASSERT_EQUAL(rt_band_set_pixel(band, 2, 5, 9, &converted), ES_NONE);
+	CU_ASSERT_TRUE(rt_band_set_pixel(band, 2, 5, 9, &converted));
 
 	rast = rt_raster_gdal_warp(raster,
 				   NULL,
@@ -822,7 +859,7 @@ test_gdal_warp_default_signed_scale_explicit_upperleft(void)
 	CU_ASSERT_DOUBLE_EQUAL(gt[5], -1, DBL_EPSILON);
 	outband = rt_raster_get_band(rast, 0);
 	CU_ASSERT_FATAL(outband != NULL);
-	CU_ASSERT_EQUAL(rt_band_get_pixel(outband, 7, 5, &value, NULL), ES_NONE);
+	CU_ASSERT_TRUE(rt_band_get_pixel(outband, 7, 5, &value, NULL));
 	CU_ASSERT_DOUBLE_EQUAL(value, 9, 0);
 
 	cu_free_raster(rast);
@@ -866,9 +903,8 @@ test_gdal_warp_default_skewed_grid_covers_input(void)
 	{
 		double cell_x = 0;
 		double cell_y = 0;
-		CU_ASSERT_EQUAL(
-		    rt_raster_geopoint_to_rasterpoint(rast, corners[i][0], corners[i][1], &cell_x, &cell_y, NULL),
-		    ES_NONE);
+		CU_ASSERT_TRUE(
+		    rt_raster_geopoint_to_rasterpoint(rast, corners[i][0], corners[i][1], &cell_x, &cell_y, NULL));
 		CU_ASSERT(cell_x >= -DBL_EPSILON);
 		CU_ASSERT(cell_y >= -DBL_EPSILON);
 		CU_ASSERT(cell_x <= rt_raster_get_width(rast) + 32 * DBL_EPSILON);
@@ -901,9 +937,8 @@ test_gdal_warp_default_skewed_grid_covers_input(void)
 	{
 		double cell_x = 0;
 		double cell_y = 0;
-		CU_ASSERT_EQUAL(
-		    rt_raster_geopoint_to_rasterpoint(rast, corners[i][0], corners[i][1], &cell_x, &cell_y, NULL),
-		    ES_NONE);
+		CU_ASSERT_TRUE(
+		    rt_raster_geopoint_to_rasterpoint(rast, corners[i][0], corners[i][1], &cell_x, &cell_y, NULL));
 		CU_ASSERT(cell_x >= -DBL_EPSILON);
 		CU_ASSERT(cell_y >= -DBL_EPSILON);
 		CU_ASSERT(cell_x <= rt_raster_get_width(rast) + DBL_EPSILON);
@@ -924,7 +959,7 @@ test_gdal_warp_alignment_extent_precision(void)
 	double scale_y = -0.2;
 	double grid_x = 0.2;
 	double grid_y = 0.2;
-	int converted = 0;
+	bool converted = false;
 
 	/* Equivalent edge coordinates must not add an unnecessary pixel. */
 	raster = rt_raster_new(10, 10);
@@ -932,7 +967,7 @@ test_gdal_warp_alignment_extent_precision(void)
 	rt_raster_set_offsets(raster, 0.6, 0.6);
 	band = cu_add_band(raster, PT_8BUI, 1, 0);
 	CU_ASSERT_FATAL(band != NULL);
-	CU_ASSERT_EQUAL(rt_band_set_pixel(band, 9, 9, 9, &converted), ES_NONE);
+	CU_ASSERT_TRUE(rt_band_set_pixel(band, 9, 9, 9, &converted));
 	rast = rt_raster_gdal_warp(raster,
 				   NULL,
 				   NULL,
@@ -963,7 +998,7 @@ test_gdal_warp_alignment_extent_precision(void)
 	rt_raster_set_scale(raster, 30, -30);
 	band = cu_add_band(raster, PT_8BUI, 1, 0);
 	CU_ASSERT_FATAL(band != NULL);
-	CU_ASSERT_EQUAL(rt_band_set_pixel(band, 9, 9, 9, &converted), ES_NONE);
+	CU_ASSERT_TRUE(rt_band_set_pixel(band, 9, 9, 9, &converted));
 	scale_x = 30;
 	scale_y = -30;
 	grid_x = 999.999999;
@@ -991,9 +1026,8 @@ test_gdal_warp_alignment_extent_precision(void)
 		double corner_y = 0;
 		double cell_x = 0;
 		double cell_y = 0;
-		CU_ASSERT_EQUAL(rt_raster_cell_to_geopoint(raster, 10, 10, &corner_x, &corner_y, NULL), ES_NONE);
-		CU_ASSERT_EQUAL(rt_raster_geopoint_to_rasterpoint(rast, corner_x, corner_y, &cell_x, &cell_y, NULL),
-				ES_NONE);
+		CU_ASSERT_TRUE(rt_raster_cell_to_geopoint(raster, 10, 10, &corner_x, &corner_y, NULL));
+		CU_ASSERT_TRUE(rt_raster_geopoint_to_rasterpoint(rast, corner_x, corner_y, &cell_x, &cell_y, NULL));
 		CU_ASSERT(cell_x <= rt_raster_get_width(rast) + 32 * DBL_EPSILON);
 		CU_ASSERT(cell_y <= rt_raster_get_height(rast) + 32 * DBL_EPSILON);
 	}
@@ -1288,6 +1322,7 @@ gdal_suite_setup(void)
 	PG_ADD_TEST(suite, test_gdal_polygonize);
 	PG_ADD_TEST(suite, test_gdal_polygonize_interrupt);
 	PG_ADD_TEST(suite, test_raster_to_gdal);
+	PG_ADD_TEST(suite, test_gdal_clip_nodata);
 	PG_ADD_TEST(suite, test_gdal_to_raster);
 	PG_ADD_TEST(suite, test_gdal_warp);
 	PG_ADD_TEST(suite, test_gdal_warp_default_upperleft);

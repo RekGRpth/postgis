@@ -189,6 +189,28 @@ test_geos_intersection_rectangle_shortcut(void)
 	    "GEOMETRYCOLLECTION(CIRCULARSTRING(1 1,2 2,3 1))",
 	    "CURVEPOLYGON((1 1,1 2,2 2,2 1,1 1))",
 	    "POLYGON((1 1,1 3,3 3,3 1))",
+	    "POLYGON((3 3,1 3,1 1,3 1,3 3))",
+	    "POLYGON((3 3,3 1,1 1,1 3,3 3))",
+	    /* Overlay can rotate the start vertex of a very narrow ring. */
+	    "POLYGON((2e-20 2,1e-20 3,0.5e-20 2,1e-20 1,2e-20 2))",
+	    "POLYGON((1.0000000000000002 1,1 1.000001,1 0.999999,1.0000000000000002 1))",
+	    "POLYGON((-1 1,3 1,3 3,-1 3,-1 1))",
+	    "POLYGON((0 0,2 1,1 2,0 0))",
+	    "POLYGON((1 0,3 0,3 3,1 3,1 0))",
+	    "POLYGON((1 1,3 1,2 2,2 3,2 2,1 1))",
+	    "POLYGON((0.5 3.5,0.5 0.5,3.5 0.5,3.5 3.5,2 0.5,0.5 3.5))",
+	    "POLYGON((1 1,2 1,2 1,2 2,1 2,1 1))",
+	    /* #4688: preserve the order of disjoint shells and holes. */
+	    "POLYGON((3 3,1 3,1 1,3 1,3 3),(2 2,2 2.5,2.5 2,2 2),(1.2 1.2,1.5 1.2,1.2 1.5,1.2 1.2))",
+	    "MULTIPOLYGON(((3 3,2 3,3 2,3 3)),((1 1,1 2,2 1,1 1),(1.1 1.1,1.2 1.1,1.1 1.2,1.1 1.1)))",
+	    "MULTIPOLYGON(((1 1,1 2,2 1,1 1)))",
+	    "MULTIPOLYGON(EMPTY,((1 1,1 2,2 1,1 1)))",
+	    "POLYGON((5 5,6 5,6 6,5 5))",
+	    /* Valid rings may touch. Overlay adds the missing node. */
+	    "MULTIPOLYGON(((1 1,3 1,3 2,1 2,1 1)),((2 2,3 3,1 3,2 2)))",
+	    "POLYGON((1 1,3 1,3 3,1 3,1 1),(2 1,2.5 2,1.5 2,2 1))",
+	    "POLYGON Z((1 1 1,2 1 2,2 2 3,1 1 1))",
+	    "POLYGON M((1 1 0,2 1 1,2 2 2,1 1 0))",
 	    "POLYGON((1 1,3 3,1 3,3 1,1 1))",
 	    "TRIANGLE((1 1,2 1,1 2,1 1))",
 	    "TIN(((1 1,2 1,1 2,1 1)))",
@@ -216,11 +238,12 @@ test_geos_intersection_rectangle_shortcut(void)
 				GEOSGeometry *geos_expected = LWGEOM2GEOS(tin_expected, 0);
 				CU_ASSERT_TRUE(geos_out && geos_expected);
 				if (geos_out && geos_expected)
-					CU_ASSERT_EQUAL(GEOSEquals(geos_out, geos_expected), 1);
+					CU_ASSERT_EQUAL(GEOSEquals_r(lwgeom_geos_context(), geos_out, geos_expected),
+							1);
 				if (geos_out)
-					GEOSGeom_destroy(geos_out);
+					GEOSGeom_destroy_r(lwgeom_geos_context(), geos_out);
 				if (geos_expected)
-					GEOSGeom_destroy(geos_expected);
+					GEOSGeom_destroy_r(lwgeom_geos_context(), geos_expected);
 				lwgeom_free(tin_expected);
 			}
 			else
@@ -228,6 +251,33 @@ test_geos_intersection_rectangle_shortcut(void)
 				CU_ASSERT_TRUE((expected && out) ? lwgeom_same(out, expected) : out == expected);
 			}
 
+			lwgeom_free(expected);
+			lwgeom_free(out);
+		}
+		lwgeom_free(geom);
+	}
+	lwgeom_free(rect);
+}
+
+/* #4688: GEOS can snap away short edges or normalize -0 closure on a single ring. */
+static void
+test_geos_intersection_tiny_ring_edges(void)
+{
+	const char *cases[] = {
+	    "POLYGON((0 0,1e-200 -1e-200,1 -1,1 -2,-1 -2,-1 -1,-1e-200 -1e-200,0 0))",
+	    "POLYGON((-0 1,3 1,3 3,0 3,0 1))",
+	};
+	LWGEOM *rect = lwgeom_from_wkt("POLYGON((-10 -10,10 -10,10 10,-10 10,-10 -10))", LW_PARSER_CHECK_ALL);
+	for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+	{
+		LWGEOM *geom = lwgeom_from_wkt(cases[i], LW_PARSER_CHECK_ALL);
+		for (uint32_t reverse = 0; reverse < 2; reverse++)
+		{
+			const LWGEOM *a = reverse ? rect : geom;
+			const LWGEOM *b = reverse ? geom : rect;
+			LWGEOM *expected = lwgeom_intersection_prec(a, b, 0);
+			LWGEOM *out = lwgeom_intersection(a, b);
+			CU_ASSERT_TRUE(expected && out && lwgeom_same(out, expected));
 			lwgeom_free(expected);
 			lwgeom_free(out);
 		}
@@ -253,6 +303,14 @@ test_geos_intersection_rectangle_guards(void)
 	    {"POLYGON((0 0,1 1,0 1,1 0,0 0))", "POINT(0.1 0.5)", -1, "POINT EMPTY"},
 	    {"POLYGON Z((0 0 1,0 4 2,4 4 3,4 0 4,0 0 1))", "POINT(0 0)", -1, "POINT(0 0 1)"},
 	    {"POLYGON((0 0,0 2,2 2,2 0,0 0))", "LINESTRING(0.4 0.4,1.6 1.6)", 1, "LINESTRING(0 0,2 2)"},
+#if POSTGIS_GEOS_VERSION >= 31500
+	    /* Match overlay winding and start vertex in either argument position and drop M. */
+	    {"POLYGON((0 0,4 0,4 4,0 4,0 0))", "POLYGON((1 1,3 1,3 3,1 1))", -1, "POLYGON((1 1,3 3,3 1,1 1))"},
+	    {"POLYGON M((1 1 0,2 1 1,2 2 2,1 1 0))",
+	     "POLYGON((0 0,4 0,4 4,0 4,0 0))",
+	     -1,
+	     "POLYGON((1 1,2 2,2 1,1 1))"},
+#endif
 	};
 
 	for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
@@ -297,6 +355,63 @@ test_geos_subdivide(void)
 	lwgeom_free(geom1);
 }
 
+#if POSTGIS_GEOS_VERSION >= 31500
+/* Another GEOS user may invoke PostGIS from a progress callback. Only
+ * request interruption after the nested operation has returned. */
+struct nested_geos {
+	bool finished;
+	bool interrupted;
+};
+
+static void
+nested_progress(double fraction, const char *message, void *userdata)
+{
+	struct nested_geos *state = userdata;
+	(void)fraction;
+	(void)message;
+	if (!state->finished)
+	{
+		LWGEOM *line = lwgeom_from_wkt("LINESTRING(1 1, 0 0)", LW_PARSER_CHECK_NONE);
+		LWGEOM *normalized = lwgeom_normalize(line);
+		CU_ASSERT_PTR_NOT_NULL(normalized);
+		lwgeom_free(normalized);
+		lwgeom_free(line);
+		state->finished = true;
+	}
+}
+
+static int
+interrupt_after_nested_call(void *userdata)
+{
+	struct nested_geos *state = userdata;
+	state->interrupted = state->finished;
+	return state->interrupted;
+}
+
+static void
+test_geos_nested_interrupt(void)
+{
+	struct nested_geos state = {0};
+	GEOSContextHandle_t ctx = GEOS_init_r();
+	GEOSGeometry *boxes[] = {GEOSGeom_createRectangle_r(ctx, 0, 0, 2, 2),
+				 GEOSGeom_createRectangle_r(ctx, 1, 1, 3, 3)};
+	GEOSGeometry *input = GEOSGeom_createCollection_r(ctx, GEOS_GEOMETRYCOLLECTION, boxes, 2);
+
+	GEOSContext_setProgressCallback_r(ctx, nested_progress, &state);
+	GEOSContext_setInterruptCallback_r(ctx, interrupt_after_nested_call, &state);
+	GEOSGeometry *result = GEOSUnaryUnion_r(ctx, input);
+	GEOSContext_setInterruptCallback_r(ctx, NULL, NULL);
+	GEOSContext_setProgressCallback_r(ctx, NULL, NULL);
+	CU_ASSERT_TRUE(state.finished);
+	CU_ASSERT_TRUE(state.interrupted);
+	CU_ASSERT_PTR_NULL(result);
+	if (result)
+		GEOSGeom_destroy_r(ctx, result);
+	GEOSGeom_destroy_r(ctx, input);
+	GEOS_finish_r(ctx);
+}
+#endif
+
 /*
 ** Used by test harness to register the tests in this file.
 */
@@ -306,11 +421,15 @@ geos_suite_setup(void)
 {
 	CU_pSuite suite = CU_add_suite("geos", NULL, NULL);
 	PG_ADD_TEST(suite, test_geos_noop);
+#if POSTGIS_GEOS_VERSION >= 31500
+	PG_ADD_TEST(suite, test_geos_nested_interrupt);
+#endif
 	PG_ADD_TEST(suite, test_geos_subdivide);
 	PG_ADD_TEST(suite, test_geos_linemerge);
 	PG_ADD_TEST(suite, test_geos_offsetcurve);
 	PG_ADD_TEST(suite, test_geos_offsetcurve_crash);
 	PG_ADD_TEST(suite, test_geos_makevalid);
 	PG_ADD_TEST(suite, test_geos_intersection_rectangle_shortcut);
+	PG_ADD_TEST(suite, test_geos_intersection_tiny_ring_edges);
 	PG_ADD_TEST(suite, test_geos_intersection_rectangle_guards);
 }

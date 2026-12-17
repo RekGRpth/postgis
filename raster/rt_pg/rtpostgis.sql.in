@@ -1211,6 +1211,274 @@ CREATE OR REPLACE FUNCTION st_approxquantile(rast raster, exclude_nodata_value b
 -- None of the "valuecount" functions with "searchvalues" can be strict as "searchvalues" and "roundto" can be NULL
 -- Allowing "searchvalues" to be NULL instructs the function to count all values
 
+-- Availability: 3.8.0
+-- Missing in: 3.8.0
+CREATE TYPE raster_valuecount AS (
+	value double precision,
+	count bigint,
+	percent double precision
+);
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _st_valuecountagg_combinefn(internal, internal)
+	RETURNS internal
+	AS 'MODULE_PATHNAME', 'RASTER_valueCountAgg_combinefn'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _st_valuecountagg_serialfn(internal)
+	RETURNS bytea
+	AS 'MODULE_PATHNAME', 'RASTER_valueCountAgg_serialfn'
+	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _st_valuecountagg_deserialfn(bytea, internal)
+	RETURNS internal
+	AS 'MODULE_PATHNAME', 'RASTER_valueCountAgg_deserialfn'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _st_valuecountagg_finalfn(internal)
+	RETURNS raster_valuecount[]
+	AS 'MODULE_PATHNAME', 'RASTER_valueCountAgg_finalfn'
+	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _st_valuecountagg_transfn(internal, raster)
+	RETURNS internal
+	AS 'MODULE_PATHNAME', 'RASTER_valueCountAgg_transfn'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE AGGREGATE st_valuecountagg(raster) (
+	SFUNC = _st_valuecountagg_transfn,
+	STYPE = internal,
+	COMBINEFUNC = _st_valuecountagg_combinefn,
+	SERIALFUNC = _st_valuecountagg_serialfn,
+	DESERIALFUNC = _st_valuecountagg_deserialfn,
+	FINALFUNC = _st_valuecountagg_finalfn,
+	PARALLEL = SAFE
+);
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _st_valuecountagg_transfn(internal, raster, integer)
+	RETURNS internal
+	AS 'MODULE_PATHNAME', 'RASTER_valueCountAgg_transfn'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE AGGREGATE st_valuecountagg(raster, integer) (
+	SFUNC = _st_valuecountagg_transfn,
+	STYPE = internal,
+	COMBINEFUNC = _st_valuecountagg_combinefn,
+	SERIALFUNC = _st_valuecountagg_serialfn,
+	DESERIALFUNC = _st_valuecountagg_deserialfn,
+	FINALFUNC = _st_valuecountagg_finalfn,
+	PARALLEL = SAFE
+);
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _st_valuecountagg_transfn(internal, raster, integer, boolean)
+	RETURNS internal
+	AS 'MODULE_PATHNAME', 'RASTER_valueCountAgg_transfn'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE AGGREGATE st_valuecountagg(raster, integer, boolean) (
+	SFUNC = _st_valuecountagg_transfn,
+	STYPE = internal,
+	COMBINEFUNC = _st_valuecountagg_combinefn,
+	SERIALFUNC = _st_valuecountagg_serialfn,
+	DESERIALFUNC = _st_valuecountagg_deserialfn,
+	FINALFUNC = _st_valuecountagg_finalfn,
+	PARALLEL = SAFE
+);
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _st_valuecountagg_transfn(internal, raster, integer, double precision[])
+	RETURNS internal
+	AS 'MODULE_PATHNAME', 'RASTER_valueCountAgg_transfn'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE AGGREGATE st_valuecountagg(raster, integer, double precision[]) (
+	SFUNC = _st_valuecountagg_transfn,
+	STYPE = internal,
+	COMBINEFUNC = _st_valuecountagg_combinefn,
+	SERIALFUNC = _st_valuecountagg_serialfn,
+	DESERIALFUNC = _st_valuecountagg_deserialfn,
+	FINALFUNC = _st_valuecountagg_finalfn,
+	PARALLEL = SAFE
+);
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _st_valuecountagg_transfn(internal, raster, integer, boolean, double precision[])
+	RETURNS internal
+	AS 'MODULE_PATHNAME', 'RASTER_valueCountAgg_transfn'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE AGGREGATE st_valuecountagg(raster, integer, boolean, double precision[]) (
+	SFUNC = _st_valuecountagg_transfn,
+	STYPE = internal,
+	COMBINEFUNC = _st_valuecountagg_combinefn,
+	SERIALFUNC = _st_valuecountagg_serialfn,
+	DESERIALFUNC = _st_valuecountagg_deserialfn,
+	FINALFUNC = _st_valuecountagg_finalfn,
+	PARALLEL = SAFE
+);
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _st_valuecountagg_transfn(internal, raster, integer, boolean, double precision[], double precision)
+	RETURNS internal
+	AS 'MODULE_PATHNAME', 'RASTER_valueCountAgg_transfn'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE AGGREGATE st_valuecountagg(raster, integer, boolean, double precision[], double precision) (
+	SFUNC = _st_valuecountagg_transfn,
+	STYPE = internal,
+	COMBINEFUNC = _st_valuecountagg_combinefn,
+	SERIALFUNC = _st_valuecountagg_serialfn,
+	DESERIALFUNC = _st_valuecountagg_deserialfn,
+	FINALFUNC = _st_valuecountagg_finalfn,
+	PARALLEL = SAFE
+);
+
+-- Availability: 3.8.0
+-- Missing in: 3.8.0
+CREATE TYPE raster_quantile AS (
+	quantile double precision,
+	value double precision
+);
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _st_quantileagg_finalfn(internal)
+	RETURNS raster_quantile[]
+	AS 'MODULE_PATHNAME', 'RASTER_quantileAgg_finalfn'
+	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE AGGREGATE st_quantileagg(raster) (
+	SFUNC = _st_valuecountagg_transfn,
+	STYPE = internal,
+	COMBINEFUNC = _st_valuecountagg_combinefn,
+	SERIALFUNC = _st_valuecountagg_serialfn,
+	DESERIALFUNC = _st_valuecountagg_deserialfn,
+	FINALFUNC = _st_quantileagg_finalfn,
+	PARALLEL = SAFE
+);
+
+-- Availability: 3.8.0
+CREATE AGGREGATE st_quantileagg(raster, integer) (
+	SFUNC = _st_valuecountagg_transfn,
+	STYPE = internal,
+	COMBINEFUNC = _st_valuecountagg_combinefn,
+	SERIALFUNC = _st_valuecountagg_serialfn,
+	DESERIALFUNC = _st_valuecountagg_deserialfn,
+	FINALFUNC = _st_quantileagg_finalfn,
+	PARALLEL = SAFE
+);
+
+-- Availability: 3.8.0
+CREATE AGGREGATE st_quantileagg(raster, integer, boolean) (
+	SFUNC = _st_valuecountagg_transfn,
+	STYPE = internal,
+	COMBINEFUNC = _st_valuecountagg_combinefn,
+	SERIALFUNC = _st_valuecountagg_serialfn,
+	DESERIALFUNC = _st_valuecountagg_deserialfn,
+	FINALFUNC = _st_quantileagg_finalfn,
+	PARALLEL = SAFE
+);
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _st_quantileagg_transfn(internal, raster, integer, boolean, double precision[])
+	RETURNS internal
+	AS 'MODULE_PATHNAME', 'RASTER_quantileAgg_transfn'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE AGGREGATE st_quantileagg(raster, integer, boolean, double precision[]) (
+	SFUNC = _st_quantileagg_transfn,
+	STYPE = internal,
+	COMBINEFUNC = _st_valuecountagg_combinefn,
+	SERIALFUNC = _st_valuecountagg_serialfn,
+	DESERIALFUNC = _st_valuecountagg_deserialfn,
+	FINALFUNC = _st_quantileagg_finalfn,
+	PARALLEL = SAFE
+);
+
+-- Availability: 3.8.0
+-- Missing in: 3.8.0
+CREATE TYPE raster_histogram AS (
+	min double precision,
+	max double precision,
+	count bigint,
+	percent double precision
+);
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _st_histogramagg_finalfn(internal)
+	RETURNS raster_histogram[]
+	AS 'MODULE_PATHNAME', 'RASTER_histogramAgg_finalfn'
+	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE AGGREGATE st_histogramagg(raster) (
+	SFUNC = _st_valuecountagg_transfn,
+	STYPE = internal,
+	COMBINEFUNC = _st_valuecountagg_combinefn,
+	SERIALFUNC = _st_valuecountagg_serialfn,
+	DESERIALFUNC = _st_valuecountagg_deserialfn,
+	FINALFUNC = _st_histogramagg_finalfn,
+	PARALLEL = SAFE
+);
+
+-- Availability: 3.8.0
+CREATE AGGREGATE st_histogramagg(raster, integer) (
+	SFUNC = _st_valuecountagg_transfn,
+	STYPE = internal,
+	COMBINEFUNC = _st_valuecountagg_combinefn,
+	SERIALFUNC = _st_valuecountagg_serialfn,
+	DESERIALFUNC = _st_valuecountagg_deserialfn,
+	FINALFUNC = _st_histogramagg_finalfn,
+	PARALLEL = SAFE
+);
+
+-- Availability: 3.8.0
+CREATE AGGREGATE st_histogramagg(raster, integer, boolean) (
+	SFUNC = _st_valuecountagg_transfn,
+	STYPE = internal,
+	COMBINEFUNC = _st_valuecountagg_combinefn,
+	SERIALFUNC = _st_valuecountagg_serialfn,
+	DESERIALFUNC = _st_valuecountagg_deserialfn,
+	FINALFUNC = _st_histogramagg_finalfn,
+	PARALLEL = SAFE
+);
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _st_histogramagg_transfn(internal, raster, integer, boolean, double precision[])
+	RETURNS internal
+	AS 'MODULE_PATHNAME', 'RASTER_histogramAgg_transfn'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _st_histogramagg_combinefn(internal, internal)
+	RETURNS internal
+	AS 'MODULE_PATHNAME', 'RASTER_histogramAgg_combinefn'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE AGGREGATE st_histogramagg(raster, integer, boolean, double precision[]) (
+	SFUNC = _st_histogramagg_transfn,
+	STYPE = internal,
+	COMBINEFUNC = _st_histogramagg_combinefn,
+	SERIALFUNC = _st_valuecountagg_serialfn,
+	DESERIALFUNC = _st_valuecountagg_deserialfn,
+	FINALFUNC = _st_histogramagg_finalfn,
+	PARALLEL = SAFE
+);
+
 CREATE OR REPLACE FUNCTION _st_valuecount(
 	rast raster, nband integer DEFAULT 1,
 	exclude_nodata_value boolean DEFAULT TRUE,
@@ -7135,6 +7403,26 @@ CREATE OR REPLACE FUNCTION ST_KernelDensity(ref raster, points geomval[], bandwi
 	AS 'MODULE_PATHNAME', 'RASTER_kernelDensity'
 	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE;
 
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION st_union(rasters raster[], uniontype text DEFAULT 'LAST')
+	RETURNS raster
+	AS $$
+		SELECT @extschema@.ST_Union(rast, uniontype ORDER BY ord)
+		FROM unnest($1) WITH ORDINALITY AS inputs(rast, ord)
+	$$
+	LANGUAGE 'sql' IMMUTABLE PARALLEL SAFE;
+
+-- A third argument would make ST_Union(rast, '1', 'SUM') ambiguous
+-- with the band aggregate. Use ST_Union(raster[], text) for other union types.
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION st_union(rast1 raster, rast2 raster)
+	RETURNS raster
+	AS $$
+		SELECT @extschema@.ST_Union(rast, 'LAST'::text ORDER BY ord)
+		FROM (VALUES (1, $1), (2, $2)) AS inputs(ord, rast)
+	$$
+	LANGUAGE 'sql' IMMUTABLE PARALLEL SAFE;
+
 -----------------------------------------------------------------------
 -- ST_AsRasterAgg aggregate
 ----------------------------------------------------------------------{
@@ -7269,6 +7557,20 @@ CREATE OR REPLACE FUNCTION st_clip(
 	RETURNS raster AS
 	$$ SELECT @extschema@.ST_Clip(rast, NULL, geom, ARRAY[nodataval]::float8[], crop, touched) $$
 	LANGUAGE 'sql' IMMUTABLE PARALLEL SAFE;
+
+-- A bare WKT literal or NULL used to resolve to geometry. With geometry[]
+-- also available, PostgreSQL needs a string candidate for the unknown
+-- argument. Keep the original single-geometry defaults, including crop=true.
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION st_clip(rast raster, geom text, nodataval double precision)
+	RETURNS raster AS
+	$$ SELECT @extschema@.ST_Clip(rast, geom::@extschema@.geometry, nodataval) $$
+	LANGUAGE 'sql' IMMUTABLE PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION st_clip(rast raster, geom geometry[], nodataval double precision)
+	RETURNS raster AS 'MODULE_PATHNAME', 'RASTER_clip_geom_array'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE COST 100;
 
 -- Availability: 2.0.0
 -- Availability: 3.5.0 - added touched parameter

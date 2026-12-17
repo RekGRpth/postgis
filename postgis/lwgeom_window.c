@@ -30,6 +30,8 @@
 /* PostgreSQL */
 #include "postgres.h"
 #include "funcapi.h"
+#include "miscadmin.h"
+#include "utils/memutils.h"
 #include "windowapi.h"
 #include "utils/builtins.h"
 
@@ -118,6 +120,31 @@ read_geos_from_partition(WindowObject win_obj, uint32_t i, bool* is_null)
 	return gg;
 }
 
+/* Release GEOS allocations if a PostgreSQL error interrupts clustering. */
+static int
+pgis_union_dbscan(LWGEOM **geoms,
+		  uint32_t ngeoms,
+		  UNIONFIND *uf,
+		  double tolerance,
+		  uint32_t minpoints,
+		  uint8_t **in_a_cluster)
+{
+	struct DBSCANIndex *index = dbscan_index_create();
+	volatile int result;
+
+	PG_TRY();
+	{
+		result = union_dbscan_with_index(index, geoms, ngeoms, uf, tolerance, minpoints, in_a_cluster);
+	}
+	PG_FINALLY();
+	{
+		dbscan_index_destroy(index);
+	}
+	PG_END_TRY();
+
+	return result;
+}
+
 extern Datum ST_ClusterDBSCAN(PG_FUNCTION_ARGS);
 PG_FUNCTION_INFO_V1(ST_ClusterDBSCAN);
 Datum ST_ClusterDBSCAN(PG_FUNCTION_ARGS)
@@ -154,7 +181,6 @@ Datum ST_ClusterDBSCAN(PG_FUNCTION_ARGS)
 			lwpgerror("Minpoints must be a positive number, got %d", minpoints);
 		}
 
-		initGEOS(lwpgnotice, lwgeom_geos_error);
 		geoms = lwalloc(ngeoms * sizeof(LWGEOM*));
 		uf = UF_create(ngeoms);
 		for (i = 0; i < ngeoms; i++)
@@ -170,7 +196,8 @@ Datum ST_ClusterDBSCAN(PG_FUNCTION_ARGS)
 			}
 		}
 
-		if (union_dbscan(geoms, ngeoms, uf, tolerance, minpoints, minpoints > 1 ? &is_in_cluster : NULL) == LW_SUCCESS)
+		if (pgis_union_dbscan(geoms, ngeoms, uf, tolerance, minpoints, minpoints > 1 ? &is_in_cluster : NULL) ==
+		    LW_SUCCESS)
 			context->is_error = LW_FALSE;
 
 		for (i = 0; i < ngeoms; i++)
@@ -262,9 +289,7 @@ Datum ST_ClusterWithinWin(PG_FUNCTION_ARGS)
 			}
 		}
 
-		initGEOS(lwpgnotice, lwgeom_geos_error);
-
-		if (union_dbscan(geoms, ngeoms, uf, tolerance, 1, NULL) == LW_SUCCESS)
+		if (pgis_union_dbscan(geoms, ngeoms, uf, tolerance, 1, NULL) == LW_SUCCESS)
 			context->is_error = LW_FALSE;
 
 		for (i = 0; i < ngeoms; i++)
@@ -307,7 +332,7 @@ Datum ST_ClusterIntersectingWin(PG_FUNCTION_ARGS)
 
 		context->is_error = LW_TRUE; /* until proven otherwise */
 
-		initGEOS(lwpgnotice, lwgeom_geos_error);
+		lwgeom_geos_init(lwpgnotice);
 
 		for (i = 0; i < ngeoms; i++)
 		{
@@ -327,7 +352,7 @@ Datum ST_ClusterIntersectingWin(PG_FUNCTION_ARGS)
 
 		for (i = 0; i < ngeoms; i++)
 		{
-			GEOSGeom_destroy(geoms[i]);
+			GEOSGeom_destroy_r(lwgeom_geos_context(), geoms[i]);
 		}
 		lwfree(geoms);
 
@@ -409,7 +434,7 @@ cluster_geography_win(PG_FUNCTION_ARGS)
 			SPHEROID spheroid;
 			UNIONFIND *uf = UF_create(count);
 			spheroid_init_from_srid(srid, &spheroid);
-			initGEOS(lwpgnotice, lwgeom_geos_error);
+			lwgeom_geos_init(lwpgnotice);
 			if (union_geography_pairs(geoms, count, uf, &spheroid, tolerance) != LW_SUCCESS)
 				elog(ERROR, "Error performing geography clustering");
 			store_cluster_ids(context, uf);
@@ -470,7 +495,7 @@ Datum ST_ClusterRelateWin(PG_FUNCTION_ARGS)
 		matrix = text_to_cstring(txtIm);
 
 		context->is_error = LW_TRUE; /* until proven otherwise */
-		initGEOS(lwpgnotice, lwgeom_geos_error);
+		lwgeom_geos_init(lwpgnotice);
 
 		for (i = 0; i < ngeoms; i++)
 		{
@@ -490,7 +515,7 @@ Datum ST_ClusterRelateWin(PG_FUNCTION_ARGS)
 
 		for (i = 0; i < ngeoms; i++)
 		{
-			GEOSGeom_destroy(geoms[i]);
+			GEOSGeom_destroy_r(lwgeom_geos_context(), geoms[i]);
 		}
 		pfree(geoms);
 		pfree(matrix);
@@ -623,6 +648,265 @@ Datum ST_ClusterKMeans(PG_FUNCTION_ARGS)
 	PG_RETURN_INT32(context->result[curpos]);
 }
 
+#if POSTGIS_GEOS_VERSION >= 31200
+
+/*
+ * ST_VoronoiCell builds one diagram for the whole partition using GEOS >= 3.12
+ * ordered Voronoi output over sorted deduplicated XY sites. Keep each row's
+ * unique cell index so duplicate XY rows share one serialized polygon and
+ * NULL/empty rows map to -1.
+ */
+typedef struct {
+	POINT4D point;
+	int row;
+} VoronoiSite;
+
+typedef struct {
+	bool ready;
+	GSERIALIZED **unique_cells;
+	int32_t row_cell_idx[FLEXIBLE_ARRAY_MEMBER];
+} VoronoiWindow;
+
+static int
+voronoi_site_compare(const void *left, const void *right)
+{
+	const VoronoiSite *a = (const VoronoiSite *)left;
+	const VoronoiSite *b = (const VoronoiSite *)right;
+
+	if (a->point.x != b->point.x)
+		return (a->point.x > b->point.x) - (a->point.x < b->point.x);
+	if (a->point.y != b->point.y)
+		return (a->point.y > b->point.y) - (a->point.y < b->point.y);
+	return (a->row > b->row) - (a->row < b->row);
+}
+
+/** Read this row's extend_to argument. Return false for the default extent. */
+static bool
+voronoi_read_window_args(WindowObject win, int row, GBOX *extent)
+{
+	bool is_null;
+	Datum arg = WinGetFuncArgInPartition(win, 1, row, WINDOW_SEEK_HEAD, false, &is_null, NULL);
+	GSERIALIZED *geom;
+	LWGEOM *lwgeom;
+	bool has_extent;
+
+	if (is_null)
+		return false;
+	geom = (GSERIALIZED *)PG_DETOAST_DATUM(arg);
+	lwgeom = lwgeom_from_gserialized(geom);
+	if ((Pointer)geom != DatumGetPointer(arg))
+		pfree(geom);
+	/* Compute double-precision bounds directly; gserialized_get_gbox_p rounds Infinity to FLT_MAX. */
+	has_extent = lwgeom && !lwgeom_is_empty(lwgeom) && lwgeom_calculate_gbox(lwgeom, extent) == LW_SUCCESS;
+	if (lwgeom)
+		lwgeom_free(lwgeom);
+	if (!has_extent || !isfinite(extent->xmin) || !isfinite(extent->ymin) || !isfinite(extent->xmax) ||
+	    !isfinite(extent->ymax))
+		lwpgerror("ST_VoronoiCell requires a finite non-empty extent");
+	return true;
+}
+
+static inline bool
+voronoi_extent_equals(const GBOX *a, const GBOX *b)
+{ return a->xmin == b->xmin && a->xmax == b->xmax && a->ymin == b->ymin && a->ymax == b->ymax; }
+
+/**
+ * Collect the sites and check the parameters shared by the partition.
+ * Even a row without a site can supply a different extent.
+ * Only the XY bounds of extend_to affect the diagram.
+ */
+static int
+voronoi_read_sites(WindowObject win, int rows, VoronoiSite *sites, int32_t *srid, GBOX *box, bool *has_box)
+{
+	int nsites = 0;
+
+	*has_box = voronoi_read_window_args(win, 0, box);
+	for (int row = 0; row < rows; row++)
+	{
+		bool is_null;
+		Datum arg;
+		GSERIALIZED *geom;
+
+		CHECK_FOR_INTERRUPTS();
+		if (row > 0)
+		{
+			GBOX extent;
+			bool has_extent = voronoi_read_window_args(win, row, &extent);
+			if (has_extent != *has_box || (has_extent && !voronoi_extent_equals(box, &extent)))
+				lwpgerror("ST_VoronoiCell requires the same extent throughout a partition");
+		}
+
+		arg = WinGetFuncArgInPartition(win, 0, row, WINDOW_SEEK_HEAD, false, &is_null, NULL);
+		if (is_null)
+			continue;
+		geom = (GSERIALIZED *)PG_DETOAST_DATUM(arg);
+		if (gserialized_get_type(geom) != POINTTYPE)
+			lwpgerror("ST_VoronoiCell requires Point input");
+
+		if (!gserialized_is_empty(geom))
+		{
+			POINT4D point;
+			int32_t input_srid = gserialized_get_srid(geom);
+			if (nsites == 0)
+				*srid = input_srid;
+			else if (input_srid != *srid)
+				lwpgerror("ST_VoronoiCell requires the same SRID for all sites in a partition");
+
+			if (!gserialized_peek_first_point(geom, &point) || !isfinite(point.x) || !isfinite(point.y))
+				lwpgerror("ST_VoronoiCell requires finite point coordinates");
+
+			/*
+			 * Equal XY sites must also have identical coordinates in GEOS.
+			 * Adding zero is optimized away under -fno-signed-zeros.
+			 */
+			point.x = copysign(point.x, point.x == 0.0 ? 1.0 : point.x);
+			point.y = copysign(point.y, point.y == 0.0 ? 1.0 : point.y);
+			sites[nsites++] = (VoronoiSite){{point.x, point.y, 0, 0}, row};
+		}
+		if ((Pointer)geom != DatumGetPointer(arg))
+			pfree(geom);
+	}
+	return nsites;
+}
+
+static void
+voronoi_compute_partition(WindowObject win, VoronoiWindow *context, int rows)
+{
+	VoronoiSite *sites = palloc(rows * sizeof(*sites));
+	int32_t srid = SRID_UNKNOWN;
+	GBOX extent;
+	bool has_extent;
+	int nsites;
+
+	for (int row = 0; row < rows; row++)
+		context->row_cell_idx[row] = -1;
+
+	nsites = voronoi_read_sites(win, rows, sites, &srid, &extent, &has_extent);
+
+	if (nsites >= 2)
+	{
+		LWMPOINT *mpoint;
+		LWGEOM *diagram;
+		LWCOLLECTION *cells;
+		MemoryContext partition_context = GetMemoryChunkContext(context);
+		int nunique = 0;
+		int flags = 0;
+
+		/*
+		 * Sort sites by XY so diagram construction does not depend on
+		 * window row order, then deduplicate identical XY sites.
+		 */
+		qsort(sites, nsites, sizeof(*sites), voronoi_site_compare);
+		for (int i = 0; i < nsites; i++)
+		{
+			int row = sites[i].row;
+			if (nunique == 0 || sites[i].point.x != sites[nunique - 1].point.x ||
+			    sites[i].point.y != sites[nunique - 1].point.y)
+				sites[nunique++].point = sites[i].point;
+			context->row_cell_idx[row] = nunique - 1;
+		}
+
+		mpoint = lwmpoint_construct_empty(srid, 0, 0);
+		if (nunique == 1)
+		{
+			/*
+			 * GEOS PRESERVE_ORDER rejects duplicate coordinates; build a
+			 * 2-point multipoint without ordering for a single unique site.
+			 */
+			lwmpoint_add_lwpoint(mpoint, lwpoint_make(srid, 0, 0, &sites[0].point));
+			lwmpoint_add_lwpoint(mpoint, lwpoint_make(srid, 0, 0, &sites[0].point));
+		}
+		else
+		{
+			for (int i = 0; i < nunique; i++)
+				lwmpoint_add_lwpoint(mpoint, lwpoint_make(srid, 0, 0, &sites[i].point));
+			flags = GEOS_VORONOI_PRESERVE_ORDER;
+		}
+
+		diagram = lwgeom_voronoi_diagram(lwmpoint_as_lwgeom(mpoint), has_extent ? &extent : NULL, 0.0, flags);
+		lwmpoint_free(mpoint);
+		if (!diagram)
+			lwpgerror("ST_VoronoiCell could not compute a Voronoi diagram");
+		if (diagram->type != COLLECTIONTYPE)
+			lwpgerror("ST_VoronoiCell expected a Voronoi collection");
+
+		cells = (LWCOLLECTION *)diagram;
+		if (nunique == 1)
+		{
+			if (cells->ngeoms > 1)
+				lwpgerror("ST_VoronoiCell received an unexpected number of cells");
+			if (cells->ngeoms == 1 && cells->geoms[0]->type == POLYGONTYPE)
+			{
+				MemoryContext oldcontext = MemoryContextSwitchTo(partition_context);
+				context->unique_cells = palloc0(sizeof(*context->unique_cells));
+				lwgeom_set_srid(cells->geoms[0], srid);
+				context->unique_cells[0] = geometry_serialize(cells->geoms[0]);
+				MemoryContextSwitchTo(oldcontext);
+			}
+		}
+		else if (cells->ngeoms)
+		{
+			MemoryContext oldcontext;
+			if (cells->ngeoms != (uint32_t)nunique)
+				lwpgerror("ST_VoronoiCell received an unexpected number of cells");
+
+			oldcontext = MemoryContextSwitchTo(partition_context);
+			context->unique_cells = palloc0(nunique * sizeof(*context->unique_cells));
+			for (int i = 0; i < nunique; i++)
+			{
+				LWGEOM *cell = cells->geoms[i];
+				CHECK_FOR_INTERRUPTS();
+				if (cell->type != POLYGONTYPE)
+					continue;
+				lwgeom_set_srid(cell, srid);
+				context->unique_cells[i] = geometry_serialize(cell);
+			}
+			MemoryContextSwitchTo(oldcontext);
+		}
+		lwgeom_free(diagram);
+	}
+	pfree(sites);
+}
+
+#endif /* POSTGIS_GEOS_VERSION >= 31200 */
+
+extern Datum ST_VoronoiCell(PG_FUNCTION_ARGS);
+PG_FUNCTION_INFO_V1(ST_VoronoiCell);
+Datum
+ST_VoronoiCell(PG_FUNCTION_ARGS)
+{
+#if POSTGIS_GEOS_VERSION < 31200
+	lwpgerror(
+	    "The GEOS version this PostGIS binary "
+	    "was compiled against (%d) doesn't support "
+	    "'ST_VoronoiCell' function (3.12.0+ required)",
+	    POSTGIS_GEOS_VERSION);
+	PG_RETURN_NULL();
+#else
+	WindowObject win = PG_WINDOW_OBJECT();
+	int64_t rows = WinGetPartitionRowCount(win);
+	int64_t row = WinGetCurrentPosition(win);
+	VoronoiWindow *context;
+	int32_t cell_idx;
+
+	if (rows > (int64_t)(MaxAllocSize / sizeof(VoronoiSite)))
+		lwpgerror("ST_VoronoiCell partition is too large");
+	context = WinGetPartitionLocalMemory(
+	    win, offsetof(VoronoiWindow, row_cell_idx) + rows * sizeof(*context->row_cell_idx));
+	if (!context->ready)
+	{
+		voronoi_compute_partition(win, context, rows);
+		context->ready = true;
+	}
+
+	/* All cells are cached, so the executor may discard earlier input rows. */
+	WinSetMarkPosition(win, row);
+	cell_idx = context->row_cell_idx[row];
+	if (cell_idx < 0 || !context->unique_cells || !context->unique_cells[cell_idx])
+		PG_RETURN_NULL();
+	PG_RETURN_POINTER(context->unique_cells[cell_idx]);
+#endif
+}
 
 /********************************************************************************
  * GEOS Coverage Functions
@@ -648,7 +932,7 @@ coverage_destroy_geoms(GEOSGeometry **geoms, uint32 ngeoms)
 	for (uint32 i = 0; i < ngeoms; i++)
 	{
 		if(geoms[i])
-			GEOSGeom_destroy(geoms[i]);
+			GEOSGeom_destroy_r(lwgeom_geos_context(), geoms[i]);
 	}
 }
 
@@ -756,9 +1040,7 @@ coverage_read_partition_into_collection(
 	 * objects, leaving just the geoms array, which
 	 * will be cleaned up on function exit.
 	 */
-	geos = GEOSGeom_createCollection(
-		GEOS_GEOMETRYCOLLECTION,
-		geoms, ngeoms);
+	geos = GEOSGeom_createCollection_r(lwgeom_geos_context(), GEOS_GEOMETRYCOLLECTION, geoms, ngeoms);
 
 	/*
 	 * If the creation failed, the objects will still be
@@ -854,7 +1136,7 @@ coverage_window_calculation(PG_FUNCTION_ARGS, int mode)
 			PG_RETURN_NULL();
 		}
 
-		initGEOS(lwpgnotice, lwgeom_geos_error);
+		lwgeom_geos_init(lwpgnotice);
 
 		input = coverage_read_partition_into_collection(winobj, context);
 		if (!input)
@@ -875,14 +1157,14 @@ coverage_window_calculation(PG_FUNCTION_ARGS, int mode)
 				simplifyBoundary = DatumGetBool(d);
 
 			/* GEOSCoverageSimplifyVW is "preserveBoundary" so we invert simplifyBoundary */
-			output = GEOSCoverageSimplifyVW(input, tolerance, !simplifyBoundary);
+			output = GEOSCoverageSimplifyVW_r(lwgeom_geos_context(), input, tolerance, !simplifyBoundary);
 		}
 		else if (mode == COVERAGE_ISVALID)
 		{
 			double tolerance = 0.0;
 			d = WinGetFuncArgCurrent(winobj, 1, &isnull);
 			if (!isnull) tolerance = DatumGetFloat8(d);
-			GEOSCoverageIsValid(input, tolerance, &output);
+			GEOSCoverageIsValid_r(lwgeom_geos_context(), input, tolerance, &output);
 		}
 
 #if POSTGIS_GEOS_VERSION >= 31400
@@ -916,17 +1198,18 @@ coverage_window_calculation(PG_FUNCTION_ARGS, int mode)
 				HANDLE_GEOS_ERROR("Invalid OverlapMergeStrategy");
 			}
 
-			params = GEOSCoverageCleanParams_create();
-			GEOSCoverageCleanParams_setGapMaximumWidth(params, gapMaximumWidth);
-			GEOSCoverageCleanParams_setSnappingDistance(params, snappingDistance);
-			if (!GEOSCoverageCleanParams_setOverlapMergeStrategy(params, overlapMergeStrategy))
+			params = GEOSCoverageCleanParams_create_r(lwgeom_geos_context());
+			GEOSCoverageCleanParams_setGapMaximumWidth_r(lwgeom_geos_context(), params, gapMaximumWidth);
+			GEOSCoverageCleanParams_setSnappingDistance_r(lwgeom_geos_context(), params, snappingDistance);
+			if (!GEOSCoverageCleanParams_setOverlapMergeStrategy_r(
+				lwgeom_geos_context(), params, overlapMergeStrategy))
 			{
-				GEOSCoverageCleanParams_destroy(params);
+				GEOSCoverageCleanParams_destroy_r(lwgeom_geos_context(), params);
 				HANDLE_GEOS_ERROR("Invalid OverlapMergeStrategy");
 			}
 
-			output = GEOSCoverageCleanWithParams(input, params);
-			GEOSCoverageCleanParams_destroy(params);
+			output = GEOSCoverageCleanWithParams_r(lwgeom_geos_context(), input, params);
+			GEOSCoverageCleanParams_destroy_r(lwgeom_geos_context(), params);
 		}
 #endif
 		else
@@ -934,7 +1217,7 @@ coverage_window_calculation(PG_FUNCTION_ARGS, int mode)
 			elog(ERROR, "Unknown mode, never get here");
 		}
 
-		GEOSGeom_destroy(input);
+		GEOSGeom_destroy_r(lwgeom_geos_context(), input);
 
 		if (!output)
 		{
@@ -942,9 +1225,9 @@ coverage_window_calculation(PG_FUNCTION_ARGS, int mode)
 		}
 
 		oldcontext = MemoryContextSwitchTo(uppercontext);
-		context->geom = (LWCOLLECTION *) GEOS2LWGEOM(output, GEOSHasZ(output));
+		context->geom = (LWCOLLECTION *)GEOS2LWGEOM(output, GEOSHasZ_r(lwgeom_geos_context(), output));
 		MemoryContextSwitchTo(oldcontext);
-		GEOSGeom_destroy(output);
+		GEOSGeom_destroy_r(lwgeom_geos_context(), output);
 
 		context->isdone = true;
 	}
@@ -1081,7 +1364,7 @@ Datum ST_CoverageUnion(PG_FUNCTION_ARGS)
 	/* Convert all geometries into GEOSGeometry array */
 	geoms = palloc(sizeof(GEOSGeometry *) * nelems);
 
-	initGEOS(lwpgnotice, lwgeom_geos_error);
+	lwgeom_geos_init(lwpgnotice);
 
 	while (array_iterate(iterator, &value, &isnull))
 	{
@@ -1110,9 +1393,7 @@ Datum ST_CoverageUnion(PG_FUNCTION_ARGS)
 		PG_RETURN_NULL();
 	}
 
-	geos = GEOSGeom_createCollection(
-		GEOS_GEOMETRYCOLLECTION,
-		geoms, ngeoms);
+	geos = GEOSGeom_createCollection_r(lwgeom_geos_context(), GEOS_GEOMETRYCOLLECTION, geoms, ngeoms);
 
 	if (!geos)
 	{
@@ -1120,15 +1401,15 @@ Datum ST_CoverageUnion(PG_FUNCTION_ARGS)
 		HANDLE_GEOS_ERROR("Geometry could not be converted");
 	}
 
-	GEOSSetSRID(geos, srid);
+	GEOSSetSRID_r(lwgeom_geos_context(), geos, srid);
 
-	geos_result = GEOSCoverageUnion(geos);
-	GEOSGeom_destroy(geos);
+	geos_result = GEOSCoverageUnion_r(lwgeom_geos_context(), geos);
+	GEOSGeom_destroy_r(lwgeom_geos_context(), geos);
 	if (!geos_result)
 		HANDLE_GEOS_ERROR("Error computing coverage union");
 
 	result = GEOS2POSTGIS(geos_result, LW_FALSE);
-	GEOSGeom_destroy(geos_result);
+	GEOSGeom_destroy_r(lwgeom_geos_context(), geos_result);
 
 	PG_RETURN_POINTER(result);
 }
@@ -1160,19 +1441,19 @@ Datum ST_CoverageEdges(PG_FUNCTION_ARGS)
 	if (gserialized_is_empty(gser))
 		PG_RETURN_NULL();
 
-	initGEOS(lwpgnotice, lwgeom_geos_error);
+	lwgeom_geos_init(lwpgnotice);
 
 	geos = POSTGIS2GEOS(gser);
 	if (!geos)
 		HANDLE_GEOS_ERROR("Geometry could not be converted");
 
-	geos_result = GEOSCoverageEdges(geos, edgetype);
-	GEOSGeom_destroy(geos);
+	geos_result = GEOSCoverageEdges_r(lwgeom_geos_context(), geos, edgetype);
+	GEOSGeom_destroy_r(lwgeom_geos_context(), geos);
 	if (!geos_result)
 		HANDLE_GEOS_ERROR("Error computing coverage edges");
 
 	result = GEOS2POSTGIS(geos_result, LW_FALSE);
-	GEOSGeom_destroy(geos_result);
+	GEOSGeom_destroy_r(lwgeom_geos_context(), geos_result);
 
 	PG_RETURN_POINTER(result);
 #endif
@@ -1212,7 +1493,7 @@ Datum ST_CoverageEdges_array(PG_FUNCTION_ARGS)
 	/* Convert all geometries into GEOSGeometry array */
 	geoms = palloc(sizeof(GEOSGeometry *) * nelems);
 
-	initGEOS(lwpgnotice, lwgeom_geos_error);
+	lwgeom_geos_init(lwpgnotice);
 
 	while (array_iterate(iterator, &value, &isnull))
 	{
@@ -1241,9 +1522,7 @@ Datum ST_CoverageEdges_array(PG_FUNCTION_ARGS)
 		PG_RETURN_NULL();
 	}
 
-	geos = GEOSGeom_createCollection(
-		GEOS_GEOMETRYCOLLECTION,
-		geoms, ngeoms);
+	geos = GEOSGeom_createCollection_r(lwgeom_geos_context(), GEOS_GEOMETRYCOLLECTION, geoms, ngeoms);
 
 	if (!geos)
 	{
@@ -1251,15 +1530,15 @@ Datum ST_CoverageEdges_array(PG_FUNCTION_ARGS)
 		HANDLE_GEOS_ERROR("Geometry could not be converted");
 	}
 
-	GEOSSetSRID(geos, srid);
+	GEOSSetSRID_r(lwgeom_geos_context(), geos, srid);
 
-	geos_result = GEOSCoverageEdges(geos, edgetype);
-	GEOSGeom_destroy(geos);
+	geos_result = GEOSCoverageEdges_r(lwgeom_geos_context(), geos, edgetype);
+	GEOSGeom_destroy_r(lwgeom_geos_context(), geos);
 	if (!geos_result)
 		HANDLE_GEOS_ERROR("Error computing coverage edges");
 
 	result = GEOS2POSTGIS(geos_result, LW_FALSE);
-	GEOSGeom_destroy(geos_result);
+	GEOSGeom_destroy_r(lwgeom_geos_context(), geos_result);
 
 	PG_RETURN_POINTER(result);
 #endif
@@ -1291,7 +1570,7 @@ Datum ST_MinimumSpanningTree(PG_FUNCTION_ARGS)
 
 		context->is_error = LW_TRUE; /* until proven otherwise */
 
-		initGEOS(lwpgnotice, lwgeom_geos_error);
+		lwgeom_geos_init(lwpgnotice);
 
 		for (i = 0; i < ngeoms; i++)
 		{
@@ -1313,7 +1592,8 @@ Datum ST_MinimumSpanningTree(PG_FUNCTION_ARGS)
 		/* Note: GEOSMinimumSpanningTree signature assumed:
 		   size_t* GEOSMinimumSpanningTree(GEOSGeometry* const* geoms, size_t ngeoms);
 		*/
-		cluster_ids = GEOSMinimumSpanningTree((const GEOSGeometry * const *)geoms, ngeoms);
+		cluster_ids =
+		    GEOSMinimumSpanningTree_r(lwgeom_geos_context(), (const GEOSGeometry *const *)geoms, ngeoms);
 
 		if (cluster_ids)
 		{
@@ -1323,7 +1603,7 @@ Datum ST_MinimumSpanningTree(PG_FUNCTION_ARGS)
 				context->clusters[i].cluster_id = (uint32_t)cluster_ids[i];
 			}
 			/* Release the array returned by GEOS */
-			GEOSFree(cluster_ids);
+			GEOSFree_r(lwgeom_geos_context(), cluster_ids);
 		}
 		else
 		{
@@ -1338,7 +1618,8 @@ Datum ST_MinimumSpanningTree(PG_FUNCTION_ARGS)
 
 		for (i = 0; i < ngeoms; i++)
 		{
-			if (geoms[i]) GEOSGeom_destroy(geoms[i]);
+			if (geoms[i])
+				GEOSGeom_destroy_r(lwgeom_geos_context(), geoms[i]);
 		}
 		pfree(geoms);
 

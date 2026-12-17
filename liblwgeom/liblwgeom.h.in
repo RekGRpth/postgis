@@ -92,7 +92,6 @@ const char* lwgeom_version(void);
 */
 #define LW_TRUE 1
 #define LW_FALSE 0
-#define LW_UNKNOWN 2
 #define LW_FAILURE 0
 #define LW_SUCCESS 1
 
@@ -723,6 +722,8 @@ extern LWCOLLECTION* lwcollection_add_lwgeom(LWCOLLECTION *col, const LWGEOM *ge
 extern LWMPOINT* lwmpoint_add_lwpoint(LWMPOINT *mobj, const LWPOINT *obj);
 extern LWMLINE* lwmline_add_lwline(LWMLINE *mobj, const LWLINE *obj);
 extern LWMPOLY* lwmpoly_add_lwpoly(LWMPOLY *mobj, const LWPOLY *obj);
+/** Collect the non-empty shells in order. Points are shared with the input. */
+extern LWMLINE *lwmpoly_exterior_rings(const LWMPOLY *polys);
 extern LWPSURFACE* lwpsurface_add_lwpoly(LWPSURFACE *mobj, const LWPOLY *obj);
 extern LWTIN* lwtin_add_lwtriangle(LWTIN *mobj, const LWTRIANGLE *obj);
 
@@ -1633,6 +1634,8 @@ extern LWLINE *lwline_measured_from_lwline(const LWLINE *lwline, double m_start,
 extern LWLINE *lwline_calibrate(const LWLINE *line, const LWGEOM *points, double tolerance,
 			      const double *start_measure, const double *end_measure);
 extern LWMLINE* lwmline_measured_from_lwmline(const LWMLINE *lwmline, double m_start, double m_end);
+/** Interpolate M along a LineString or MultiLineString by 3D distance. */
+extern LWGEOM *lwgeom_add_measure_3d(const LWGEOM *geom, double start, double end);
 
 /**
 * Determine the location(s) along a measured line where m occurs and
@@ -2660,10 +2663,10 @@ LWGEOM* lwgeom_delaunay_triangulation(const LWGEOM *geom, double tolerance, int3
  * @param g the input geometry
  * @param env an optional envelope for clipping the results
  * @param tolerance an optional snapping tolerance for improved robustness
- * @param output_edges if non-zero the result will be a MULTILINESTRING,
- *                 otherwise it'll be a COLLECTION of polygons.
+ * @param flags GEOS Voronoi flags: 0 for polygons, 1 for edges, and (GEOS 3.12+)
+ *              2 to preserve input order in the polygon collection.
  */
-LWGEOM* lwgeom_voronoi_diagram(const LWGEOM* g, const GBOX* env, double tolerance, int output_edges);
+LWGEOM* lwgeom_voronoi_diagram(const LWGEOM* g, const GBOX* env, double tolerance, int flags);
 
 #if POSTGIS_GEOS_VERSION >= 31100
 /**
