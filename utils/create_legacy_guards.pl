@@ -162,8 +162,8 @@ my %STOCK_PROSRC_MD5S = (
 	'rotatez' => [qw(1f53e9e422c9ef5680b652e0c9040530 9f2410a449acedce844b2a935566aee7)],
 	'scale' => [qw(0b3c85a472374ebb81d71f86b4a24df7 1feedc16fbc4b07c7cd67e741bd38960 54d0be20aca375217406398911f5f356 e1d68ce65e70404b9d815597dded175b)],
 	'se_envelopesintersect' => [qw(51691e42c063b03c7b6552179f5c58d9 66daab4eee14574e53324236fb48b689)],
-	'se_is3d' => [qw(99bbfe6cd56baa6c2ab9fa06fb0806ce)],
-	'se_ismeasured' => [qw(1312439ddbb51b3144b33fe5e09eae0a)],
+	'se_is3d' => [qw(99bbfe6cd56baa6c2ab9fa06fb0806ce ac3cc8d5a52fcf092eeb9c39be7ac7d8)],
+	'se_ismeasured' => [qw(1312439ddbb51b3144b33fe5e09eae0a be435d16da45b9852c66238ccbbb73e1)],
 	'se_locatealong' => [qw(21b17c80695ece8c07d3fdbde10b0506 a9c572e65b21f3fa3e399d05c136ad42)],
 	'se_locatebetween' => [qw(24bbd9169bba68e0c4c7addc0bef6147 34d5326ab2fdb2b99f0710e73fb82254)],
 	'se_m' => [qw(0c15f1f517880f9d1b80670e625287af)],
@@ -385,6 +385,10 @@ sub is_postgis_cond_sql {
 	return func_match_sql($lc_name, $extra_md5);
 }
 
+sub postgis_schema_expr {
+	return "(pg_catalog.current_schemas(false))[CASE WHEN pg_catalog.current_schema() = 'pg_catalog' THEN 2 ELSE 1 END]";
+}
+
 sub emit_install_guard {
 	my ($kind, $name, $raw_args, $stmt) = @_;
 	my $lc_name = lc($name);
@@ -392,11 +396,15 @@ sub emit_install_guard {
 	my $sig_fmt = sql_quote("%I.$lc_name($arg_types)");
 	my $extra_md5 = ($kind eq 'f') ? extract_stmt_prosrc_md5($stmt) : undef;
 	my $cond = is_postgis_cond_sql($kind, $lc_name, $extra_md5);
+	my $schema_expr = postgis_schema_expr();
 	$stmt =~ s/\s+$//;
+	my ($create_prefix, $stmt_body) = ($stmt =~ /^\s*(CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|AGGREGATE)\s+)(.*)$/is)
+		or die "Unexpected legacy DDL statement in $0: $stmt\n";
+	my $create_prefix_fmt = sql_quote($create_prefix . '%I.');
 	print <<SQL;
 DO \$postgis_legacy\$
 DECLARE
-	postgis_schema name := pg_catalog.current_schema();
+	postgis_schema name := $schema_expr;
 	existing_proc pg_catalog.pg_proc;
 	existing_lang name;
 	is_postgis boolean := false;
@@ -411,8 +419,7 @@ BEGIN
 	ELSE
 $cond	END IF;
 	IF is_postgis THEN
-		EXECUTE \$postgis_legacy_stmt\$
-$stmt
+		EXECUTE pg_catalog.format($create_prefix_fmt, postgis_schema) || \$postgis_legacy_stmt\$$stmt_body
 		\$postgis_legacy_stmt\$;
 	ELSE
 		RAISE NOTICE 'Preserving non-PostGIS object %', existing_proc.oid::pg_catalog.regprocedure;
@@ -428,11 +435,12 @@ sub emit_uninstall_guard {
 	my $arg_types = extract_arg_types($raw_args);
 	my $sig_fmt = sql_quote("%I.$lc_name($arg_types)");
 	my $cond = is_postgis_cond_sql($kind, $lc_name, undef);
+	my $schema_expr = postgis_schema_expr();
 	my $drop_verb = ($kind eq 'a') ? 'DROP AGGREGATE' : 'DROP FUNCTION';
 	print <<SQL;
 DO \$postgis_legacy\$
 DECLARE
-	postgis_schema name := pg_catalog.current_schema();
+	postgis_schema name := $schema_expr;
 	existing_proc pg_catalog.pg_proc;
 	existing_lang name;
 	is_postgis boolean := false;

@@ -227,6 +227,8 @@ lw_dist3d_distanceline(const LWGEOM *lw1, const LWGEOM *lw2, int32_t srid, int m
 		lwpoints[1] = lwpoint_make3dz(srid, x2, y2, z2);
 
 		result = (LWGEOM *)lwline_from_ptarray(srid, 2, lwpoints);
+		lwpoint_free(lwpoints[0]);
+		lwpoint_free(lwpoints[1]);
 	}
 
 	return result;
@@ -551,12 +553,9 @@ lw_dist3d_recursive(const LWGEOM *lwg1, const LWGEOM *lwg2, DISTPTS3D *dl)
 
 	for (i = 0; i < n1; i++)
 	{
-		if (lwgeom_is_collection(lwg1))
-			g1 = c1->geoms[i];
-		else
-			g1 = (LWGEOM *)lwg1;
+		g1 = c1 ? c1->geoms[i] : (LWGEOM *)lwg1;
 
-		if (lwgeom_is_empty(g1))
+		if (!g1 || lwgeom_is_empty(g1))
 			continue;
 
 		if (lwgeom_is_collection(g1))
@@ -568,12 +567,9 @@ lw_dist3d_recursive(const LWGEOM *lwg1, const LWGEOM *lwg2, DISTPTS3D *dl)
 		}
 		for (j = 0; j < n2; j++)
 		{
-			if (lwgeom_is_collection(lwg2))
-				g2 = c2->geoms[j];
-			else
-				g2 = (LWGEOM *)lwg2;
+			g2 = c2 ? c2->geoms[j] : (LWGEOM *)lwg2;
 
-			if (lwgeom_is_empty(g2))
+			if (!g2 || lwgeom_is_empty(g2))
 				continue;
 
 			if (lwgeom_is_collection(g2))
@@ -583,11 +579,6 @@ lw_dist3d_recursive(const LWGEOM *lwg1, const LWGEOM *lwg2, DISTPTS3D *dl)
 					return LW_FALSE;
 				continue;
 			}
-
-			/*If one of geometries is empty, return. True here only means continue searching. False would
-			 * have stopped the process*/
-			if (lwgeom_is_empty(g1) || lwgeom_is_empty(g2))
-				return LW_TRUE;
 
 			if (!lw_dist3d_distribute_bruteforce(g1, g2, dl))
 				return LW_FALSE;

@@ -52,23 +52,11 @@
 #include "rtpostgis.h"
 #include "rtpg_internal.h"
 
-/*
- * pg_fallthrough indicates that the fall through from the previous case is
- * intentional.
- */
-#if !(defined(pg_fallthrough))
-#if (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L) || (defined(__cplusplus) && __cplusplus >= 201703L)
-#define pg_fallthrough [[fallthrough]]
-#elif __has_attribute(fallthrough)
-#define pg_fallthrough __attribute__((fallthrough))
-#else
-#define pg_fallthrough
-#endif
-#endif
-
-/* n-raster MapAlgebra */
+/* n-raster MapAlgebra & convolution filters */
 Datum RASTER_nMapAlgebra(PG_FUNCTION_ARGS);
 Datum RASTER_nMapAlgebraExpr(PG_FUNCTION_ARGS);
+Datum RASTER_convolution(PG_FUNCTION_ARGS);
+Datum RASTER_blur(PG_FUNCTION_ARGS);
 
 /* raster union aggregate */
 Datum RASTER_union_transfn(PG_FUNCTION_ARGS);
@@ -718,6 +706,96 @@ rtpg_mask_origin(ArrayType *origin, rt_mask mask)
 	mask->origin_y = y - 1;
 }
 
+static void
+rtpg_parse_mask_array(ArrayType *maskArray,
+		      const char *caller,
+		      bool odd_only,
+		      bool require_finite,
+		      uint16_t *dimx_out,
+		      uint16_t *dimy_out,
+		      double **vals_out,
+		      bool **nulls_out)
+{
+	Oid etype = ARR_ELEMTYPE(maskArray);
+	Datum *elements;
+	bool *elem_nulls;
+	int16 typlen;
+	bool typbyval;
+	char typalign;
+	int num = 0;
+	int *dims;
+	uint16_t dimx, dimy;
+	size_t ncells;
+	double *vals;
+	bool *nulls;
+
+	if (etype != FLOAT4OID && etype != FLOAT8OID)
+		elog(ERROR, "%s: Mask data type must be FLOAT8 or FLOAT4", caller);
+	if (ARR_NDIM(maskArray) != 2)
+		elog(ERROR,
+		     "%s",
+		     require_finite ? "Convolution matrix must be a two-dimensional array"
+				    : "RASTER_nMapAlgebra: Mask Must be a 2D array");
+	dims = ARR_DIMS(maskArray);
+	if (odd_only && (dims[0] % 2 == 0 || dims[1] % 2 == 0))
+		elog(ERROR,
+		     "%s",
+		     require_finite ? "Convolution matrix dimensions must be odd"
+				    : "RASTER_nMapAlgebra: Mask dimensions must be odd");
+	if (dims[0] > UINT16_MAX || dims[1] > UINT16_MAX)
+		ereport(ERROR,
+			(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+			 errmsg("%s: Mask dimensions must be at most %d", caller, UINT16_MAX)));
+	if ((uint64_t)dims[0] * dims[1] > MaxAllocSize / sizeof(double))
+		ereport(ERROR,
+			(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+			 errmsg("%s: Neighborhood is too large to materialize", caller)));
+
+	dimy = (uint16_t)dims[0];
+	dimx = (uint16_t)dims[1];
+	get_typlenbyvalalign(etype, &typlen, &typbyval, &typalign);
+	deconstruct_array(maskArray, etype, typlen, typbyval, typalign, &elements, &elem_nulls, &num);
+	if (num < 1 || num != (dims[0] * dims[1]))
+	{
+		if (num)
+		{
+			pfree(elements);
+			pfree(elem_nulls);
+		}
+		elog(ERROR, "%s: Could not deconstruct new values array", caller);
+	}
+
+	ncells = (size_t)dimy * dimx;
+	vals = palloc(sizeof(*vals) * ncells);
+	nulls = palloc(sizeof(*nulls) * ncells);
+	for (size_t i = 0; i < ncells; i++)
+	{
+		nulls[i] = elem_nulls[i];
+		if (nulls[i])
+		{
+			vals[i] = 0.0;
+			continue;
+		}
+		vals[i] =
+		    (etype == FLOAT4OID) ? (double)DatumGetFloat4(elements[i]) : (double)DatumGetFloat8(elements[i]);
+		if (require_finite && !isfinite(vals[i]))
+		{
+			pfree(elements);
+			pfree(elem_nulls);
+			pfree(vals);
+			pfree(nulls);
+			elog(ERROR, "Convolution matrix values must be finite");
+		}
+	}
+
+	pfree(elements);
+	pfree(elem_nulls);
+	*dimx_out = dimx;
+	*dimy_out = dimy;
+	*vals_out = vals;
+	*nulls_out = nulls;
+}
+
 /*
  ST_MapAlgebra for n rasters
 */
@@ -728,17 +806,7 @@ RASTER_nMapAlgebra(PG_FUNCTION_ARGS)
 	rtpg_nmapalgebra_arg arg = NULL;
 	rt_iterator itrset;
 	ArrayType *maskArray;
-	Oid etype;
-	Datum *maskElements;
-	bool *maskNulls;
-	int16 typlen;
-	bool typbyval;
-	char typalign;
-	int ndims = 0;
-	int num;
-	int *maskDims;
 	bool anchored_mask = PG_NARGS() == 11;
-	int x, y;
 
 	uint32_t i = 0;
 	uint32_t raster_index = 0;
@@ -887,51 +955,33 @@ RASTER_nMapAlgebra(PG_FUNCTION_ARGS)
 	}
 	else
 	{
+		double *flat_vals = NULL;
+		bool *flat_nulls = NULL;
+
 		maskArray = PG_GETARG_ARRAYTYPE_P(7);
-		etype = ARR_ELEMTYPE(maskArray);
-		get_typlenbyvalalign(etype, &typlen, &typbyval, &typalign);
-
-		switch (etype)
+		rtpg_parse_mask_array(maskArray,
+				      "RASTER_nMapAlgebra",
+				      !anchored_mask,
+				      false,
+				      &arg->mask->dimx,
+				      &arg->mask->dimy,
+				      &flat_vals,
+				      &flat_nulls);
+		arg->mask->values = palloc(sizeof(double *) * arg->mask->dimy);
+		arg->mask->nodata = palloc(sizeof(*arg->mask->nodata) * arg->mask->dimy);
+		for (uint16_t y = 0; y < arg->mask->dimy; y++)
 		{
-		case FLOAT4OID:
-		case FLOAT8OID:
-			break;
-		default:
-			rtpg_nmapalgebra_arg_destroy(arg);
-			elog(ERROR, "RASTER_nMapAlgebra: Mask data type must be FLOAT8 or FLOAT4");
-			PG_RETURN_NULL();
+			arg->mask->values[y] = palloc(sizeof(double) * arg->mask->dimx);
+			arg->mask->nodata[y] = palloc(sizeof(*arg->mask->nodata[y]) * arg->mask->dimx);
+			memcpy(arg->mask->values[y],
+			       flat_vals + (size_t)y * arg->mask->dimx,
+			       sizeof(double) * arg->mask->dimx);
+			memcpy(arg->mask->nodata[y],
+			       flat_nulls + (size_t)y * arg->mask->dimx,
+			       sizeof(bool) * arg->mask->dimx);
 		}
-
-		ndims = ARR_NDIM(maskArray);
-
-		if (ndims != 2)
-		{
-			elog(ERROR, "RASTER_nMapAlgebra: Mask Must be a 2D array");
-			rtpg_nmapalgebra_arg_destroy(arg);
-			PG_RETURN_NULL();
-		}
-
-		maskDims = ARR_DIMS(maskArray);
-
-		if (!anchored_mask && (maskDims[0] % 2 == 0 || maskDims[1] % 2 == 0))
-		{
-			elog(ERROR, "RASTER_nMapAlgebra: Mask dimensions must be odd");
-			rtpg_nmapalgebra_arg_destroy(arg);
-			PG_RETURN_NULL();
-		}
-
-		if (maskDims[0] > UINT16_MAX || maskDims[1] > UINT16_MAX)
-			ereport(ERROR,
-				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				 errmsg("RASTER_nMapAlgebra: Mask dimensions must be at most %d", UINT16_MAX)));
-		if ((uint64_t)maskDims[0] * maskDims[1] > MaxAllocSize / sizeof(double))
-			ereport(ERROR,
-				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				 errmsg("RASTER_nMapAlgebra: Neighborhood is too large to materialize")));
-
-		/* PostgreSQL array dimensions are rows, columns. */
-		arg->mask->dimx = maskDims[1];
-		arg->mask->dimy = maskDims[0];
+		pfree(flat_vals);
+		pfree(flat_nulls);
 		if (anchored_mask)
 		{
 			ArrayType *origin = PG_GETARG_ARRAYTYPE_P(10);
@@ -942,62 +992,9 @@ RASTER_nMapAlgebra(PG_FUNCTION_ARGS)
 		}
 		else
 		{
-			arg->distance[0] = (maskDims[1] - 1) / 2;
-			arg->distance[1] = (maskDims[0] - 1) / 2;
+			arg->distance[0] = (arg->mask->dimx - 1) / 2;
+			arg->distance[1] = (arg->mask->dimy - 1) / 2;
 		}
-
-		deconstruct_array(maskArray, etype, typlen, typbyval, typalign, &maskElements, &maskNulls, &num);
-
-		if (num < 1 || num != (maskDims[0] * maskDims[1]))
-		{
-			if (num)
-			{
-				pfree(maskElements);
-				pfree(maskNulls);
-			}
-			elog(ERROR, "RASTER_nMapAlgebra: Could not deconstruct new values array");
-			rtpg_nmapalgebra_arg_destroy(arg);
-			PG_RETURN_NULL();
-		}
-
-		/* allocate mem for mask array */
-		arg->mask->values = palloc(sizeof(double *) * maskDims[0]);
-		arg->mask->nodata = palloc(sizeof(*arg->mask->nodata) * maskDims[0]);
-		for (int i = 0; i < maskDims[0]; i++)
-		{
-			arg->mask->values[i] = (double *)palloc(sizeof(double) * maskDims[1]);
-			arg->mask->nodata[i] = (bool *)palloc(sizeof(*arg->mask->nodata[i]) * maskDims[1]);
-		}
-
-		/* place values in to mask */
-		i = 0;
-		for (y = 0; y < maskDims[0]; y++)
-		{
-			for (x = 0; x < maskDims[1]; x++)
-			{
-				if (maskNulls[i])
-				{
-					arg->mask->values[y][x] = 0;
-					arg->mask->nodata[y][x] = true;
-				}
-				else
-				{
-					switch (etype)
-					{
-					case FLOAT4OID:
-						arg->mask->values[y][x] = (double)DatumGetFloat4(maskElements[i]);
-						arg->mask->nodata[y][x] = false;
-						break;
-					case FLOAT8OID:
-						arg->mask->values[y][x] = (double)DatumGetFloat8(maskElements[i]);
-						arg->mask->nodata[y][x] = false;
-					}
-				}
-				i++;
-			}
-		}
-		pfree(maskElements);
-		pfree(maskNulls);
 		PG_FREE_IF_COPY(maskArray, 7);
 	}
 
@@ -2331,8 +2328,10 @@ rtpg_union_callback(rt_iterator_arg arg, void *userarg, double *value, int *noda
 	}
 
 	/* A valid result may equal the chosen marker, even if neither input
-	 * did. Once stored in the band these two cases are indistinguishable. */
-	if (pixel->final || (pixel->hasnodata && !pixel->collision))
+	 * did. Once stored in the band these two cases are indistinguishable.
+	 * Keep converting even after a collision so a PT_64BF retry scan sees
+	 * the exact stored output values. */
+	if (pixel->final || pixel->hasnodata)
 	{
 		double stored = rtpg_union_convert(pixel->result_pixtype, *value);
 
@@ -2341,7 +2340,7 @@ rtpg_union_callback(rt_iterator_arg arg, void *userarg, double *value, int *noda
 		if (pixel->final && pixel->type != UT_MEAN && stored != *value && isfinite(*value))
 			pixel->promote = true;
 		*value = stored;
-		if (pixel->hasnodata && FLT_EQ(*value, pixel->nodataval))
+		if (pixel->hasnodata && !pixel->collision && FLT_EQ(*value, pixel->nodataval))
 			pixel->collision = true;
 	}
 	return 1;
@@ -2360,7 +2359,6 @@ rtpg_union_iterator(rt_iterator inputs,
 		    rt_raster *result)
 {
 	rtpg_union_pixel pixel = {0};
-	double spare = -DBL_MAX;
 	bool copy = copy_lines && *copy_lines;
 
 	pixel.type = type;
@@ -2378,6 +2376,10 @@ rtpg_union_iterator(rt_iterator inputs,
 	{
 		rt_extenttype extent = copy ? ET_LAST : ET_UNION;
 		bool retry_extent;
+		bool find_64bf;
+		bool found_nodata;
+
+		CHECK_FOR_INTERRUPTS();
 
 		/* Compare against the marker as stored in this pass. A wider retry
 		 * can still use the original value without narrow conversion. */
@@ -2412,12 +2414,25 @@ rtpg_union_iterator(rt_iterator inputs,
 			return true;
 		}
 
+		find_64bf = !retry_extent && !pixel.promote && pixel.collision && pixel.missing && pixtype == PT_64BF;
+		found_nodata = !find_64bf || rt_band_find_unused_nodata(rt_raster_get_band(*result, 0), &nodataval);
+
 		rt_band_destroy(rt_raster_get_band(*result, 0));
 		rt_raster_destroy(*result);
 		*result = NULL;
 		copy = false;
 		bms_free(pixel.next_scaled);
 		pixel.next_scaled = NULL;
+		if (!found_nodata)
+		{
+			CHECK_FOR_INTERRUPTS();
+			return false;
+		}
+		if (find_64bf)
+		{
+			pixel.hasnodata = true;
+			continue;
+		}
 		if (retry_extent)
 			continue;
 		if (pixel.promote)
@@ -2445,10 +2460,7 @@ rtpg_union_iterator(rt_iterator inputs,
 			pixtype = PT_64BF;
 		else
 		{
-			/* NaN itself can be valid. Try distinct double values well
-			 * outside the tolerance used for NoData comparisons. */
-			nodataval = spare;
-			spare = nextafter(spare, 0);
+			nodataval = rt_pixtype_get_min_value(PT_64BF);
 			continue;
 		}
 		nodataval = pixtype == PT_64BF ? get_float8_nan() : rt_pixtype_get_min_value(pixtype);
@@ -2770,7 +2782,9 @@ RASTER_union_transfn(PG_FUNCTION_ARGS)
 				POSTGIS_RT_DEBUG(4, "Processing arg 3 as UNION type");
 				nbnodata = 1;
 
+				MemoryContextSwitchTo(oldcontext);
 				utypename = text_to_cstring(PG_GETARG_TEXT_P(2));
+				MemoryContextSwitchTo(aggcontext);
 				utype = rtpg_uniontype_index_from_name(rtpg_strtoupper(utypename));
 				POSTGIS_RT_DEBUGF(4, "Union type: %s", utypename);
 
@@ -2922,7 +2936,9 @@ RASTER_union_transfn(PG_FUNCTION_ARGS)
 		/* bandarg is only set when the band argument is not NULL */
 		if (nargs > 3 && !PG_ARGISNULL(3) && iwr->numband > 0)
 		{
+			MemoryContextSwitchTo(oldcontext);
 			utypename = text_to_cstring(PG_GETARG_TEXT_P(3));
+			MemoryContextSwitchTo(aggcontext);
 			utype = rtpg_uniontype_index_from_name(rtpg_strtoupper(utypename));
 			iwr->bandarg[0].uniontype = utype;
 			POSTGIS_RT_DEBUGF(4, "Union type: %s", utypename);
@@ -3381,9 +3397,10 @@ RASTER_union_transfn(PG_FUNCTION_ARGS)
 	}
 
 	pfree(itrset);
-	if (raster != NULL)
+	if (raster)
 	{
-		rt_raster_destroy(raster);
+		/* Deserialized bands belong to this input, including any loaded data. */
+		rt_raster_destroy_with_bands(raster);
 		PG_FREE_IF_COPY(pgraster, 1);
 	}
 
@@ -3923,6 +3940,8 @@ rtpg_clip_segment_hits_hull(const POINT2D *a, const POINT2D *b, const POINT2D co
 typedef struct {
 	mpq_t crossing;
 	mpq_t step;
+	double dcrossing;
+	double dstep;
 	int first_row;
 	int end_row;
 } rtpg_clip_edge;
@@ -3974,6 +3993,8 @@ rtpg_clip_ring_clockwise(const POINTARRAY *ring)
 	for (i = 0; i < count; i++)
 	{
 		const POINT2D *q = getPoint2d_cp(ring, i);
+		if ((i & 1023U) == 0)
+			CHECK_FOR_INTERRUPTS();
 		if (!isfinite(q->x) || !isfinite(q->y))
 			elog(ERROR, "RASTER_clip: Polygon coordinates are not finite");
 		if (q->x < p->x || (q->x == p->x && q->y < p->y))
@@ -4049,27 +4070,55 @@ rtpg_clip_scan_edge(rtpg_clip_scan *scan, mpq_t a[2], mpq_t b[2], bool clockwise
 	mpq_mul(edge->crossing, edge->crossing, edge->step);
 	mpq_add(edge->crossing, edge->crossing, a[0]);
 	mpq_add(edge->crossing, edge->crossing, scan->half);
+	edge->dcrossing = mpq_get_d(edge->crossing);
+	edge->dstep = mpq_get_d(edge->step);
 }
 
 static int
 rtpg_clip_edge_order(const void *a, const void *b)
 { return ((const rtpg_clip_edge *)a)->first_row - ((const rtpg_clip_edge *)b)->first_row; }
 
+/* Compute the clipped scanline column in binary64 when the error interval falls
+ * strictly inside one pixel column (or clamps to 0 or scan->width), falling back
+ * to exact rationals near pixel boundaries or on overflow. */
 static int
-rtpg_clip_crossing_order(const void *a, const void *b)
-{ return *(const int *)a - *(const int *)b; }
+rtpg_clip_edge_col(rtpg_clip_scan *scan, const rtpg_clip_edge *edge, int row)
+{
+	double k = row - edge->first_row;
+	double val = edge->dcrossing + k * edge->dstep;
+	/* mpq_get_d truncates toward zero (<= 1 DBL_EPSILON relative); 4*DBL_EPSILON
+	 * covers truncation of both endpoints, k*step, sum, and boundary comparisons. */
+	double err =
+	    4.0 * DBL_EPSILON * (fabs(edge->dcrossing) + k * fabs(edge->dstep) + fabs(val)) + (8.0 + 2.0 * k) * DBL_MIN;
+
+	if (isfinite(err))
+	{
+		if (val + err < 1.0)
+			return 0;
+		if (val - err >= scan->width)
+			return scan->width;
+		if (val - err >= 0.0 && val + err < scan->width && floor(val - err) == floor(val + err))
+			return (int)floor(val - err);
+	}
+	mpq_set_ui(scan->work, row - edge->first_row, 1);
+	mpq_mul(scan->work, scan->work, edge->step);
+	mpq_add(scan->work, scan->work, edge->crossing);
+	return rtpg_clip_scan_index(scan, scan->work, scan->width, false);
+}
 
 static void
 rtpg_clip_scan_rows(rtpg_clip_scan *scan)
 {
 	uint32_t *active = palloc(sizeof(*active) * scan->count);
-	int *crossings = palloc(sizeof(*crossings) * scan->count);
+	/* Parity toggle array avoids qsort(crossings) per scanline row. */
+	uint8_t *parity = palloc0((size_t)scan->width + 1);
 	uint32_t next = 0, nactive = 0;
 
 	qsort(scan->edges, scan->count, sizeof(*scan->edges), rtpg_clip_edge_order);
 	for (int row = 0; next < scan->count || nactive; row++)
 	{
 		uint32_t remaining = 0;
+		int min_col = scan->width, max_col = 0;
 
 		CHECK_FOR_INTERRUPTS();
 		if (nactive == 0)
@@ -4078,20 +4127,33 @@ rtpg_clip_scan_rows(rtpg_clip_scan *scan)
 			active[nactive++] = next++;
 		for (uint32_t i = 0; i < nactive; i++)
 		{
-			rtpg_clip_edge *edge = &scan->edges[active[i]];
-			crossings[i] = rtpg_clip_scan_index(scan, edge->crossing, scan->width, false);
+			const rtpg_clip_edge *edge = &scan->edges[active[i]];
+			int col;
+
+			if ((i & 1023U) == 0)
+				CHECK_FOR_INTERRUPTS();
+			col = rtpg_clip_edge_col(scan, edge, row);
+			parity[col] ^= 1;
+			min_col = Min(min_col, col);
+			max_col = Max(max_col, col);
 			if (row + 1 < edge->end_row)
-			{
-				mpq_add(edge->crossing, edge->crossing, edge->step);
 				active[remaining++] = active[i];
-			}
 		}
-		qsort(crossings, nactive, sizeof(*crossings), rtpg_clip_crossing_order);
-		for (uint32_t i = 1; i < nactive; i += 2)
-			rtpg_clip_span(scan, row, crossings[i - 1], crossings[i]);
+		if (nactive > 0)
+		{
+			uint8_t *dst = scan->data + (size_t)row * scan->width;
+			uint8_t inside = 0;
+
+			for (int x = min_col; x < max_col; x++)
+			{
+				inside ^= parity[x];
+				dst[x] |= inside;
+			}
+			memset(parity + min_col, 0, (size_t)(max_col - min_col + 1));
+		}
 		nactive = remaining;
 	}
-	pfree(crossings);
+	pfree(parity);
 	pfree(active);
 }
 
@@ -5198,6 +5260,7 @@ RASTER_reclass(PG_FUNCTION_ARGS)
 		/* split string to its components */
 		/* comma (,) separating rangesets */
 		comma_set = rtpg_strsplit(expr, ",", &comma_n);
+		pfree(expr);
 		if (comma_n < 1)
 		{
 			elog(
@@ -6308,8 +6371,6 @@ RASTER_mapAlgebraExpr(PG_FUNCTION_ARGS)
 	char *newexpr = NULL;
 	char *initexpr = NULL;
 	char *expression = NULL;
-	bool hasnodataval = false;
-	double nodataval = 0.;
 	rt_pixtype newpixeltype;
 	int skipcomputation = 0;
 	int len = 0;
@@ -6548,14 +6609,10 @@ RASTER_mapAlgebraExpr(PG_FUNCTION_ARGS)
 	 **/
 	if (!PG_ARGISNULL(4))
 	{
-		hasnodataval = true;
-		nodataval = PG_GETARG_FLOAT8(4);
-		newinitialvalue = nodataval;
+		newinitialvalue = PG_GETARG_FLOAT8(4);
 
 		POSTGIS_RT_DEBUGF(3, "RASTER_mapAlgebraExpr: new initial value = %f", newinitialvalue);
 	}
-	else
-		hasnodataval = false;
 
 	/**
 	 * Optimization: If the raster is only filled with nodata values return
@@ -6574,44 +6631,6 @@ RASTER_mapAlgebraExpr(PG_FUNCTION_ARGS)
 		/* Free memory */
 		if (initexpr)
 			pfree(initexpr);
-		rt_raster_destroy(raster);
-		PG_FREE_IF_COPY(pgraster, 0);
-
-		/* Serialize created raster */
-		pgrtn = rt_raster_serialize(newrast);
-		rt_raster_destroy(newrast);
-		if (NULL == pgrtn)
-		{
-			elog(ERROR, "RASTER_mapAlgebraExpr: Could not serialize raster");
-			PG_RETURN_NULL();
-		}
-
-		SET_VARSIZE(pgrtn, pgrtn->size);
-		PG_RETURN_POINTER(pgrtn);
-	}
-
-	/**
-	 * Optimization: If expression resume to 'RAST' and hasnodataval is zero,
-	 * we can just return the band from the original raster
-	 **/
-	if (initexpr != NULL && (!strcmp(initexpr, "SELECT [rast]") || !strcmp(initexpr, "SELECT [rast.val]")) &&
-	    !hasnodataval)
-	{
-
-		POSTGIS_RT_DEBUGF(3,
-				  "RASTER_mapAlgebraExpr: Expression resumes to RAST. "
-				  "Returning raster with band %d from original raster",
-				  nband);
-
-		POSTGIS_RT_DEBUGF(
-		    4, "RASTER_mapAlgebraExpr: New raster has %d bands", rt_raster_get_num_bands(newrast));
-
-		rt_raster_copy_band(newrast, raster, nband - 1, 0);
-
-		POSTGIS_RT_DEBUGF(
-		    4, "RASTER_mapAlgebraExpr: New raster now has %d bands", rt_raster_get_num_bands(newrast));
-
-		pfree(initexpr);
 		rt_raster_destroy(raster);
 		PG_FREE_IF_COPY(pgraster, 0);
 
@@ -6681,19 +6700,14 @@ RASTER_mapAlgebraExpr(PG_FUNCTION_ARGS)
 
 		skipcomputation = 1;
 
-		/**
-		 * Compute the new value, set it and we will return after creating the
-		 * new raster
-		 **/
-		if (!hasnodataval)
+		/*
+		 * Only a band without a NODATA mask can return the constant fill
+		 * across the whole band; otherwise NODATA cells keep newinitialvalue
+		 * and valid cells must still be written in the loop below.
+		 */
+		if (!rt_band_get_hasnodata_flag(band))
 		{
 			newinitialvalue = newval;
-			skipcomputation = 2;
-		}
-
-		/* Return the new raster as it will be before computing pixel by pixel */
-		else if (FLT_NEQ(newval, newinitialvalue))
-		{
 			skipcomputation = 2;
 		}
 	}
@@ -6708,7 +6722,6 @@ RASTER_mapAlgebraExpr(PG_FUNCTION_ARGS)
 	 * Optimization: If expression is NULL, or all the pixels could be set in
 	 * one step, return the initialized raster now
 	 **/
-	/*if (initexpr == NULL || skipcomputation == 2) {*/
 	if (expression == NULL || skipcomputation == 2)
 	{
 
@@ -6863,13 +6876,14 @@ RASTER_mapAlgebraExpr(PG_FUNCTION_ARGS)
 	{
 		for (y = 0; y < height; y++)
 		{
-			bool success = rt_band_get_pixel(band, x, y, &r, NULL);
+			bool isnodata = false;
+			bool success = rt_band_get_pixel(band, x, y, &r, &isnodata);
 
-			/**
-			 * We compute a value only for the withdata value pixel since the
-			 * nodata value has already been set by the first optimization
-			 **/
-			if (success && FLT_NEQ(r, newnodatavalue))
+			/*
+			 * Use the band's NODATA flag instead of comparing against
+			 * newnodatavalue, which falls back to min_value on no-NODATA bands.
+			 */
+			if (success && !isnodata)
 			{
 				if (skipcomputation == 0)
 				{
@@ -9362,4 +9376,220 @@ RASTER_mapAlgebra2(PG_FUNCTION_ARGS)
 
 	SET_VARSIZE(pgrtn, pgrtn->size);
 	PG_RETURN_POINTER(pgrtn);
+}
+
+static Datum
+rtpg_finish_raster(FunctionCallInfo fcinfo, rt_raster out_rast)
+{
+	rt_pgraster *result = rt_raster_serialize(out_rast);
+
+	rt_raster_destroy_with_bands(out_rast);
+	if (!result)
+		PG_RETURN_NULL();
+	SET_VARSIZE(result, result->size);
+	PG_RETURN_POINTER(result);
+}
+
+PG_FUNCTION_INFO_V1(RASTER_convolution);
+Datum
+RASTER_convolution(PG_FUNCTION_ARGS)
+{
+	ArrayType *matrix;
+	uint16_t kwidth = 0, kheight = 0;
+	double *kvals = NULL;
+	bool *knulls = NULL;
+	int32_t nband;
+	rt_pixtype pixtype = PT_END;
+	bool normalize = PG_NARGS() > 4 && !PG_ARGISNULL(4) && PG_GETARG_BOOL(4);
+	rt_pgraster *pgraster;
+	rt_raster raster, out_rast;
+	rt_band src_band, dst_band;
+	int hasnodata, band_idx;
+	double nodataval = 0.0;
+	size_t bytes = 0;
+
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(2))
+		PG_RETURN_NULL();
+
+	matrix = PG_GETARG_ARRAYTYPE_P(2);
+	rtpg_parse_mask_array(matrix, "ST_Convolution", true, true, &kwidth, &kheight, &kvals, &knulls);
+	PG_FREE_IF_COPY(matrix, 2);
+
+	if (PG_ARGISNULL(1))
+	{
+		elog(NOTICE, "Band number is NULL. Assuming nband = 1");
+		nband = 1;
+	}
+	else
+		nband = PG_GETARG_INT32(1);
+	if (nband < 1)
+		elog(ERROR, "ST_Convolution: Band number must be greater than zero (1-based)");
+
+	if (!PG_ARGISNULL(3))
+	{
+		char *pixtypename = text_to_cstring(PG_GETARG_TEXT_P(3));
+
+		pixtype = rt_pixtype_index_from_name(pixtypename);
+		pfree(pixtypename);
+		if (pixtype == PT_END)
+			elog(ERROR, "ST_Convolution: Invalid pixel type");
+	}
+
+	pgraster = (rt_pgraster *)PG_DETOAST_DATUM(PG_GETARG_DATUM(0));
+	if (!(raster = rt_raster_deserialize(pgraster, FALSE)))
+		elog(ERROR, "ST_Convolution: Could not deserialize raster");
+
+	if (rt_raster_is_empty(raster) || !rt_raster_has_band(raster, nband - 1))
+	{
+		elog(NOTICE,
+		     rt_raster_is_empty(raster)
+			 ? "All input rasters are empty. Returning empty raster"
+			 : "All input rasters do not have bands at indicated indexes. Returning empty raster");
+		rt_raster_destroy_with_bands(raster);
+		PG_FREE_IF_COPY(pgraster, 0);
+		pfree(kvals);
+		pfree(knulls);
+		if (!(out_rast = rt_raster_new(0, 0)))
+			elog(ERROR, "ST_Convolution: Could not create empty raster");
+		return rtpg_finish_raster(fcinfo, out_rast);
+	}
+
+	src_band = rt_raster_get_band(raster, nband - 1);
+	if (pixtype == PT_END)
+		pixtype = rt_band_get_pixtype(src_band);
+	if ((hasnodata = rt_band_get_hasnodata_flag(src_band)))
+		rt_band_get_nodata(src_band, &nodataval);
+	else
+		nodataval = rt_band_get_min_value(src_band);
+
+	if (!rt_band_data_size("ST_Convolution",
+			       rt_raster_get_width(raster),
+			       rt_raster_get_height(raster),
+			       rt_pixtype_size_for("ST_Convolution", pixtype),
+			       MaxAllocSize,
+			       &bytes) ||
+	    !(out_rast = rt_raster_clone(raster, 0)) ||
+	    (band_idx = rt_raster_generate_new_band(out_rast, pixtype, nodataval, hasnodata, nodataval, 0)) < 0)
+	{
+		rt_raster_destroy_with_bands(raster);
+		PG_FREE_IF_COPY(pgraster, 0);
+		pfree(kvals);
+		pfree(knulls);
+		if (bytes)
+			elog(ERROR, "ST_Convolution: Could not allocate output band");
+		PG_RETURN_NULL();
+	}
+	dst_band = rt_raster_get_band(out_rast, band_idx);
+
+	if (!rt_band_convolve(src_band, dst_band, kvals, NULL, knulls, kwidth, kheight, false, normalize))
+	{
+		rt_raster_destroy_with_bands(out_rast);
+		rt_raster_destroy_with_bands(raster);
+		PG_FREE_IF_COPY(pgraster, 0);
+		pfree(kvals);
+		pfree(knulls);
+		CHECK_FOR_INTERRUPTS();
+		elog(ERROR, "ST_Convolution: Could not convolve raster band");
+	}
+
+	pfree(kvals);
+	pfree(knulls);
+	rt_raster_destroy_with_bands(raster);
+	PG_FREE_IF_COPY(pgraster, 0);
+	return rtpg_finish_raster(fcinfo, out_rast);
+}
+
+PG_FUNCTION_INFO_V1(RASTER_blur);
+Datum
+RASTER_blur(PG_FUNCTION_ARGS)
+{
+	double sigma;
+	uint32_t radius, eff_radius = 0, max_span;
+	double auto_r;
+	uint16_t bands, width, height, klen;
+	double inv_2var, wsum = 1.0, nodata = get_float8_nan();
+	double *raw, *kernel;
+	rt_pgraster *pgraster;
+	rt_raster raster, out_rast;
+	size_t bytes = 0;
+
+	sigma = PG_GETARG_FLOAT8(1);
+	if (!isfinite(sigma) || sigma <= 0.0)
+		ereport(
+		    ERROR,
+		    (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("Sigma must be finite and greater than zero")));
+
+	pgraster = (rt_pgraster *)PG_DETOAST_DATUM(PG_GETARG_DATUM(0));
+	if (!(raster = rt_raster_deserialize(pgraster, FALSE)))
+		elog(ERROR, "ST_Blur: Could not deserialize raster");
+	width = rt_raster_get_width(raster);
+	height = rt_raster_get_height(raster);
+	bands = rt_raster_get_num_bands(raster);
+
+	max_span = width > height ? width : height;
+	max_span = max_span > 1U ? max_span - 1U : 1U;
+	auto_r = ceil(3.0 * sigma);
+	radius = (!isfinite(auto_r) || auto_r >= (double)max_span) ? max_span : (uint32_t)(auto_r < 1.0 ? 1.0 : auto_r);
+	if (radius > (UINT16_MAX - 1U) / 2U)
+	{
+		rt_raster_destroy_with_bands(raster);
+		PG_FREE_IF_COPY(pgraster, 0);
+		ereport(
+		    ERROR,
+		    (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+		     errmsg("ST_Blur: Sigma is too large; required kernel radius exceeds %d", (UINT16_MAX - 1) / 2)));
+	}
+
+	if (bands && !rt_band_data_size("ST_Blur", width, height, sizeof(double), MaxAllocSize, &bytes))
+	{
+		rt_raster_destroy_with_bands(raster);
+		PG_FREE_IF_COPY(pgraster, 0);
+		PG_RETURN_NULL();
+	}
+
+	inv_2var = (0.5 / sigma) / sigma;
+	raw = palloc((size_t)(radius + 1U) * sizeof(*raw));
+	raw[0] = 1.0;
+	for (uint32_t d = 1; d <= radius; d++)
+	{
+		double w = exp(-((double)d * (double)d) * inv_2var);
+
+		if (w == 0.0)
+			break;
+		raw[d] = w;
+		wsum += 2.0 * w;
+		eff_radius = d;
+	}
+	klen = (uint16_t)(2U * eff_radius + 1U);
+	kernel = palloc((size_t)klen * sizeof(*kernel));
+	kernel[eff_radius] = raw[0] / wsum;
+	for (uint32_t d = 1; d <= eff_radius; d++)
+		kernel[eff_radius - d] = kernel[eff_radius + d] = raw[d] / wsum;
+	pfree(raw);
+
+	if (!(out_rast = rt_raster_clone(raster, 0)))
+		elog(ERROR, "ST_Blur: Could not allocate output raster");
+	for (uint16_t i = 0; i < bands; i++)
+	{
+		int band_idx = rt_raster_generate_new_band(out_rast, PT_64BF, nodata, 1, nodata, i);
+		rt_band filtered = band_idx >= 0 ? rt_raster_get_band(out_rast, band_idx) : NULL;
+
+		if (!filtered)
+			elog(ERROR, "ST_Blur: Could not create band %u", i + 1U);
+		if (!rt_band_convolve(
+			rt_raster_get_band(raster, i), filtered, kernel, kernel, NULL, klen, klen, true, true))
+		{
+			rt_raster_destroy_with_bands(out_rast);
+			rt_raster_destroy_with_bands(raster);
+			PG_FREE_IF_COPY(pgraster, 0);
+			pfree(kernel);
+			CHECK_FOR_INTERRUPTS();
+			elog(ERROR, "ST_Blur: Could not filter band %u", i + 1U);
+		}
+	}
+
+	pfree(kernel);
+	rt_raster_destroy_with_bands(raster);
+	PG_FREE_IF_COPY(pgraster, 0);
+	return rtpg_finish_raster(fcinfo, out_rast);
 }

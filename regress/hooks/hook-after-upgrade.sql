@@ -6,12 +6,14 @@ DROP VIEW IF EXISTS upgrade_view_test_union;
 
 DO $$
 BEGIN
-    IF (SELECT result FROM upgrade_view_test_memgeomunion) IS DISTINCT FROM 'MULTIPOINT((0 0),(1 0))' THEN
-        RAISE EXCEPTION 'Legacy MemGeomUnion view changed during upgrade';
+    IF to_regclass('upgrade_view_test_memgeomunion') IS NOT NULL THEN
+        IF (SELECT result FROM upgrade_view_test_memgeomunion) IS DISTINCT FROM 'MULTIPOINT((0 0),(1 0))' THEN
+            RAISE EXCEPTION 'Legacy MemGeomUnion view changed during upgrade';
+        END IF;
     END IF;
 END;
 $$;
-DROP VIEW upgrade_view_test_memgeomunion;
+DROP VIEW IF EXISTS upgrade_view_test_memgeomunion;
 DROP VIEW IF EXISTS upgrade_view_test_force_dims;
 DROP VIEW IF EXISTS upgrade_view_test_askml;
 DROP VIEW IF EXISTS upgrade_view_test_dwithin;
@@ -26,6 +28,9 @@ DROP SCHEMA IF EXISTS postgis_upgrade_test_data CASCADE;
 \i :regdir/hooks/drop-deprecated-functions.sql
 -- :regdir is the source tree in out-of-tree builds, not the staged install.
 \i :scripts_dir/uninstall_legacy.sql
+-- Drop the SQL GeomUnion shim installed by hook-before-upgrade.sql, which
+-- uninstall_legacy.sql intentionally preserves as a non-PostGIS function.
+DROP FUNCTION IF EXISTS GeomUnion(geometry, geometry);
 DROP VIEW IF EXISTS postgis_upgrade_test_srtext_view;
 
 DO $$

@@ -1123,6 +1123,9 @@ extern POINTARRAY* ptarray_flip_coordinates(POINTARRAY *pa);
 extern POINTARRAY *ptarray_substring(POINTARRAY *pa, double d1, double d2,
                                                           double tolerance);
 
+/** Slice a line by 3D length. Fractions must be finite and satisfy 0 <= from <= to <= 1. */
+extern LWGEOM *lwgeom_substring_3d(const LWGEOM *geometry, double from, double to);
+
 /**
  * @param pa the subject pointarray
  * @param qp the query point
@@ -1402,6 +1405,33 @@ extern LWPOINT* lwpoint_from_latlon_template(const char *first, const char *seco
 extern int lwgeom_startpoint(const LWGEOM* lwgeom, POINT4D* pt);
 
 extern void interpolate_point4d(const POINT4D *A, const POINT4D *B, POINT4D *I, double F);
+
+/*
+ * Per-vertex drape callback: update pt->z and/or pt->m in place if covered by
+ * the target surface, leaving uncovered coordinates untouched.
+ */
+typedef void (*lw_drape_point_cb)(POINT4D *pt, void *ctx);
+
+/*
+ * Per-segment drape callback: append strictly interior draped vertices along
+ * segment a -> b in input order onto out (endpoints a and b are added by
+ * lwgeom_drape()).
+ */
+typedef void (*lw_drape_segment_cb)(const POINT4D *a, const POINT4D *b, POINTARRAY *out, void *ctx);
+
+/*
+ * Drape Point/LineString/Polygon/Multi/Collection geometries onto a surface via
+ * point and segment callbacks. Output adds Z when drape_z is true and M when
+ * drape_m is true (preserving existing input Z/M; missing dimensions default to
+ * 0.0 at uncovered vertices), rejects non-finite XY values, and returns NULL on
+ * interrupt.
+ */
+extern LWGEOM *lwgeom_drape(const LWGEOM *geom,
+			    bool drape_z,
+			    bool drape_m,
+			    lw_drape_point_cb point_cb,
+			    lw_drape_segment_cb segment_cb,
+			    void *ctx);
 
 /**
 * Tests that geometry is oriented LW_CLOCKWISE or LW_COUNTERCLOCKWISE.
@@ -1777,6 +1807,7 @@ extern lwvarlena_t* lwgeom_to_gml3(const LWGEOM *geom, const char *srs, int prec
 extern lwvarlena_t* lwgeom_to_kml2(const LWGEOM *geom, int precision, const char *prefix);
 extern lwvarlena_t* lwgeom_to_geojson(const LWGEOM *geo, const char *srs, int precision, int has_bbox);
 extern lwvarlena_t* lwgeom_to_x3d3(const LWGEOM *geom, int precision, int opts, const char *defid);
+extern lwvarlena_t *lwgeom_to_marc21(const LWGEOM *geom, const char *format);
 extern lwvarlena_t* lwgeom_to_svg(const LWGEOM *geom, int precision, int relative);
 extern lwvarlena_t* lwgeom_to_encoded_polyline(const LWGEOM *geom, int precision);
 
@@ -1798,6 +1829,24 @@ extern LWGEOM* lwgeom_from_geojson(const char *geojson, char **srs);
  * error handler returns.
  */
 extern LWGEOM *lwgeom_from_kml(const char *kml, size_t size);
+
+typedef struct
+{
+	void *userdata;
+	bool (*lookup_srs)(void *userdata, int32_t srid, bool authority_order, bool *reverse_axis);
+	PJ_CONTEXT *(*proj_context)(void *userdata);
+	void (*check_stack)(void);
+	void (*set_cleanup)(void *userdata, void (*release)(void *), void *arg);
+} LWGML_OPTIONS;
+
+/**
+ * Parse a GML 2/3, MARC21/XML, or UTF-8 X3D geometry fragment from a buffer of
+ * size bytes. The caller owns the returned LWGEOM and frees it with lwgeom_free.
+ */
+extern LWGEOM *lwgeom_from_gml(const char *gml, size_t size);
+extern LWGEOM *lwgeom_from_gml_opts(const char *gml, size_t size, const LWGML_OPTIONS *options);
+extern LWGEOM *lwgeom_from_marc21(const char *marc21, size_t size);
+extern LWGEOM *lwgeom_from_x3d(const char *x3d, size_t size, int32_t srid);
 
 /**
  * Create an LWGEOM object from an Encoded Polyline representation
@@ -2582,6 +2631,18 @@ LWPROJ *lwproj_from_str(const char* str_in, const char* str_out);
 LWPROJ *lwproj_from_str_ctx(PJ_CONTEXT *ctx, const char *str_in, const char *str_out);
 
 /**
+ * Determine whether a PROJ CRS object uses GIS-friendly (Easting/Northing
+ * or geocentric XYZ) horizontal axis order.
+ * Unwraps BoundCRS and CompoundCRS horizontal sub-CRS.
+ *
+ * @param ctx PROJ context (may be PJ_DEFAULT_CTX)
+ * @param crs borrowed PROJ CRS handle
+ * @param friendly output: true if east/west-first or geocentric, false if north/south-first
+ * @return true if axis order was determined, false if indeterminate
+ */
+bool lwproj_crs_axis_order_is_gis_friendly(PJ_CONTEXT *ctx, const PJ *crs, bool *friendly);
+
+/**
  * Transform (reproject) a geometry in-place using a PROJ pipeline.
  * @param geom the geometry to transform
  * @param pipeline the coordinate operation pipeline string. Either:
@@ -2657,14 +2718,18 @@ LWGEOM* lwgeom_node(const LWGEOM* lwgeom_in);
 LWGEOM* lwgeom_delaunay_triangulation(const LWGEOM *geom, double tolerance, int32_t edgeOnly);
 
 
+#define LW_VORONOI_ONLY_EDGES 1
+#define LW_VORONOI_PRESERVE_ORDER 2
+
 /**
  * Take vertices of a geometry and build the Voronoi diagram
  *
  * @param g the input geometry
  * @param env an optional envelope for clipping the results
  * @param tolerance an optional snapping tolerance for improved robustness
- * @param flags GEOS Voronoi flags: 0 for polygons, 1 for edges, and (GEOS 3.12+)
- *              2 to preserve input order in the polygon collection.
+ * @param flags Voronoi flags: 0 for polygons, LW_VORONOI_ONLY_EDGES for edges,
+ *              and (GEOS 3.12+) LW_VORONOI_PRESERVE_ORDER to preserve input
+ *              order in the polygon collection.
  */
 LWGEOM* lwgeom_voronoi_diagram(const LWGEOM* g, const GBOX* env, double tolerance, int flags);
 

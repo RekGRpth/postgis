@@ -132,6 +132,8 @@ lw_dist2d_distanceline(const LWGEOM *lw1, const LWGEOM *lw2, int32_t srid, int m
 		lwpoints[1] = lwpoint_make2d(srid, x2, y2);
 
 		result = (LWGEOM *)lwline_from_ptarray(srid, 2, lwpoints);
+		lwpoint_free(lwpoints[0]);
+		lwpoint_free(lwpoints[1]);
 	}
 	return result;
 }
@@ -323,10 +325,7 @@ lw_dist2d_recursive(const LWGEOM *lwg1, const LWGEOM *lwg2, DISTPTS *dl)
 	for (i = 0; i < n1; i++)
 	{
 
-		if (lw_dist2d_is_collection(lwg1))
-			g1 = c1->geoms[i];
-		else
-			g1 = (LWGEOM *)lwg1;
+		g1 = c1 ? c1->geoms[i] : (LWGEOM *)lwg1;
 
 		if (!g1)
 			continue;
@@ -343,10 +342,7 @@ lw_dist2d_recursive(const LWGEOM *lwg1, const LWGEOM *lwg2, DISTPTS *dl)
 		}
 		for (j = 0; j < n2; j++)
 		{
-			if (lw_dist2d_is_collection(lwg2))
-				g2 = c2->geoms[j];
-			else
-				g2 = (LWGEOM *)lwg2;
+			g2 = c2 ? c2->geoms[j] : (LWGEOM *)lwg2;
 
 			if (!g2)
 				continue;
@@ -365,8 +361,7 @@ lw_dist2d_recursive(const LWGEOM *lwg1, const LWGEOM *lwg2, DISTPTS *dl)
 			if (!g2->bbox)
 				lwgeom_add_bbox(g2);
 
-			/* If one of geometries is empty, skip */
-			if (lwgeom_is_empty(g1) || lwgeom_is_empty(g2))
+			if (lwgeom_is_empty(g2))
 				continue;
 
 			if ((dl->mode != DIST_MAX) && (!lw_dist2d_check_overlap(g1, g2)) &&
@@ -827,50 +822,15 @@ lw_dist2d_tri_tri(LWTRIANGLE *tri1, LWTRIANGLE *tri2, DISTPTS *dl)
 int
 lw_dist2d_tri_poly(LWTRIANGLE *tri, LWPOLY *poly, DISTPTS *dl)
 {
-	POINTARRAY *pa = tri->points;
-	const POINT2D *pt = getPoint2d_cp(pa, 0);
-
-	/* If we are looking for maxdistance, just check the outer rings.*/
-	if (dl->mode == DIST_MAX)
-		return lw_dist2d_ptarray_ptarray(pa, poly->rings[0], dl);
-
-	/* Triangle has a point outside poly. Check distance to outer ring only. */
-	if (ptarray_contains_point(poly->rings[0], pt) == LW_OUTSIDE)
-	{
-		if (!lw_dist2d_ptarray_ptarray(pa, poly->rings[0], dl))
-			return LW_FALSE;
-
-		/* just a check if the answer is already given */
-		if (dl->distance <= dl->tolerance)
-			return LW_TRUE;
-
-		/* Maybe poly is inside triangle? */
-		const POINT2D *pt2 = getPoint2d_cp(poly->rings[0], 0);
-		if (ptarray_contains_point(pa, pt2) != LW_OUTSIDE)
-		{
-			lw_dist2d_distpts_set(dl, 0.0, pt2, pt2);
-			return LW_TRUE;
-		}
-	}
-
-	for (uint32_t i = 1; i < poly->nrings; i++)
-	{
-		if (!lw_dist2d_ptarray_ptarray(pa, poly->rings[i], dl))
-			return LW_FALSE;
-
-		/* just a check if the answer is already given */
-		if (dl->distance <= dl->tolerance && dl->mode == DIST_MIN)
-			return LW_TRUE;
-	}
-
-	/* It's inside a hole, then the actual distance is the min ring distance */
-	for (uint32_t i = 1; i < poly->nrings; i++)
-		if (ptarray_contains_point(poly->rings[i], pt) != LW_OUTSIDE)
-			return LW_TRUE;
-
-	/* Not in hole, so inside polygon */
-	lw_dist2d_distpts_set(dl, 0.0, pt, pt);
-	return LW_TRUE;
+	/* Borrow the triangle ring for the duration of the distance calculation. */
+	LWPOLY view = {.bbox = tri->bbox,
+		       .rings = &tri->points,
+		       .srid = tri->srid,
+		       .flags = tri->flags,
+		       .type = POLYGONTYPE,
+		       .nrings = 1,
+		       .maxrings = 1};
+	return lw_dist2d_poly_poly(&view, poly, dl);
 }
 static const POINT2D *
 lw_curvering_getfirstpoint2d_cp(LWGEOM *geom, POINT2D *scratch)
@@ -973,8 +933,6 @@ and not in holes so we check which one is inside.
 int
 lw_dist2d_poly_poly(LWPOLY *poly1, LWPOLY *poly2, DISTPTS *dl)
 {
-	const POINT2D *pt;
-
 	LWDEBUG(2, "lw_dist2d_poly_poly called");
 
 	/*1	if we are looking for maxdistance, just check the outer rings.*/
@@ -984,46 +942,29 @@ lw_dist2d_poly_poly(LWPOLY *poly1, LWPOLY *poly2, DISTPTS *dl)
 	/* 2	check if poly1 has first point outside poly2 and vice versa, if so, just check outer rings
 	here it would be possible to handle the information about which one is inside which one and only search for the
 	smaller ones in the bigger ones holes.*/
-	pt = getPoint2d_cp(poly1->rings[0], 0);
-	if (ptarray_contains_point(poly2->rings[0], pt) == LW_OUTSIDE)
-	{
-		pt = getPoint2d_cp(poly2->rings[0], 0);
-		if (ptarray_contains_point(poly1->rings[0], pt) == LW_OUTSIDE)
-			return lw_dist2d_ptarray_ptarray(poly1->rings[0], poly2->rings[0], dl);
-	}
+	const POINT2D *pt1 = getPoint2d_cp(poly1->rings[0], 0);
+	const int outside = ptarray_contains_point(poly2->rings[0], pt1) == LW_OUTSIDE;
+	const POINT2D *pt2 = getPoint2d_cp(poly2->rings[0], 0);
+	if (outside && ptarray_contains_point(poly1->rings[0], pt2) == LW_OUTSIDE)
+		return lw_dist2d_ptarray_ptarray(poly1->rings[0], poly2->rings[0], dl);
 
 	/*3	check if first point of poly2 is in a hole of poly1. If so check outer ring of poly2 against that hole
 	 * of poly1*/
-	pt = getPoint2d_cp(poly2->rings[0], 0);
 	for (uint32_t i = 1; i < poly1->nrings; i++)
-		if (ptarray_contains_point(poly1->rings[i], pt) != LW_OUTSIDE)
+		if (ptarray_contains_point(poly1->rings[i], pt2) != LW_OUTSIDE)
 			return lw_dist2d_ptarray_ptarray(poly1->rings[i], poly2->rings[0], dl);
 
 	/*4	check if first point of poly1 is in a hole of poly2. If so check outer ring of poly1 against that hole
 	 * of poly2*/
-	pt = getPoint2d_cp(poly1->rings[0], 0);
 	for (uint32_t i = 1; i < poly2->nrings; i++)
-		if (ptarray_contains_point(poly2->rings[i], pt) != LW_OUTSIDE)
+		if (ptarray_contains_point(poly2->rings[i], pt1) != LW_OUTSIDE)
 			return lw_dist2d_ptarray_ptarray(poly1->rings[0], poly2->rings[i], dl);
 
 	/*5	If we have come all the way here we know that the first point of one of them is inside the other ones
-	 * outer ring and not in holes so we check which one is inside.*/
-	pt = getPoint2d_cp(poly1->rings[0], 0);
-	if (ptarray_contains_point(poly2->rings[0], pt) != LW_OUTSIDE)
-	{
-		lw_dist2d_distpts_set(dl, 0.0, pt, pt);
-		return LW_TRUE;
-	}
-
-	pt = getPoint2d_cp(poly2->rings[0], 0);
-	if (ptarray_contains_point(poly1->rings[0], pt) != LW_OUTSIDE)
-	{
-		lw_dist2d_distpts_set(dl, 0.0, pt, pt);
-		return LW_TRUE;
-	}
-
-	lwerror("Unspecified error in function lw_dist2d_poly_poly");
-	return LW_FALSE;
+	 * outer ring and not in holes.*/
+	const POINT2D *inside = outside ? pt2 : pt1;
+	lw_dist2d_distpts_set(dl, 0.0, inside, inside);
+	return LW_TRUE;
 }
 
 int
@@ -1059,7 +1000,6 @@ lw_dist2d_circstring_circstring(LWCIRCSTRING *line1, LWCIRCSTRING *line2, DISTPT
 int
 lw_dist2d_curvepoly_curvepoly(LWCURVEPOLY *poly1, LWCURVEPOLY *poly2, DISTPTS *dl)
 {
-	const POINT2D *pt;
 	POINT2D scratch1, scratch2;
 
 	/*1	if we are looking for maxdistance, just check the outer rings.*/
@@ -1069,46 +1009,29 @@ lw_dist2d_curvepoly_curvepoly(LWCURVEPOLY *poly1, LWCURVEPOLY *poly2, DISTPTS *d
 	/* 2	check if poly1 has first point outside poly2 and vice versa, if so, just check outer rings
 	here it would be possible to handle the information about which one is inside which one and only search for the
 	smaller ones in the bigger ones holes.*/
-	pt = lw_curvering_getfirstpoint2d_cp(poly1->rings[0], &scratch1);
-	if (lwgeom_contains_point(poly2->rings[0], pt) == LW_OUTSIDE)
-	{
-		pt = lw_curvering_getfirstpoint2d_cp(poly2->rings[0], &scratch2);
-		if (lwgeom_contains_point(poly1->rings[0], pt) == LW_OUTSIDE)
-			return lw_dist2d_recursive(poly1->rings[0], poly2->rings[0], dl);
-	}
+	const POINT2D *pt1 = lw_curvering_getfirstpoint2d_cp(poly1->rings[0], &scratch1);
+	const int outside = lwgeom_contains_point(poly2->rings[0], pt1) == LW_OUTSIDE;
+	const POINT2D *pt2 = lw_curvering_getfirstpoint2d_cp(poly2->rings[0], &scratch2);
+	if (outside && lwgeom_contains_point(poly1->rings[0], pt2) == LW_OUTSIDE)
+		return lw_dist2d_recursive(poly1->rings[0], poly2->rings[0], dl);
 
 	/*3	check if first point of poly2 is in a hole of poly1. If so check outer ring of poly2 against that hole
 	 * of poly1*/
-	pt = lw_curvering_getfirstpoint2d_cp(poly2->rings[0], &scratch2);
 	for (uint32_t i = 1; i < poly1->nrings; i++)
-		if (lwgeom_contains_point(poly1->rings[i], pt) != LW_OUTSIDE)
+		if (lwgeom_contains_point(poly1->rings[i], pt2) != LW_OUTSIDE)
 			return lw_dist2d_recursive(poly1->rings[i], poly2->rings[0], dl);
 
 	/*4	check if first point of poly1 is in a hole of poly2. If so check outer ring of poly1 against that hole
 	 * of poly2*/
-	pt = lw_curvering_getfirstpoint2d_cp(poly1->rings[0], &scratch1);
 	for (uint32_t i = 1; i < poly2->nrings; i++)
-		if (lwgeom_contains_point(poly2->rings[i], pt) != LW_OUTSIDE)
+		if (lwgeom_contains_point(poly2->rings[i], pt1) != LW_OUTSIDE)
 			return lw_dist2d_recursive(poly1->rings[0], poly2->rings[i], dl);
 
 	/*5	If we have come all the way here we know that the first point of one of them is inside the other ones
-	 * outer ring and not in holes so we check which one is inside.*/
-	pt = lw_curvering_getfirstpoint2d_cp(poly1->rings[0], &scratch1);
-	if (lwgeom_contains_point(poly2->rings[0], pt) != LW_OUTSIDE)
-	{
-		lw_dist2d_distpts_set(dl, 0.0, pt, pt);
-		return LW_TRUE;
-	}
-
-	pt = lw_curvering_getfirstpoint2d_cp(poly2->rings[0], &scratch2);
-	if (lwgeom_contains_point(poly1->rings[0], pt) != LW_OUTSIDE)
-	{
-		lw_dist2d_distpts_set(dl, 0.0, pt, pt);
-		return LW_TRUE;
-	}
-
-	lwerror("Unspecified error in function lw_dist2d_curvepoly_curvepoly");
-	return LW_FALSE;
+	 * outer ring and not in holes.*/
+	const POINT2D *inside = outside ? pt2 : pt1;
+	lw_dist2d_distpts_set(dl, 0.0, inside, inside);
+	return LW_TRUE;
 }
 
 /**
@@ -2307,6 +2230,7 @@ lw_dist2d_pt_seg(const POINT2D *C, const POINT2D *A, const POINT2D *B, DISTPTS *
 	if ((A->y - C->y) * dx == (A->x - C->x) * dy)
 	{
 		lw_dist2d_distpts_set(dl, 0.0, C, C);
+		return LW_TRUE;
 	}
 
 	/*
@@ -2323,10 +2247,16 @@ lw_dist2d_pt_seg(const POINT2D *C, const POINT2D *A, const POINT2D *B, DISTPTS *
 	 * between A and B then we find that "point on segment"
 	 * and send it to lw_dist2d_pt_pt
 	 */
-	if (is_horizontal || is_vertical)
+	if (is_horizontal)
 	{
-		P.x = A->x + r * dx;
-		P.y = A->y + r * dy;
+		P.x = C->x;
+		P.y = A->y;
+		return lw_dist2d_pt_pt(C, &P, dl);
+	}
+	if (is_vertical)
+	{
+		P.x = A->x;
+		P.y = C->y;
 		return lw_dist2d_pt_pt(C, &P, dl);
 	}
 
@@ -2352,7 +2282,7 @@ lw_dist2d_pt_seg(const POINT2D *C, const POINT2D *A, const POINT2D *B, DISTPTS *
 	 * Calculate distance without reference to the
 	 * projected point P.
 	 */
-	double s = ((A->y - C->y) * dx - (A->x - C->x) * dy) / L2;
+	double s = lw_diff_of_products(A->y - C->y, dx, A->x - C->x, dy) / L2;
 
 	double dist = fabs(s) * sqrt(L2);
 	// double dist = fabs(s) * hypot(dx, dy);
@@ -2360,8 +2290,22 @@ lw_dist2d_pt_seg(const POINT2D *C, const POINT2D *A, const POINT2D *B, DISTPTS *
 	{
 		dl->distance = dist;
 		{
-			P.x = A->x + r * dx;
-			P.y = A->y + r * dy;
+			/*
+			 * Project from the nearer endpoint with explicit fma() so the
+			 * witness point stays accurate near B (1 - r is exact for r >= 0.5)
+			 * and bit-identical across compiler FP contraction modes.
+			 */
+			if (r <= 0.5)
+			{
+				P.x = fma(r, dx, A->x);
+				P.y = fma(r, dy, A->y);
+			}
+			else
+			{
+				double s1 = 1.0 - r;
+				P.x = fma(s1, -dx, B->x);
+				P.y = fma(s1, -dy, B->y);
+			}
 			if (dl->twisted > 0)
 			{
 				dl->p1 = *C;
@@ -2465,7 +2409,11 @@ distance2d_sqr_pt_seg(const POINT2D *C, const POINT2D *A, const POINT2D *B)
 	 *
 	 */
 
-	double s_numerator = ca_x * ba_y - ca_y * ba_x;
+	double left = ca_x * ba_y;
+	double right = ca_y * ba_x;
+	if (left == right)
+		return 0.0;
+	double s_numerator = lw_diff_of_products(ca_x, ba_y, ca_y, ba_x);
 
 	/* Distance = (s_num / ab) * (s_num / ab) * ab == s_num * s_num / ab) */
 	return s_numerator * s_numerator / ab_length_sqr;
@@ -2507,17 +2455,27 @@ lw_split_sum(LWSPLIT_NUMBER a, LWSPLIT_NUMBER b)
 
 typedef struct {
 	LWSPLIT_NUMBER x, y, length;
+	double len_sqr;
 } LWSPLIT_VECTOR;
 
 static LWSPLIT_VECTOR
 lw_split_vector(const POINT4D *a, const POINT4D *b)
 {
 	LWSPLIT_VECTOR v;
+	LWSPLIT_NUMBER len2;
 	v.x = lw_split_delta(a->x, b->x);
 	v.y = lw_split_delta(a->y, b->y);
 	v.length.exponent = lw_split_common_exponent(v.x, v.y);
-	v.length.mantissa = hypot(ldexp(v.x.mantissa, v.x.exponent - v.length.exponent),
-				  ldexp(v.y.mantissa, v.y.exponent - v.length.exponent));
+	/*
+	 * Compute scaled squared length via lw_split_sum/lw_split_product and
+	 * IEEE sqrt() instead of libm hypot(): components are already scaled to
+	 * [0, 1) so overflow/underflow cannot occur, ldexp() prevents asymmetric
+	 * compiler FMA contraction, addition is X/Y-symmetric, and rounding is
+	 * bit-identical across glibc, FreeBSD msun, and Apple libSystem.
+	 */
+	len2 = lw_split_sum(lw_split_product(v.x, v.x), lw_split_product(v.y, v.y));
+	v.len_sqr = ldexp(len2.mantissa, len2.exponent - 2 * v.length.exponent);
+	v.length.mantissa = sqrt(v.len_sqr);
 	return v;
 }
 
@@ -2548,7 +2506,7 @@ lw_pt_seg_project_2d(const POINT4D *pt, const POINT4D *a, const POINT4D *b, POIN
 	LWSPLIT_VECTOR ab = lw_split_vector(a, b);
 	LWSPLIT_VECTOR offset = lw_split_vector(a, pt);
 	LWSPLIT_NUMBER dot = lw_split_dot(offset, ab);
-	const double len_sqr = ab.length.mantissa * ab.length.mantissa;
+	const double len_sqr = ab.len_sqr;
 
 	/* Calculate from the nearer endpoint to keep the short distance accurate. */
 	const bool reverse = ldexp(dot.mantissa, dot.exponent - 2 * ab.length.exponent) > 0.5 * len_sqr;
@@ -2581,8 +2539,7 @@ lw_pt_seg_project_2d(const POINT4D *pt, const POINT4D *a, const POINT4D *b, POIN
 
 	if (projected)
 	{
-		const double length = ab.length.mantissa;
-		const LWSPLIT_NUMBER fraction = {dot.mantissa / length / length, dot.exponent - 2 * ab.length.exponent};
+		const LWSPLIT_NUMBER fraction = {dot.mantissa / ab.len_sqr, dot.exponent - 2 * ab.length.exponent};
 		projected->x = lw_split_interpolate(a->x, b->x, ab.x, fraction);
 		projected->y = lw_split_interpolate(a->y, b->y, ab.y, fraction);
 		projected->z = lw_split_interpolate(a->z, b->z, lw_split_delta(a->z, b->z), fraction);

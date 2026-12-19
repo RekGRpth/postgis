@@ -854,8 +854,44 @@ FROM data;</programlisting>
 				  </question>
 
 				  <answer>
-					<para>We use great circle arcs as the "interpolation line" between two points. That means any two points are actually joined up two ways, depending on which direction you travel along the great circle. All our code assumes that the points are joined by the *shorter* of the two paths along the great circle.
-					As a consequence, shapes that have arcs of more than 180 degrees will not be correctly modelled.</para>
+					<para>A <type>geography</type> edge follows the shorter great-circle
+					arc when its endpoints have an angular separation of less than
+					180 degrees (not just a smaller longitude difference). Exact
+					antipodal (180-degree) edges have no defined route: polygon input and
+					functions such as <xref linkend="ST_Distance"/>, <xref linkend="ST_Length"/>,
+					<xref linkend="ST_Covers"/>, <xref linkend="ST_Intersects"/>,
+					<xref linkend="ST_Segmentize"/>, and <xref linkend="ST_DWithin"/> raise
+					an <quote>Antipodal (180 degrees long) edge detected!</quote> error.
+					To choose a route between antipodal endpoints
+					or to follow an arc longer than 180 degrees, add intermediate
+					vertices so that each edge spans less than 180 degrees.</para>
+					<para>Intermediate vertices fix the route of a line, not the interior
+					of a polygon: a <type>geography</type> polygon covering more than a
+					hemisphere is not modelled correctly (area and containment may
+					describe the smaller complement instead, or disagree), so split it
+					into smaller polygons.</para>
+					<para>For example, the first line below crosses the antimeridian. The second
+					follows the equator through Greenwich.</para>
+					<programlisting language="sql">SELECT ST_Covers('LINESTRING(-150 0,150 0)'::geography,
+                 'POINT(-75 0)'::geography) AS short_arc,
+       ST_Covers('LINESTRING(-150 0,0 0,150 0)'::geography,
+                 'POINT(-75 0)'::geography) AS long_arc;</programlisting>
+					<screen> short_arc | long_arc
+-----------+----------
+ f         | t</screen>
+					<para>For a rectangular map view in longitude and latitude, test
+					point coordinates against a <type>geometry</type> envelope. Casting
+					the envelope to <type>geography</type> changes its edges into arcs.
+					This example selects the point at 140°E in a view 300° wide.
+					For a view that crosses the antimeridian, split the envelope there
+					and test against either part. Comparing <code>geog::geometry</code>
+					against a <type>geometry</type> envelope requires an expression index
+					on <code>(geog::geometry)</code> to use an index scan.</para>
+					<programlisting language="sql">SELECT ST_Covers(ST_MakeEnvelope(-150, -60, 150, 60, 4326),
+                 'POINT(140 36)'::geography::geometry) AS in_view;</programlisting>
+					<screen> in_view
+---------
+ t</screen>
 				  </answer>
 				</qandaentry>
 
@@ -932,7 +968,7 @@ SELECT
     AS "input_(c) simple, closed",
   (SELECT geom FROM cases WHERE label = 'd' AND NOT ST_IsSimple(geom))
     AS "input_(d) not simple";</programlisting>
-<screen xml:id="visual-simple-linestrings" role="visual-primary visual-separate-output psql-expanded">-[ RECORD 1 ]----------
+<screen xml:id="visual-simple-linestrings" role="visual-primary visual-separate-output psql-expanded geometry-as-text">-[ RECORD 1 ]----------
 input_(a) simple         | LINESTRING(10 190,140 130,70 80,190 10)
 input_(b) not simple     | LINESTRING(10 190,130 40,170 160,10 10)
 input_(c) simple, closed | LINESTRING(90 190,120 190,130 140,190 50,70 10,10 70,10 150,90 190)
@@ -960,7 +996,7 @@ SELECT
     AS "input_(f) simple",
   (SELECT geom FROM cases WHERE label = 'g' AND NOT ST_IsSimple(geom))
     AS "input_(g) not simple";</programlisting>
-<screen xml:id="visual-simple-multilinestrings" role="visual-primary visual-separate-output psql-expanded">-[ RECORD 1 ]----------
+<screen xml:id="visual-simple-multilinestrings" role="visual-primary visual-separate-output psql-expanded geometry-as-text">-[ RECORD 1 ]----------
 input_(e) simple     | MULTILINESTRING((30 190,60 60,170 10),(100 190,180 150,160 70))
 input_(f) simple     | MULTILINESTRING((30 190,60 60,170 10),(30 190,180 150,160 70))
 input_(g) not simple | MULTILINESTRING((30 190,60 60,170 10),(100 190,180 150,80 10))</screen>
@@ -1035,7 +1071,7 @@ SELECT
     AS "input_(h) valid",
   (SELECT geom FROM cases WHERE label = 'i' AND ST_IsValid(geom))
     AS "input_(i) valid, tangent hole";</programlisting>
-<screen xml:id="visual-valid-polygons" role="visual-primary visual-separate-output psql-expanded">-[ RECORD 1 ]----------
+<screen xml:id="visual-valid-polygons" role="visual-primary visual-separate-output psql-expanded geometry-as-text">-[ RECORD 1 ]----------
 input_(h) valid               | POLYGON((10 140,90 190,130 170,190 60,160 10,50 20,10 140),(50 100,70 80,110 100,110 140,50 100))
 input_(i) valid, tangent hole | POLYGON((10 140,90 190,130 170,190 60,160 10,50 20,10 140),(190 60,140 40,110 60,120 90,190 60))</screen>
 
@@ -1069,7 +1105,7 @@ FROM cases
 WHERE NOT ST_IsValid(geom)
   AND ST_IsValidReason(geom) LIKE reason_pattern
 ORDER BY label;</programlisting>
-<screen xml:id="visual-invalid-polygons" role="visual-primary visual-output-only visual-row-panels text-primary">          label          | geom
+<screen xml:id="visual-invalid-polygons" role="visual-primary visual-output-only visual-row-panels text-primary geometry-as-text">          label          | geom
 -------------------------+----------------------------------------------------------------------------------------------------------------------------------------
  (j) disconnected interior | POLYGON((10 140,90 190,130 170,190 60,160 10,50 20,10 140),(130 170,10 140,50 120,110 110,130 170))
  (k) crossing rings       | POLYGON((10 140,90 190,130 170,190 60,160 10,50 20,10 140),(90 189,10 139,80 110,110 130,90 189))
@@ -1118,7 +1154,7 @@ FROM cases
 WHERE ST_IsValid(geom) = valid
   AND (valid OR ST_IsValidReason(geom) LIKE reason_pattern)
 ORDER BY label;</programlisting>
-<screen xml:id="visual-validity-multipolygons" role="visual-primary visual-output-only visual-row-panels text-primary">      label       | geom
+<screen xml:id="visual-validity-multipolygons" role="visual-primary visual-output-only visual-row-panels text-primary geometry-as-text">      label       | geom
 ------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------
  (n) point touch  | MULTIPOLYGON(((10 40,29 118,100 75,180 88,140 30,70 10,10 40)),((50 170,100 190,160 180,180 140,180 90,120 120,30 120,50 170)))
  (o) shared edge  | MULTIPOLYGON(((10 40,30 120,120 120,180 88,140 30,70 10,10 40)),((50 170,100 190,160 180,180 140,180 90,120 120,30 120,50 170)))
@@ -1192,7 +1228,7 @@ ST_IsValid('LINESTRING(10 10,150 150,180 50,20 130)') AS self_int;</programlisti
       </para>
 	<programlisting language="sql">SELECT valid, reason,location AS location
 	FROM ST_IsValidDetail('POLYGON ((20 20,120 190,50 190,170 50,20 20))') AS t;</programlisting>
-	<screen role="text-primary"> valid |      reason       |                  location
+	<screen role="text-primary geometry-as-text"> valid |      reason       |                  location
 -------+-------------------+---------------------------------------------
  f     | Self-intersection | POINT(91.51162790697674 141.56976744186048)</screen>
 
@@ -2150,7 +2186,7 @@ for %%F in ("C:\data\shapefiles\*.shp") do (
         and dump the resulting columns into a parsable text file:</para>
 
 	  <programlisting role="requires-external-state">SELECT road_id,road_geom AS geom, road_name FROM roads;</programlisting>
-	<screen role="text-primary">road_id | geom                                    | road_name
+	<screen role="text-primary geometry-as-text">road_id | geom                                    | road_name
 --------+-----------------------------------------+-----------
       1 | LINESTRING(191232 243118,191108 243242) | Jeff Rd
       2 | LINESTRING(189141 244158,189265 244817) | Geordie Rd

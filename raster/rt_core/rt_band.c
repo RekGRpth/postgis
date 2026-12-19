@@ -1630,41 +1630,8 @@ rt_band_get_pixel(rt_band band, int x, int y, double *value, bool *nodata)
 	switch (pixtype)
 	{
 	case PT_1BB:
-#ifdef OPTIMIZE_SPACE
-	{
-		int byteOffset = offset / 8;
-		int bitOffset = offset % 8;
-		data += byteOffset;
-
-		/* Bit to set is bitOffset into data */
-		*value = getBits(data, val, 1, bitOffset);
-		break;
-	}
-#endif
 	case PT_2BUI:
-#ifdef OPTIMIZE_SPACE
-	{
-		int byteOffset = offset / 4;
-		int bitOffset = offset % 4;
-		data += byteOffset;
-
-		/* Bits to set start at bitOffset into data */
-		*value = getBits(data, val, 2, bitOffset);
-		break;
-	}
-#endif
 	case PT_4BUI:
-#ifdef OPTIMIZE_SPACE
-	{
-		int byteOffset = offset / 2;
-		int bitOffset = offset % 2;
-		data += byteOffset;
-
-		/* Bits to set start at bitOffset into data */
-		*value = getBits(data, val, 2, bitOffset);
-		break;
-	}
-#endif
 	case PT_8BSI: {
 		int8_t val = (int8_t)data[offset];
 		*value = val;
@@ -2164,11 +2131,11 @@ rt_band_get_min_value(rt_band band)
 bool
 rt_band_check_is_nodata(rt_band band)
 {
-	int i, j;
 	bool pixel_isnodata = false;
 	double pxValue;
+	size_t checked = 0;
 
-	assert(NULL != band);
+	assert(band);
 	band->isnodata = FALSE;
 
 	/* Check if band has nodata value */
@@ -2181,10 +2148,12 @@ rt_band_check_is_nodata(rt_band band)
 	pxValue = band->nodataval;
 
 	/* Check all pixels */
-	for (i = 0; i < band->width; i++)
+	for (uint32_t i = 0; i < band->width; i++)
 	{
-		for (j = 0; j < band->height; j++)
+		for (uint32_t j = 0; j < band->height; j++)
 		{
+			if (!(checked++ & 1023U))
+				LW_ON_INTERRUPT(band->isnodata = FALSE; return false);
 			if (!rt_band_get_pixel(band, i, j, &pxValue, &pixel_isnodata))
 			{
 				rterror("rt_band_check_is_nodata: Cannot get band pixel");

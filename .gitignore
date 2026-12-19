@@ -51,6 +51,7 @@ doc/html/*.html
 doc/html/review/
 doc/html/docbook.css
 doc/Makefile
+doc/.visual-examples-mode
 doc/Makefile.comments
 doc/**.xsl.xml
 *.tag
@@ -229,6 +230,8 @@ utils/postgis_restore.pl
 utils/postgis_restore_data.*
 utils/__pycache__/
 utils/**/__pycache__/
+ci/__pycache__/
+ci/**/__pycache__/
 doc/development/compatibility/compatibility.json
 doc/sfcgal_comments.sql
 postgis/sfcgal.sql

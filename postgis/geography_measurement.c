@@ -42,13 +42,8 @@
 #include "geography_measurement_trees.h" /* For circ_tree caching */
 #include "lwgeom_transform.h"            /* For SRID functions */
 
-#ifdef PROJ_GEODESIC
 /* round to 10 nm precision */
 #define INVMINDIST 1.0e8
-#else
-/* round to 100 nm precision */
-#define INVMINDIST 1.0e7
-#endif
 
 Datum geography_distance(PG_FUNCTION_ARGS);
 Datum geography_distance_uncached(PG_FUNCTION_ARGS);
@@ -548,7 +543,6 @@ pgis_expand_geography_box(const GBOX *box, int32_t srid)
 	}
 
 	carrier = lwcollection_as_lwgeom(lwcollection_construct(MULTIPOINTTYPE, srid, NULL, 6, points));
-	lwgeom_set_geodetic(carrier, true);
 	result = geography_serialize(carrier);
 	lwgeom_free(carrier);
 	return result;
@@ -587,7 +581,6 @@ geography_area(PG_FUNCTION_ARGS)
 {
 	LWGEOM *lwgeom = NULL;
 	GSERIALIZED *g = NULL;
-	GBOX gbox;
 	double area;
 	bool use_spheroid = LW_TRUE;
 	SPHEROID s;
@@ -610,23 +603,12 @@ geography_area(PG_FUNCTION_ARGS)
 		PG_RETURN_FLOAT8(0.0);
 	}
 
-	if (lwgeom->bbox)
-		gbox = *(lwgeom->bbox);
-	else
-		lwgeom_calculate_gbox_geodetic(lwgeom, &gbox);
-
-#ifndef PROJ_GEODESIC
-	/* Test for cases that are currently not handled by spheroid code */
-	if (use_spheroid)
+	/* Validate uncached geometries (e.g. two-vertex lines without stored boxes) for antipodal edges. */
+	if (!lwgeom->bbox)
 	{
-		/* We can't circle the poles right now */
-		if (FP_GTEQ(gbox.zmax, 1.0) || FP_LTEQ(gbox.zmin, -1.0))
-			use_spheroid = LW_FALSE;
-		/* We can't cross the equator right now */
-		if (gbox.zmax > 0.0 && gbox.zmin < 0.0)
-			use_spheroid = LW_FALSE;
+		GBOX gbox = {0};
+		lwgeom_calculate_gbox_geodetic(lwgeom, &gbox);
 	}
-#endif /* ifndef PROJ_GEODESIC */
 
 	/* User requests spherical calculation, turn our spheroid into a sphere */
 	if (!use_spheroid)
@@ -1334,16 +1316,10 @@ geography_segmentize(PG_FUNCTION_ARGS)
 	/* Calculate the densified geometry */
 	lwgeom2 = lwgeom_segmentize_sphere(lwgeom1, max_seg_length);
 
-	/*
-	** Set the geodetic flag so subsequent
-	** functions do the right thing.
-	*/
-	lwgeom_set_geodetic(lwgeom2, true);
-
 	/* Recalculate the boxes after re-setting the geodetic bit */
 	lwgeom_drop_bbox(lwgeom2);
 
-	/* We are trusting geography_serialize will add a box if needed */
+	/* We are trusting geography_serialize will set geodetic and add a box if needed */
 	g2 = geography_serialize(lwgeom2);
 
 	/* Clean up */
@@ -1421,7 +1397,6 @@ geography_line_substring(PG_FUNCTION_ARGS)
 
 	lwline_free(lwline);
 	PG_FREE_IF_COPY(gs, 0);
-	lwgeom_set_geodetic(lwresult, true);
 	result = geography_serialize(lwresult);
 	lwgeom_free(lwresult);
 
@@ -1487,7 +1462,6 @@ geography_line_interpolate_point(PG_FUNCTION_ARGS)
 	lwgeom_free(lwline_as_lwgeom(lwline));
 	PG_FREE_IF_COPY(gs, 0);
 
-	lwgeom_set_geodetic(lwresult, true);
 	result = geography_serialize(lwresult);
 	lwgeom_free(lwresult);
 
@@ -1652,7 +1626,6 @@ geography_add_measure(PG_FUNCTION_ARGS)
 	lwgeom_free(lwgeom);
 	PG_FREE_IF_COPY(gs, 0);
 
-	lwgeom_set_geodetic(lwresult, true);
 	result = geography_serialize(lwresult);
 	lwgeom_free(lwresult);
 

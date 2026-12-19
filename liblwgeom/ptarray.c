@@ -1725,8 +1725,6 @@ ptarray_substring(POINTARRAY *ipa, double from, double to, double tolerance)
 void
 closest_point_on_segment(const POINT4D *p, const POINT4D *A, const POINT4D *B, POINT4D *ret)
 {
-	double r;
-
 	if (FP_EQUALS(A->x, B->x) && FP_EQUALS(A->y, B->y))
 	{
 		*ret = *A;
@@ -1734,37 +1732,56 @@ closest_point_on_segment(const POINT4D *p, const POINT4D *A, const POINT4D *B, P
 	}
 
 	/*
-	 * We use comp.graphics.algorithms Frequently Asked Questions method
-	 *
-	 * (1)           AC dot AB
-	 *           r = ----------
-	 *                ||AB||^2
-	 *	r has the following meaning:
-	 *	r=0 P = A
-	 *	r=1 P = B
-	 *	r<0 P is on the backward extension of AB
-	 *	r>1 P is on the forward extension of AB
-	 *	0<r<1 P is interior to AB
-	 *
+	 * Handle axis-aligned segments directly so projection onto the segment
+	 * axis keeps exact input coordinates regardless of FMA contraction in
+	 * A + (B - A) * r.
 	 */
-	r = ((p->x - A->x) * (B->x - A->x) + (p->y - A->y) * (B->y - A->y)) /
-	    ((B->x - A->x) * (B->x - A->x) + (B->y - A->y) * (B->y - A->y));
-
-	if (r <= 0)
+	if (A->y == B->y && B->x != A->x)
 	{
-		*ret = *A;
+		double r = (p->x - A->x) / (B->x - A->x);
+		if (r <= 0)
+		{
+			*ret = *A;
+			return;
+		}
+		if (r >= 1)
+		{
+			*ret = *B;
+			return;
+		}
+		ret->x = p->x;
+		ret->y = A->y;
+		ret->z = A->z + ((B->z - A->z) * r);
+		ret->m = A->m + ((B->m - A->m) * r);
 		return;
 	}
-	if (r >= 1)
+
+	if (A->x == B->x && B->y != A->y)
 	{
-		*ret = *B;
+		double r = (p->y - A->y) / (B->y - A->y);
+		if (r <= 0)
+		{
+			*ret = *A;
+			return;
+		}
+		if (r >= 1)
+		{
+			*ret = *B;
+			return;
+		}
+		ret->x = A->x;
+		ret->y = p->y;
+		ret->z = A->z + ((B->z - A->z) * r);
+		ret->m = A->m + ((B->m - A->m) * r);
 		return;
 	}
 
-	ret->x = A->x + ((B->x - A->x) * r);
-	ret->y = A->y + ((B->y - A->y) * r);
-	ret->z = A->z + ((B->z - A->z) * r);
-	ret->m = A->m + ((B->m - A->m) * r);
+	/*
+	 * Delegate oblique projection to lw_pt_seg_project_2d(), which evaluates
+	 * the projection from the nearer endpoint without overflow or asymmetric
+	 * FMA contraction in dot/length-squared expressions.
+	 */
+	lw_pt_seg_project_2d(p, A, B, ret, NULL);
 }
 
 int
@@ -2397,142 +2414,6 @@ ptarray_affine(POINTARRAY *pa, const AFFINE *a)
 		}
 	}
 }
-
-/**
- * WARNING, make sure you send in only 16-member double arrays
- * or obviously things will go pear-shaped fast.
- */
-#if 0
-static int gluInvertMatrix(const double *m, double *invOut)
-{
-    double inv[16], det;
-    int i;
-
-    inv[0] = m[5]  * m[10] * m[15] -
-             m[5]  * m[11] * m[14] -
-             m[9]  * m[6]  * m[15] +
-             m[9]  * m[7]  * m[14] +
-             m[13] * m[6]  * m[11] -
-             m[13] * m[7]  * m[10];
-
-    inv[4] = -m[4]  * m[10] * m[15] +
-              m[4]  * m[11] * m[14] +
-              m[8]  * m[6]  * m[15] -
-              m[8]  * m[7]  * m[14] -
-              m[12] * m[6]  * m[11] +
-              m[12] * m[7]  * m[10];
-
-    inv[8] = m[4]  * m[9] * m[15] -
-             m[4]  * m[11] * m[13] -
-             m[8]  * m[5] * m[15] +
-             m[8]  * m[7] * m[13] +
-             m[12] * m[5] * m[11] -
-             m[12] * m[7] * m[9];
-
-    inv[12] = -m[4]  * m[9] * m[14] +
-               m[4]  * m[10] * m[13] +
-               m[8]  * m[5] * m[14] -
-               m[8]  * m[6] * m[13] -
-               m[12] * m[5] * m[10] +
-               m[12] * m[6] * m[9];
-
-    inv[1] = -m[1]  * m[10] * m[15] +
-              m[1]  * m[11] * m[14] +
-              m[9]  * m[2] * m[15] -
-              m[9]  * m[3] * m[14] -
-              m[13] * m[2] * m[11] +
-              m[13] * m[3] * m[10];
-
-    inv[5] = m[0]  * m[10] * m[15] -
-             m[0]  * m[11] * m[14] -
-             m[8]  * m[2] * m[15] +
-             m[8]  * m[3] * m[14] +
-             m[12] * m[2] * m[11] -
-             m[12] * m[3] * m[10];
-
-    inv[9] = -m[0]  * m[9] * m[15] +
-              m[0]  * m[11] * m[13] +
-              m[8]  * m[1] * m[15] -
-              m[8]  * m[3] * m[13] -
-              m[12] * m[1] * m[11] +
-              m[12] * m[3] * m[9];
-
-    inv[13] = m[0]  * m[9] * m[14] -
-              m[0]  * m[10] * m[13] -
-              m[8]  * m[1] * m[14] +
-              m[8]  * m[2] * m[13] +
-              m[12] * m[1] * m[10] -
-              m[12] * m[2] * m[9];
-
-    inv[2] = m[1]  * m[6] * m[15] -
-             m[1]  * m[7] * m[14] -
-             m[5]  * m[2] * m[15] +
-             m[5]  * m[3] * m[14] +
-             m[13] * m[2] * m[7] -
-             m[13] * m[3] * m[6];
-
-    inv[6] = -m[0]  * m[6] * m[15] +
-              m[0]  * m[7] * m[14] +
-              m[4]  * m[2] * m[15] -
-              m[4]  * m[3] * m[14] -
-              m[12] * m[2] * m[7] +
-              m[12] * m[3] * m[6];
-
-    inv[10] = m[0]  * m[5] * m[15] -
-              m[0]  * m[7] * m[13] -
-              m[4]  * m[1] * m[15] +
-              m[4]  * m[3] * m[13] +
-              m[12] * m[1] * m[7] -
-              m[12] * m[3] * m[5];
-
-    inv[14] = -m[0]  * m[5] * m[14] +
-               m[0]  * m[6] * m[13] +
-               m[4]  * m[1] * m[14] -
-               m[4]  * m[2] * m[13] -
-               m[12] * m[1] * m[6] +
-               m[12] * m[2] * m[5];
-
-    inv[3] = -m[1] * m[6] * m[11] +
-              m[1] * m[7] * m[10] +
-              m[5] * m[2] * m[11] -
-              m[5] * m[3] * m[10] -
-              m[9] * m[2] * m[7] +
-              m[9] * m[3] * m[6];
-
-    inv[7] = m[0] * m[6] * m[11] -
-             m[0] * m[7] * m[10] -
-             m[4] * m[2] * m[11] +
-             m[4] * m[3] * m[10] +
-             m[8] * m[2] * m[7] -
-             m[8] * m[3] * m[6];
-
-    inv[11] = -m[0] * m[5] * m[11] +
-               m[0] * m[7] * m[9] +
-               m[4] * m[1] * m[11] -
-               m[4] * m[3] * m[9] -
-               m[8] * m[1] * m[7] +
-               m[8] * m[3] * m[5];
-
-    inv[15] = m[0] * m[5] * m[10] -
-              m[0] * m[6] * m[9] -
-              m[4] * m[1] * m[10] +
-              m[4] * m[2] * m[9] +
-              m[8] * m[1] * m[6] -
-              m[8] * m[2] * m[5];
-
-    det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
-
-    if (det == 0)
-        return LW_FALSE;
-
-    det = 1.0 / det;
-
-    for (i = 0; i < 16; i++)
-        invOut[i] = inv[i] * det;
-
-    return LW_TRUE;
-}
-#endif
 
 /**
  * Scale a pointarray.

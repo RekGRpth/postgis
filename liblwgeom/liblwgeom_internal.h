@@ -81,6 +81,20 @@ lw_size_add(size_t a, size_t b, size_t *out)
 }
 
 /**
+ * Compute a*b - c*d with Kahan's two-FMA algorithm so the result is accurate to
+ * ~1.5 ULP, exact zero when a*b == c*d, and immune to asymmetric compiler FMA
+ * contraction under -ffp-contract=fast.
+ */
+static inline double
+lw_diff_of_products(double a, double b, double c, double d)
+{
+	double cd = c * d;
+	double dop = fma(a, b, -cd);
+	double err = fma(-c, d, cd);
+	return isfinite(cd) ? (dop + err) : (a * b - cd);
+}
+
+/**
  * Floating point comparators.
  */
 #define FP_TOLERANCE 1e-12
@@ -634,5 +648,15 @@ void *lwalloc0(size_t sz);
 lwvarlena_t *lwgeom_to_gml2_opts(const LWGEOM *geom, const char *srs, int precision, int opts, const char *prefix);
 lwvarlena_t *
 lwgeom_extent_to_gml2_opts(const LWGEOM *geom, const char *srs, int precision, int opts, const char *prefix);
+
+typedef void (*lw_xml_set_cleanup_cb)(void *userdata, void (*release)(void *), void *arg);
+extern LWGEOM *
+lwgeom_from_marc21_internal(const char *marc21, size_t size, lw_xml_set_cleanup_cb set_cleanup, void *userdata);
+extern LWGEOM *lwgeom_from_x3d_internal(const char *x3d,
+					size_t size,
+					int32_t srid,
+					const char **errdetail,
+					lw_xml_set_cleanup_cb set_cleanup,
+					void *userdata);
 
 #endif /* _LIBLWGEOM_INTERNAL_H */

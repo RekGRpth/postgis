@@ -22,15 +22,6 @@
 #include "liblwgeom_internal.h"
 #include "cu_tester.h"
 
-static LWGEOM *
-lwgeom_from_text(const char *str)
-{
-	LWGEOM_PARSER_RESULT r;
-	if (LW_FAILURE == lwgeom_parse_wkt(&r, (char *)str, LW_PARSER_CHECK_NONE))
-		return NULL;
-	return r.geom;
-}
-
 static char *
 lwgeom_to_text(const LWGEOM *geom)
 {
@@ -217,6 +208,168 @@ test_ptarray_append_ptarray(void)
 	lwline_free(line2);
 	FLAGS_SET_READONLY(line1->points->flags, 0); /* for lwline_free */
 	lwline_free(line1);
+}
+
+static void
+test_ptarray_substring_3d(void)
+{
+	const struct {
+		const char *line;
+		double from, to;
+		bool use_3d;
+		const char *expected;
+	} cases[] = {
+	    {"LINESTRING Z (0 0 0,0 2 5,0 10 10)", 0, 0.5, true, "LINESTRING Z (0 0 0,0 2 5,0 3.71669469 6.07293418)"},
+	    {"LINESTRING ZM (0 0 0 0,0 0 4 8)", 0.25, 0.75, true, "LINESTRING ZM (0 0 1 2,0 0 3 6)"},
+	    {"LINESTRING (0 0,0 4)", 0.25, 0.75, true, "LINESTRING(0 1,0 3)"},
+	    {"LINESTRING Z (0 0 0,0 0 1,0 0 2)", 0.5, 0.5, true, "POINT Z (0 0 1)"},
+	    {"LINESTRING ZM (0 0 0 0,1 0 0 1,1 0 0 5)", 1, 1, true, "POINT ZM (1 0 0 5)"},
+	    {"LINESTRING ZM (0 0 0 0,0 0 0 5,0 0 1 6)", 0, 1, true, "LINESTRING ZM (0 0 0 0,0 0 0 5,0 0 1 6)"},
+	    {"LINESTRING Z (0 0 0,0 0 1)", 1, 1, false, "POINT Z (0 0 1)"},
+	    {"LINESTRING ZM (0 0 0 0,0 0 0 5,0 0 1 6)", 0, 0, true, "POINT ZM (0 0 0 0)"},
+	    {"LINESTRING ZM (0 0 0 0,0 0 1 1,0 0 1 5,0 0 2 6)", 0.5, 0.5, true, "POINT ZM (0 0 1 1)"},
+	    {"LINESTRING Z EMPTY", 0, 1, true, "LINESTRING Z EMPTY"},
+	    {"LINESTRING ZM (0 0 0 0,0 0 1 1,0 0 1 5)", 0, 1, true, "LINESTRING ZM (0 0 0 0,0 0 1 1,0 0 1 5)"},
+	    {"LINESTRING ZM (0 0 0 0,0 0 1 1,0 0 1 5)", 0.5, 1, true, "LINESTRING ZM (0 0 0.5 0.5,0 0 1 1,0 0 1 5)"},
+	    {"LINESTRING Z (0 0 0,1 0 0,1 0 1)", 0, 1, false, "LINESTRING Z (0 0 0,1 0 0)"},
+	    {"LINESTRING Z (0 0 0,1 0 0,1 0 1)", 0.5, 1, false, "LINESTRING Z (0.5 0 0,1 0 0)"},
+	    {"MULTILINESTRING M ((100 0 0,100.3 0 0),(100 1 NaN,100.7 1 5))",
+	     0,
+	     0.3,
+	     true,
+	     "GEOMETRYCOLLECTION M (LINESTRING M (100 0 0,100.3 0 0),POINT M (100 1 NaN))"},
+	    {"MULTILINESTRING ZM ((100 0 0 0,100.3 0 0 0),(100 1 0 NaN,100.7 1 0 5))",
+	     0,
+	     0.3,
+	     true,
+	     "GEOMETRYCOLLECTION ZM (LINESTRING ZM (100 0 0 0,100.3 0 0 0),POINT ZM (100 1 0 NaN))"},
+	    {"LINESTRING M (10 0 NaN,11 0 NaN)", 0.5, 0.5000000000000001, true, "POINT M (10.5 0 NaN)"},
+	    {"LINESTRING M (9 0 0,10 0 NaN,11 0 2)", 0.5, 0.5000000000000001, true, "POINT M (10 0 NaN)"},
+	    {"LINESTRING M (9 0 0,10 0 NaN,11 0 2)",
+	     0.49999999999999994,
+	     0.5000000000000001,
+	     true,
+	     "POINT M (10 0 NaN)"},
+	    {"LINESTRING M (10 0 2,11 0 NaN)", 0.9999999999999999, 1, true, "POINT M (11 0 NaN)"},
+	    {"LINESTRING M (0 0 2,1 0 NaN,1 0 NaN,2 0 6)", 0.5, 1, true, "LINESTRING M (1 0 NaN,1 0 NaN,2 0 6)"},
+	    {"LINESTRING M (0 0 2,1 0 NaN,1 0 4,2 0 6)", 0.5, 1, true, "LINESTRING M (1 0 NaN,1 0 4,2 0 6)"},
+	};
+	POINTARRAY *single = ptarray_construct_empty(true, false, 1);
+	POINT4D point = {1, 2, 3, 0};
+
+	for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+	{
+		LWGEOM *geom = lwgeom_from_text(cases[i].line);
+		LWGEOM *result;
+		if (cases[i].use_3d)
+			result = lwgeom_substring_3d(geom, cases[i].from, cases[i].to);
+		else
+		{
+			LWLINE *line = lwgeom_as_lwline(geom);
+			POINTARRAY *part = ptarray_substring(line->points, cases[i].from, cases[i].to, 0);
+			result = part->npoints == 1 ? lwpoint_as_lwgeom(lwpoint_construct(line->srid, NULL, part))
+						    : lwline_as_lwgeom(lwline_construct(line->srid, NULL, part));
+		}
+		char *wkt = lwgeom_to_text(result);
+
+		ASSERT_STRING_EQUAL(wkt, cases[i].expected);
+		lwfree(wkt);
+		lwgeom_free(result);
+		lwgeom_free(geom);
+	}
+
+	ptarray_append_point(single, &point, LW_FALSE);
+	LWGEOM *line = lwline_as_lwgeom(lwline_construct(SRID_UNKNOWN, NULL, single));
+	LWGEOM *part = lwgeom_substring_3d(line, 0, 1);
+	CU_ASSERT_TRUE(ptarray_same(single, lwgeom_as_lwpoint(part)->point));
+	lwgeom_free(part);
+	lwgeom_free(line);
+}
+
+static void
+test_substring_3d_interrupt(void)
+{
+	LWGEOM *line = lwgeom_from_text("LINESTRING Z (0 0 0,1 1 0,2 2 0)");
+	lwgeom_request_interrupt();
+	LWGEOM *part = lwgeom_substring_3d(line, 0, 0);
+	CU_ASSERT_PTR_NULL(part);
+	lwgeom_free(part);
+
+	part = lwgeom_substring_3d(line, 0.5, 0.5);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(part);
+	CU_ASSERT_EQUAL(part->type, POINTTYPE);
+	lwgeom_free(part);
+	lwgeom_free(line);
+}
+
+static void
+drape_test_point_cb(POINT4D *pt, void *ctx)
+{
+	(void)ctx;
+	pt->z = 1.0;
+}
+
+static void
+drape_test_segment_cb(const POINT4D *a, const POINT4D *b, POINTARRAY *out, void *ctx)
+{
+	POINT4D mid;
+	(void)ctx;
+	interpolate_point4d(a, b, &mid, 0.5);
+	ptarray_append_point(out, &mid, LW_TRUE);
+}
+
+static int drape_interrupt_countdown = 0;
+
+static void
+drape_test_interrupt_cb(void)
+{
+	if (drape_interrupt_countdown-- <= 0)
+		lwgeom_request_interrupt();
+}
+
+static void
+test_lwgeom_drape_interrupt(void)
+{
+	const char *cases[] = {
+	    "POINT(0 0)",
+	    "LINESTRING(0 0,1 1,2 2)",
+	    "POLYGON((0 0,1 0,1 1,0 0),(0.1 0.1,0.2 0.1,0.2 0.2,0.1 0.1))",
+	    "MULTILINESTRING((0 0,1 1),(2 2,3 3))",
+	};
+	const int delays[] = {0, 2, 6, 4};
+
+	lwinterrupt_callback *saved = lwgeom_register_interrupt_callback(drape_test_interrupt_cb);
+	for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+	{
+		LWGEOM *g = lwgeom_from_wkt(cases[i], LW_PARSER_CHECK_NONE);
+		LWGEOM *draped;
+
+		CU_ASSERT_PTR_NOT_NULL_FATAL(g);
+		drape_interrupt_countdown = delays[i];
+		lwgeom_cancel_interrupt();
+		draped = lwgeom_drape(g, true, false, drape_test_point_cb, drape_test_segment_cb, NULL);
+		lwgeom_cancel_interrupt();
+		CU_ASSERT_PTR_NULL(draped);
+		lwgeom_free(g);
+	}
+	lwgeom_register_interrupt_callback(saved);
+
+	/* Verify Z, M, and ZM flag propagation on uncovered/draped output. */
+	{
+		LWGEOM *g = lwgeom_from_wkt("POINT(1 2)", LW_PARSER_CHECK_NONE);
+		LWGEOM *mz, *mm, *mzm;
+		CU_ASSERT_PTR_NOT_NULL_FATAL(g);
+		mz = lwgeom_drape(g, true, false, drape_test_point_cb, drape_test_segment_cb, NULL);
+		mm = lwgeom_drape(g, false, true, drape_test_point_cb, drape_test_segment_cb, NULL);
+		mzm = lwgeom_drape(g, true, true, drape_test_point_cb, drape_test_segment_cb, NULL);
+		CU_ASSERT_TRUE(FLAGS_GET_Z(mz->flags) && !FLAGS_GET_M(mz->flags));
+		CU_ASSERT_TRUE(!FLAGS_GET_Z(mm->flags) && FLAGS_GET_M(mm->flags));
+		CU_ASSERT_TRUE(FLAGS_GET_Z(mzm->flags) && FLAGS_GET_M(mzm->flags));
+		lwgeom_free(mz);
+		lwgeom_free(mm);
+		lwgeom_free(mzm);
+		lwgeom_free(g);
+	}
 }
 
 static void
@@ -1050,6 +1203,51 @@ test_ptarray_closest_point_on_segment(void)
 	ASSERT_DOUBLE_EQUAL(cp.y, 8);
 	ASSERT_DOUBLE_EQUAL_TOLERANCE(cp.z, 2, 1e-5);
 	ASSERT_DOUBLE_EQUAL(cp.m, 12);
+
+	/*
+	 * Verify exact axis-aligned projection even under FMA contraction:
+	 * on (-10, 0.75) -> (10, 0.75), projecting (-2, 0) and (2, 0)
+	 * must yield exact +/-2.0 rather than +/-1.9999999999999996.
+	 */
+	s0 = (POINT4D){-10, 0.75, 0, 0};
+	s1 = (POINT4D){10, 0.75, 0, 0};
+	qp = (POINT4D){-2, 0, 0, 0};
+	closest_point_on_segment(&qp, &s0, &s1, &cp);
+	CU_ASSERT_EQUAL(cp.x, -2.0);
+	CU_ASSERT_EQUAL(cp.y, 0.75);
+
+	qp = (POINT4D){2, 0, 0, 0};
+	closest_point_on_segment(&qp, &s0, &s1, &cp);
+	CU_ASSERT_EQUAL(cp.x, 2.0);
+	CU_ASSERT_EQUAL(cp.y, 0.75);
+
+	s0 = (POINT4D){0.75, -10, 0, 0};
+	s1 = (POINT4D){0.75, 10, 0, 0};
+	qp = (POINT4D){0, -2, 0, 0};
+	closest_point_on_segment(&qp, &s0, &s1, &cp);
+	CU_ASSERT_EQUAL(cp.x, 0.75);
+	CU_ASSERT_EQUAL(cp.y, -2.0);
+
+	qp = (POINT4D){0, 2, 0, 0};
+	closest_point_on_segment(&qp, &s0, &s1, &cp);
+	CU_ASSERT_EQUAL(cp.x, 0.75);
+	CU_ASSERT_EQUAL(cp.y, 2.0);
+
+	/*
+	 * Verify oblique near-endpoint projection preserves XY symmetry regardless
+	 * of segment orientation or FMA contraction.
+	 */
+	{
+		POINT4D cp_rev;
+		s0 = (POINT4D){1.0, 2.0, 0, 0};
+		s1 = (POINT4D){1000000.0, 700000.0, 0, 0};
+		qp = (POINT4D){1.0000001, 2.0000002, 0, 0};
+		closest_point_on_segment(&qp, &s0, &s1, &cp);
+		closest_point_on_segment(&qp, &s1, &s0, &cp_rev);
+		CU_ASSERT_EQUAL(cp.x, cp_rev.x);
+		CU_ASSERT_EQUAL(cp.y, cp_rev.y);
+		CU_ASSERT(cp.x > s0.x && cp.y > s0.y);
+	}
 }
 
 static void
@@ -1092,6 +1290,9 @@ ptarray_suite_setup(void)
 	CU_pSuite suite = CU_add_suite("ptarray", NULL, NULL);
 	PG_ADD_TEST(suite, test_ptarray_append_point);
 	PG_ADD_TEST(suite, test_ptarray_append_ptarray);
+	PG_ADD_TEST(suite, test_ptarray_substring_3d);
+	PG_ADD_TEST(suite, test_substring_3d_interrupt);
+	PG_ADD_TEST(suite, test_lwgeom_drape_interrupt);
 	PG_ADD_TEST(suite, test_ptarray_locate_point);
 	PG_ADD_TEST(suite, test_ptarray_isccw);
 	PG_ADD_TEST(suite, test_ptarray_signed_area);

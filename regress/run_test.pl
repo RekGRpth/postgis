@@ -440,8 +440,12 @@ sub scriptdir
 	if ( $systemwide or ( $version and $version ne $libver ) ) {
 		my $pgis_majmin = $version;
 		$pgis_majmin =~ s/^([1-9]*\.[0-9]*).*/\1/;
-		$scriptdir = `pg_config --sharedir`;
-		chop $scriptdir;
+		$scriptdir = $ENV{PGIS_REG_SHAREDIR};
+		if ( ! defined($scriptdir) || ! length($scriptdir) ) {
+			$scriptdir = `pg_config --sharedir`;
+			chop $scriptdir;
+		}
+		$scriptdir =~ s{/+$}{};
 		$scriptdir .= "/contrib/postgis-" . $pgis_majmin;
 	} else {
 		$scriptdir = staged_scripts_dir()
@@ -1038,7 +1042,7 @@ sub run_simple_test
 		$lines[$i] =~ s/Self-intersection .*/Self-intersection/;
 		$lines[$i] =~ s/^ROLLBACK/COMMIT/;
 		$lines[$i] =~ s/^psql.*(DEBUG|NOTICE|WARNING|ERROR):/\1:/g;
-		$lines[$i] =~ s/^(DEBUG:\s+AddRasterConstraints .*: finished .* in )-?\d+:\d\d:\d\d(?:\.\d+)?$/$1<elapsed>/;
+		$lines[$i] =~ s/^(DEBUG:\s+AddRasterConstraints .*: finished .* in )-?\d+:\d\d:\d\d(?:\.\d+)?(?=\r?$)/$1<elapsed>/;
 	}
 
 	# Write out output file

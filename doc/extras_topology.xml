@@ -1206,6 +1206,48 @@ objects. The optional <varname>bbox</varname> limits the area checked.
                         </thead>
                         <tbody>
                             <row>
+                                    <entry>mixed SRIDs</entry>
+                                    <entry/><entry/>
+                                    <entry>Nodes, edges, face bounding boxes or the topology itself have different SRIDs. Validation stops before spatial comparisons.</entry>
+                            </row>
+                            <row>
+                                    <entry>invalid face geometry</entry>
+                                    <entry>Identifier of the face.</entry><entry/>
+                                    <entry>The face geometry is empty, invalid, or not a single polygon.</entry>
+                            </row>
+                            <row>
+                                    <entry>face overlaps face</entry>
+                                    <entry>Identifier of first face.</entry>
+                                    <entry>Identifier of second face.</entry>
+                                    <entry>The faces overlap.</entry>
+                            </row>
+                            <row>
+                                    <entry>face within face</entry>
+                                    <entry>Identifier of the inner face.</entry>
+                                    <entry>Identifier of the outer face.</entry>
+                                    <entry>One face is within another.</entry>
+                            </row>
+                            <row>
+                                    <entry>universal face missing</entry>
+                                    <entry>0</entry><entry/>
+                                    <entry>The universal face row is missing, even when a bounding box is supplied.</entry>
+                            </row>
+                            <row>
+                                    <entry>universal face has shell rings</entry>
+                                    <entry>0</entry><entry/>
+                                    <entry>A counterclockwise ring bounds the universal face on its interior.</entry>
+                            </row>
+                            <row>
+                                    <entry>invalid face</entry>
+                                    <entry>Negative face identifier.</entry><entry/>
+                                    <entry>A face has a negative identifier.</entry>
+                            </row>
+                            <row>
+                                    <entry>invalid node</entry>
+                                    <entry>Identifier of the node.</entry><entry/>
+                                    <entry>The node geometry is empty, invalid, or NULL.</entry>
+                            </row>
+                            <row>
                                     <entry>coincident nodes</entry>
                                     <entry>Identifier of first node.</entry>
                                     <entry>Identifier of second node.</entry>
@@ -1227,7 +1269,7 @@ See <xref linkend="ST_Relate"/>.
                                     <entry>Identifier of the edge.</entry>
                                     <entry/>
                                     <entry>
-An edge geometry is invalid.
+An edge geometry is empty or invalid.
 See <xref linkend="ST_IsValid"/>.
                                     </entry>
                             </row>
@@ -1280,8 +1322,8 @@ Identifier of the orphaned face.
                                     </entry>
                                     <entry/>
                                     <entry>
-No edge reports an existing face on either of its sides
-(left_face, right_face).
+No edge reports this bounded face on either side. This diagnostic
+also accounts for its empty geometry.
                                     </entry>
                             </row>
                             <row>
@@ -1361,7 +1403,7 @@ Signed id of the edge which should be indicated as the next right edge.
                                     </entry>
                                     <entry>
 The edge indicated as the next edge encountered walking on the right
-side of an edge is wrong.
+side of an edge is wrong, or its cached absolute identifier does not match.
                                     </entry>
                             </row>
                             <row>
@@ -1374,7 +1416,7 @@ Signed id of the edge which should be indicated as the next left edge.
                                     </entry>
                                     <entry>
 The edge indicated as the next edge encountered walking on the
-left side of an edge is wrong.
+left side of an edge is wrong, or its cached absolute identifier does not match.
                                     </entry>
                             </row>
                             <row>
@@ -1467,9 +1509,22 @@ face without edges |   1 |
 			<refsection>
 				<title>Description</title>
 
-				<para>Provides the SQL/MM entrypoint name (ISO/IEC 13249-3 Clause 11.3.19) as a wrapper delegating to <xref linkend="ValidateTopology"/>, optionally limiting the check to the area specified by the <varname>bbox</varname> parameter.</para>
+				<para>This SQL/MM entry point (ISO/IEC 13249-3, Clause 11.3.19)
+				calls <xref linkend="ValidateTopology"/>. It checks for coincident nodes,
+				crossings, non-simple edges, endpoint mismatches and mixed SRIDs.
+				It checks that face 0 exists and that bounded faces have edges and
+				form valid polygons without overlap or containment. An island in a
+				hole of another face is valid.</para>
 
-				<para>It returns the same checks and results as <xref linkend="ValidateTopology"/> (for example, returning zero rows on an empty topology rather than raising an empty-topology exception).</para>
+				<para>PostGIS also checks edge links, ring labels, hole placement,
+				face bounding boxes and node isolation. The optional <varname>bbox</varname>
+				limits spatial checks. The presence of face 0 and consistency of SRIDs
+				are checked across the topology.</para>
+
+				<para>PostGIS returns one <code>(error, id1, id2)</code> row per
+				diagnostic, using its own error messages and <type>bigint</type>
+				identifiers. An empty topology returns zero rows instead of raising
+				the SQL/MM empty-topology exception.</para>
 
 				<para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
 			</refsection>
@@ -1649,7 +1704,7 @@ FROM topology.ValidateTopologyPrecision(
     gridSize => 2,
     bbox => ST_MakeEnvelope(0, 0, 20, 20)
 ) g;</programlisting>
-<screen role="visual-primary text-primary">MULTIPOINT(9 6,9 14)</screen>
+<screen role="visual-primary text-primary geometry-as-text">MULTIPOINT(9 6,9 14)</screen>
 			</refsection>
 
 			<refsection>
@@ -1927,6 +1982,45 @@ The function upgrades the following:
 <programlisting>SELECT topology.UpgradeTopology('city_data');</programlisting>
             </refsection>
         </refentry>
+	</section>
+
+	<section xml:id="Topology_ConcurrentEditing" xreflabel="concurrent topology editing">
+		<title>Concurrent Topology Editing</title>
+		<para>
+Topology-mutating operations (such as <xref linkend="TopoGeo_AddPoint"/>,
+<xref linkend="TopoGeo_AddLineString"/>, <xref linkend="TopoGeo_AddPolygon"/>,
+<xref linkend="toTopoGeom"/>, primitive editing, and cleanup functions)
+automatically acquire a transaction-scoped row lock on the target topology's
+universal face row (<literal>SELECT 1 FROM &lt;topology&gt;.face WHERE face_id = 0 FOR NO KEY UPDATE</literal>)
+and refresh their internal query snapshot once the lock is held.
+Under PostgreSQL's default <literal>READ COMMITTED</literal> isolation level,
+concurrent writers to the same topology serialize cleanly until transaction
+end, while concurrent edits to other topologies, read-only queries (such as
+<xref linkend="ValidateTopology"/> or <xref linkend="ST_GetFaceGeometry"/>),
+<command>ANALYZE</command>/<literal>autovacuum</literal>, and foreign-key
+<literal>FOR KEY SHARE</literal> checks proceed without blocking.
+		</para>
+		<para>
+Because the lock is taken on the topology schema's own universal face row rather
+than on the shared <varname>topology.topology</varname> catalog or an advisory
+lock, standard PostgreSQL lock inspection views (<varname>pg_locks</varname>)
+report lock waits directly and primitive-mutating editors only need
+<literal>UPDATE</literal> privilege on their target
+<varname>&lt;topology&gt;.face</varname> table. Read-only-primitive operations
+(such as <xref linkend="toTopoGeom"/> with
+<parameter>allow_primitive_creation</parameter> set to <literal>false</literal>
+and <xref linkend="CreateTopoGeom"/>) and <literal>READ ONLY</literal>
+transactions do not acquire this write lock. Custom SQL workflows that modify
+topology tables directly can coordinate with PostGIS mutators by running
+<literal>SELECT 1 FROM &lt;topology&gt;.face WHERE face_id = 0 FOR NO KEY UPDATE</literal>.
+		</para>
+		<para>
+Under <literal>REPEATABLE READ</literal> or <literal>SERIALIZABLE</literal>
+isolation, a transaction retains its initial snapshot across lock waits; be
+prepared to catch serialization failures (SQLSTATE <literal>40001</literal>) and
+retry the transaction from the start, or run concurrent topology edits in
+<literal>READ COMMITTED</literal>.
+		</para>
 	</section>
 
 	<section xml:id="Topology_StatsManagement" xreflabel="maintaining statistics during topology editing and population">
@@ -2420,6 +2514,7 @@ COMMIT;</programlisting>
 			<refsection>
 				<title>See Also</title>
 				<para>
+<xref linkend="Topology_ConcurrentEditing"/>,
 <xref linkend="TopoGeo_AddLineString"/>,
 <xref linkend="TopoGeo_AddPolygon"/>,
 <xref linkend="TopoGeo_LoadGeometry"/>,
@@ -2567,6 +2662,7 @@ ORDER BY ST_X(ST_StartPoint(geom)), ST_Y(ST_StartPoint(geom)),
 <xref linkend="TopoGeo_AddPoint"/>,
 <xref linkend="TopoGeo_AddPolygon"/>,
 <xref linkend="TopoGeo_LoadGeometry"/>,
+<xref linkend="Topology_ConcurrentEditing"/>,
 <xref linkend="AddEdge"/>,
 <xref linkend="CreateTopology"/>
 				</para>
@@ -2745,6 +2841,7 @@ up to caller, see <xref linkend="Topology_StatsManagement"/>.
 			<refsection>
 				<title>See Also</title>
 				<para>
+<xref linkend="Topology_ConcurrentEditing"/>,
 <xref linkend="TopoGeo_AddPoint"/>,
 <xref linkend="TopoGeo_AddLineString"/>,
 <xref linkend="TopoGeo_LoadGeometry"/>,
@@ -2831,6 +2928,7 @@ COMMIT;</programlisting>
 			<refsection>
 				<title>See Also</title>
 				<para>
+<xref linkend="Topology_ConcurrentEditing"/>,
 <xref linkend="TopoGeo_AddPoint"/>,
 <xref linkend="TopoGeo_AddLineString"/>,
 <xref linkend="TopoGeo_AddPolygon"/>,
@@ -3471,7 +3569,7 @@ $$;
 SELECT signed_id, edges AS input_edges, nodes AS input_nodes,
        edge AS merged_edge, node AS remaining_node
 FROM pg_temp.merge_ring(-1);</programlisting>
-<screen xml:id="visual-edge-merge-ring" role="psql-expanded">-[ RECORD 1 ]--+----------------------------------------------
+<screen xml:id="visual-edge-merge-ring" role="psql-expanded geometry-as-text">-[ RECORD 1 ]--+----------------------------------------------
 signed_id      | -1
 input_edges    | MULTILINESTRING((0 0,6 0),(6 0,4 3),(4 3,0 0))
 input_nodes    | MULTIPOINT((0 0),(6 0),(4 3))
@@ -5069,7 +5167,7 @@ ROLLBACK;]]></programlisting>
 <programlisting language="sql"><![CDATA[SELECT
   'MULTIPOLYGON(((1 0,0 0,0 1,1 1,1 0)),((1 0,1 1,2 1,2 0,1 0)))'::geometry AS input_faces,
   'POLYGON((1 0,0 0,0 1,1 1,2 1,2 0,1 0))'::geometry AS merged_face;]]></programlisting>
-<screen xml:id="removeedges-example" role="visual-primary visual-separate-output text-primary">MULTIPOLYGON(((1 0,0 0,0 1,1 1,1 0)),((1 0,1 1,2 1,2 0,1 0))) | POLYGON((1 0,0 0,0 1,1 1,2 1,2 0,1 0))</screen>
+<screen xml:id="removeedges-example" role="visual-primary visual-separate-output text-primary geometry-as-text">MULTIPOLYGON(((1 0,0 0,0 1,1 1,1 0)),((1 0,1 1,2 1,2 0,1 0))) | POLYGON((1 0,0 0,0 1,1 1,2 1,2 0,1 0))</screen>
       </refsection>
 
       <refsection>
@@ -5387,7 +5485,7 @@ ERROR: Geometry cannot be represented using only existing topology primitives
   'LINESTRING(0 0,10 0)'::geometry AS street,
   'POINT(0 0)'::geometry AS endpoint,
   'POINT(5 0)'::geometry AS split_point;</programlisting>
-                <screen xml:id="totopogeom-existing-example" role="visual-primary visual-output-only text-primary">LINESTRING(0 0,10 0) | POINT(0 0) | POINT(5 0)</screen>
+                <screen xml:id="totopogeom-existing-example" role="visual-primary visual-output-only text-primary geometry-as-text">LINESTRING(0 0,10 0) | POINT(0 0) | POINT(5 0)</screen>
 
 				<para>This is a full self-contained workflow</para>
 				<para>Create the topology without allowing any tolerance.</para>
@@ -5434,6 +5532,7 @@ SELECT ST_GetFaceGeometry('topo_boston_test', f.face_id)
 			<refsection>
 				<title>See Also</title>
         <para>
+<xref linkend="Topology_ConcurrentEditing"/>,
 <xref linkend="CreateTopology"/>,
 <xref linkend="AddTopoGeometryColumn"/>,
 <xref linkend="CreateTopoGeom"/>,
@@ -6019,7 +6118,7 @@ Refer to <xref linkend="toTopoGeom"/>.
        topology.PointOnSurface(feature) AS interior_point
 FROM features.land_parcels
 WHERE feature_name = 'P5';</programlisting>
-<screen xml:id="TP_PointOnSurface_parcel" role="visual-primary visual-overlay psql-expanded">-[ RECORD 1 ]--+--------------------------------------------------------
+<screen xml:id="TP_PointOnSurface_parcel" role="visual-primary visual-overlay psql-expanded geometry-as-text">-[ RECORD 1 ]--+--------------------------------------------------------
 input_parcel   | SRID=4326;POLYGON((8 30,3 30,3 38,16 38,16 30,8 30),(4 31,7 31,7 34,4 34,4 31))
 interior_point | SRID=4326;POINT(12 31)</screen>
 				<para>Find nodes within five coordinate units of each parcel's

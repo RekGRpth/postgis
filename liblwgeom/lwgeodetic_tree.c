@@ -87,14 +87,16 @@ circ_node_leaf_new(const POINTARRAY *pa, int i)
 	if (FP_EQUALS(diameter, 0.0))
 		return NULL;
 
+	/* Convert ends to X/Y/Z, check antipodal before allocating, sum, and normalize for mid-point */
+	geog2cart(&g1, &q1);
+	geog2cart(&g2, &q2);
+	if (edge_error_if_antipodal(&q1, &q2))
+		return NULL;
+
 	/* Allocate */
 	node = lwalloc(sizeof(CIRC_NODE));
 	node->p1 = p1;
 	node->p2 = p2;
-
-	/* Convert ends to X/Y/Z, sum, and normalize to get mid-point */
-	geog2cart(&g1, &q1);
-	geog2cart(&g2, &q2);
 	vector_sum(&q1, &q2, &c);
 	normalize(&c);
 	cart2geog(&c, &gc);
@@ -508,6 +510,7 @@ circ_tree_get_point_outside(const CIRC_NODE *node, POINT2D *pt)
 /**
  * Walk the tree and count intersections between the stab line and the edges.
  * odd => containment, even => no containment.
+ * A point on the boundary returns 1 and sets *on_boundary (when non-NULL).
  * KNOWN PROBLEM: Grazings (think of a sharp point, just touching the
  *   stabline) will be counted for one, which will throw off the count.
  */
@@ -523,6 +526,11 @@ circ_tree_contains_point(const CIRC_NODE *node,
 	POINT3D S1, S2, E1, E2;
 	double d;
 	uint32_t i, c;
+	int local_on_boundary = LW_FALSE;
+	int *ob = on_boundary ? on_boundary : &local_on_boundary;
+
+	if (level == 0)
+		*ob = LW_FALSE;
 
 	/* Construct a stabline edge from our "inside" to our known outside point */
 	geographic_point_init(pt->x, pt->y, &(stab_edge.start));
@@ -568,6 +576,16 @@ circ_tree_contains_point(const CIRC_NODE *node,
 			if (inter & PIR_INTERSECTS)
 			{
 				LWDEBUGF(3, "%*s ::got stab line edge_intersection with this edge!", level, "");
+				/*
+				 * pt_outside is strictly outside the shape, so A-touch (or a
+				 * colinear hit containing pt) implies pt lies on this edge.
+				 */
+				if ((inter & (PIR_A_TOUCH_LEFT | PIR_A_TOUCH_RIGHT)) ||
+				    ((inter & PIR_COLINEAR) && edge_contains_point(&edge, &(stab_edge.start))))
+				{
+					*ob = LW_TRUE;
+					return 1;
+				}
 				/* To avoid double counting crossings-at-a-vertex, */
 				/* always ignore crossings at "lower" ends of edges*/
 				GEOGRAPHIC_POINT e1, e2;
@@ -615,7 +633,9 @@ circ_tree_contains_point(const CIRC_NODE *node,
 			for (i = 0; i < node->num_nodes; i++)
 			{
 				LWDEBUGF(3, "%*s calling circ_tree_contains_point on child %d!", level, "", i);
-				c += circ_tree_contains_point(node->nodes[i], pt, pt_outside, level + 1, on_boundary);
+				c += circ_tree_contains_point(node->nodes[i], pt, pt_outside, level + 1, ob);
+				if (*ob)
+					return 1;
 			}
 			return c % 2;
 		}
@@ -704,12 +724,10 @@ circ_internal_nodes_sort(CIRC_NODE **nodes, uint32_t num_nodes, const CIRC_NODE 
 static int
 circ_node_may_contain_point(const CIRC_NODE *node, const POINT2D *pt)
 {
-	GEOGRAPHIC_POINT gp;
 	POINT3D p;
 	if (!node->gbox)
 		return LW_TRUE;
-	geographic_point_init(pt->x, pt->y, &gp);
-	geog2cart(&gp, &p);
+	ll2cart(pt, &p);
 	return gbox_contains_point3d(node->gbox, &p);
 }
 

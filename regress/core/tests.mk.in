@@ -54,6 +54,7 @@ TESTS += \
 	$(top_srcdir)/regress/core/ctors \
 	$(top_srcdir)/regress/core/curvetoline \
 	$(top_srcdir)/regress/core/delaunaytriangles \
+	$(top_srcdir)/regress/core/drape \
 	$(top_srcdir)/regress/core/dump \
 	$(top_srcdir)/regress/core/dumppoints \
 	$(top_srcdir)/regress/core/dumpsegments \
@@ -196,6 +197,11 @@ endif
 ifeq ($(shell expr "$(POSTGIS_GEOS_VERSION)" ">=" 31300),1)
 	TESTS += \
 		$(top_srcdir)/regress/core/cluster_geos313
+endif
+
+ifeq ($(shell expr "$(POSTGIS_GEOS_VERSION)" ">=" 31400),1)
+	TESTS += \
+		$(top_srcdir)/regress/core/geos314
 endif
 
 ifeq ($(shell expr "$(POSTGIS_GEOS_VERSION)" ">=" 31500),1)

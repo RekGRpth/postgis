@@ -65,14 +65,21 @@ endif
 
 all: postgis_revision.h
 
-clean: docs-clean clean-local
+clean: clean-local
 
 clean-local:
 
 # TODO: drop 'test' target..
 test: check
 
-check: check-unit docs-check check-lint check-spell
+check: check-unit
+
+ifeq ($(filter doc,$(SUBDIRS)),)
+clean: docs-clean
+check: docs-check
+endif
+
+check: check-lint check-spell
 
 ifeq (@SUPPORT_POSTGRESQL@,yes)
 check: check-regress
@@ -89,9 +96,13 @@ check-lint: check-no-trailing-blanks check-news check-tests-enabled check-lang-e
 staged-install: all
 	$(MAKE) -C regress staged-install
 
-.PHONY: visual-examples
+.PHONY: visual-examples doc-visual-examples
 visual-examples: staged-install
 	$(MAKE) -C regress visual-examples-run
+
+# The documentation target already owns the build of the manual XML.
+doc-visual-examples: SUBDIRS := $(filter-out doc,$(SUBDIRS))
+doc-visual-examples: visual-examples
 
 check-news:
 	@if test ! -e "$(top_srcdir)/.git"; then \

@@ -69,6 +69,9 @@ Datum RASTER_nearestValue(PG_FUNCTION_ARGS);
 /* Get the neighborhood around a pixel */
 Datum RASTER_neighborhood(PG_FUNCTION_ARGS);
 
+/* Drape geometry Z or M values from a raster band */
+Datum RASTER_drape(PG_FUNCTION_ARGS);
+
 /**
  * Return value of a single pixel.
  * Pixel location is specified by 1-based index of Nth band of raster and
@@ -490,6 +493,281 @@ RASTER_getGeometryValues(PG_FUNCTION_ARGS)
 		PG_RETURN_NULL();
 	}
 	PG_RETURN_POINTER(gserialized_from_lwgeom(lwgeom_out, NULL));
+}
+
+/*
+ * Raster draping transforms endpoints via inverse geotransform igt, inserts
+ * vertices where the segment crosses resampling breakpoints (pixel centers for
+ * bilinear, cell edges for nearest variants) or raster borders, and samples Z
+ * or M with rt_band_get_pixel_resample().
+ */
+typedef struct {
+	rt_raster raster;
+	rt_band band;
+	rt_resample_type resample;
+	bool drape_m;
+	uint16_t width;
+	uint16_t height;
+	double igt[6];
+} DrapeRasterCtx;
+
+/* Mirrors private rt_band_snap_pixel_coordinate() in rt_core so bounds checks stay in sync. */
+static double
+drape_snap_pixel_coord(double coord)
+{
+	double nearest = round(coord);
+	double tol = DBL_EPSILON * fmax(fabs(coord), 1.0) * 16.0;
+	return fabs(coord - nearest) <= tol ? nearest : coord;
+}
+
+static bool
+drape_raster_point(const DrapeRasterCtx *ctx, double xw, double yw, double *z)
+{
+	double xr, yr, val;
+	bool nodata = false;
+
+	if (!rt_raster_geopoint_to_rasterpoint(ctx->raster, xw, yw, &xr, &yr, (double *)ctx->igt))
+		return false;
+
+	if (ctx->resample == RT_BILINEAR)
+	{
+		if (xr < 0.0 || xr >= ctx->width || yr < 0.0 || yr >= ctx->height ||
+		    (int)floor(xr) < 0 || (int)floor(xr) >= ctx->width ||
+		    (int)floor(yr) < 0 || (int)floor(yr) >= ctx->height)
+			return false;
+	}
+	else
+	{
+		double sx = drape_snap_pixel_coord(xr);
+		double sy = drape_snap_pixel_coord(yr);
+		int px, py;
+
+		if (sx < 0.0 || sx > ctx->width || sy < 0.0 || sy > ctx->height)
+			return false;
+		px = (ctx->resample == RT_NEAREST_UL || ctx->resample == RT_NEAREST_LL)
+			 ? (int)ceil(sx) - 1
+			 : (int)floor(sx);
+		py = (ctx->resample == RT_NEAREST_UL || ctx->resample == RT_NEAREST_UR)
+			 ? (int)ceil(sy) - 1
+			 : (int)floor(sy);
+		if (px < 0 || px >= ctx->width || py < 0 || py >= ctx->height)
+			return false;
+	}
+
+	if (!rt_band_get_pixel_resample(ctx->band, xr, yr, ctx->resample, &val, &nodata) || nodata)
+		return false;
+
+	*z = val;
+	return true;
+}
+
+static void
+drape_push_grid_splits(double c0,
+		       double c1,
+		       int max_cells,
+		       bool half_centers,
+		       bool rev,
+		       double **ts,
+		       size_t *n,
+		       size_t *cap)
+{
+	double dc = c1 - c0;
+	double lo = fmin(c0, c1), hi = fmax(c0, c1);
+	double off = half_centers ? 0.5 : 0.0;
+	int i_start, i_end;
+
+	if (dc == 0.0 || hi <= 0.0 || lo >= max_cells)
+		return;
+
+	i_start = (int)ceil(fmax(0.0, lo) - off);
+	i_end = (int)floor(fmin((double)max_cells, hi) - off);
+	if (i_start < 0)
+		i_start = 0;
+	if (i_end > max_cells)
+		i_end = max_cells;
+
+	for (int i = i_start; i <= i_end; i++)
+	{
+		double c, t;
+		CHECK_FOR_INTERRUPTS();
+		c = i + off;
+		t = (c - c0) / dc;
+		if (t <= 1e-12 || t >= 1.0 - 1e-12)
+			continue;
+		if (*n == *cap)
+		{
+			*cap *= 2;
+			*ts = repalloc(*ts, mul_size(sizeof(**ts), *cap));
+		}
+		(*ts)[(*n)++] = rev ? 1.0 - t : t;
+	}
+
+	/* Raster borders 0 and max_cells bound bilinear shifts to pixel centers. */
+	if (half_centers && max_cells > 0)
+	{
+		int borders[2] = {0, max_cells};
+		for (int k = 0; k < 2; k++)
+		{
+			double t = ((double)borders[k] - c0) / dc;
+			if (t <= 1e-12 || t >= 1.0 - 1e-12)
+				continue;
+			if (*n == *cap)
+			{
+				*cap *= 2;
+				*ts = repalloc(*ts, mul_size(sizeof(**ts), *cap));
+			}
+			(*ts)[(*n)++] = rev ? 1.0 - t : t;
+		}
+	}
+}
+
+static int
+drape_cmp_double(const void *a, const void *b)
+{
+	double da = *(const double *)a, db = *(const double *)b;
+	return (da > db) - (da < db);
+}
+
+static void
+drape_raster_point_cb(POINT4D *pt, void *arg)
+{
+	const DrapeRasterCtx *ctx = arg;
+	drape_raster_point(ctx, pt->x, pt->y, ctx->drape_m ? &pt->m : &pt->z);
+}
+
+static void
+drape_raster_segment_cb(const POINT4D *a, const POINT4D *b, POINTARRAY *out, void *arg)
+{
+	const DrapeRasterCtx *ctx = arg;
+	bool rev = a->x > b->x || (a->x == b->x && a->y > b->y);
+	const POINT4D *s0 = rev ? b : a;
+	const POINT4D *s1 = rev ? a : b;
+	double x0, y0, x1, y1;
+	size_t n = 0, cap = 16, m = 0;
+	double *ts;
+
+	if ((a->x == b->x && a->y == b->y) || ctx->width == 0 || ctx->height == 0)
+		return;
+
+	if (!rt_raster_geopoint_to_rasterpoint(ctx->raster, s0->x, s0->y, &x0, &y0, (double *)ctx->igt) ||
+	    !rt_raster_geopoint_to_rasterpoint(ctx->raster, s1->x, s1->y, &x1, &y1, (double *)ctx->igt))
+		elog(ERROR, "RASTER_drape: Could not convert world coordinate to raster coordinate");
+
+	ts = palloc(sizeof(*ts) * cap);
+	/* Collect canonical fractions t in (0, 1) along s0 -> s1 (pass rev=false). */
+	drape_push_grid_splits(x0, x1, ctx->width, ctx->resample == RT_BILINEAR, false, &ts, &n, &cap);
+	drape_push_grid_splits(y0, y1, ctx->height, ctx->resample == RT_BILINEAR, false, &ts, &n, &cap);
+
+	if (n > 0)
+	{
+		POINT4D *pts = palloc(sizeof(*pts) * n);
+		bool *cov = palloc(sizeof(*cov) * n);
+		double tmp_z;
+		bool cov_s0 = drape_raster_point(ctx, s0->x, s0->y, &tmp_z);
+		bool cov_s1 = drape_raster_point(ctx, s1->x, s1->y, &tmp_z);
+		double prev_t = -1.0;
+		POINT4D prev;
+
+		qsort(ts, n, sizeof(*ts), drape_cmp_double);
+		for (size_t i = 0; i < n; i++)
+		{
+			if (prev_t >= 0.0 && ts[i] - prev_t <= 1e-12)
+				continue;
+			prev_t = ts[i];
+			interpolate_point4d(s0, s1, &pts[m], ts[i]);
+			cov[m] = drape_raster_point(ctx, pts[m].x, pts[m].y, ctx->drape_m ? &pts[m].m : &pts[m].z);
+			m++;
+		}
+
+		prev = *a;
+		for (size_t k = 0; k < m; k++)
+		{
+			size_t i = rev ? (m - 1 - k) : k;
+			bool prev_c = (i > 0) ? cov[i - 1] : cov_s0;
+			bool next_c = (i + 1 < m) ? cov[i + 1] : cov_s1;
+			if (!cov[i] && !prev_c && !next_c)
+				continue;
+			if ((pts[i].x == prev.x && pts[i].y == prev.y) || (pts[i].x == b->x && pts[i].y == b->y))
+				continue;
+			ptarray_append_point(out, &pts[i], LW_TRUE);
+			prev = pts[i];
+		}
+		pfree(cov);
+		pfree(pts);
+	}
+	pfree(ts);
+}
+
+/*
+ * ST_Drape(
+ *   geom geometry,
+ *   rast raster,
+ *   bandnumber integer DEFAULT 1,
+ *   resample text DEFAULT 'bilinear',
+ *   dimension text DEFAULT 'z'
+ * ) RETURNS geometry
+ */
+PG_FUNCTION_INFO_V1(RASTER_drape);
+Datum
+RASTER_drape(PG_FUNCTION_ARGS)
+{
+	GSERIALIZED *gser = (GSERIALIZED *)PG_DETOAST_DATUM(PG_GETARG_DATUM(0));
+	rt_pgraster *pgraster = (rt_pgraster *)PG_DETOAST_DATUM(PG_GETARG_DATUM(1));
+	int32_t bandnum = PG_GETARG_INT32(2);
+	text *resample_text = PG_GETARG_TEXT_P(3);
+	text *dim_text = PG_GETARG_TEXT_P(4);
+	char *dim_str;
+	DrapeRasterCtx ctx = {0};
+	uint16_t num_bands;
+	LWGEOM *lwgeom_in, *lwgeom_out;
+	GSERIALIZED *result;
+
+	dim_str = text_to_cstring(dim_text);
+	if (pg_strcasecmp(dim_str, "z") == 0)
+		ctx.drape_m = false;
+	else if (pg_strcasecmp(dim_str, "m") == 0)
+		ctx.drape_m = true;
+	else
+		elog(ERROR, "RASTER_drape: Invalid dimension '%s' (must be 'z' or 'm')", dim_str);
+	pfree(dim_str);
+
+	ctx.raster = rt_raster_deserialize(pgraster, FALSE);
+	if (!ctx.raster)
+		elog(ERROR, "RASTER_drape: Could not deserialize raster");
+
+	if (gserialized_get_srid(gser) != clamp_srid(rt_raster_get_srid(ctx.raster)))
+		elog(ERROR, "Raster and geometry do not have the same SRID");
+
+	ctx.resample = resample_text_to_type(resample_text);
+	num_bands = rt_raster_get_num_bands(ctx.raster);
+	if (bandnum < 1 || bandnum > num_bands)
+		elog(ERROR, "RASTER_drape: Invalid band index %d (must be between 1 and %u)", bandnum, num_bands);
+
+	ctx.band = rt_raster_get_band(ctx.raster, bandnum - 1);
+	if (!ctx.band)
+		elog(ERROR, "RASTER_drape: Could not find raster band of index %d", bandnum);
+
+	ctx.width = rt_raster_get_width(ctx.raster);
+	ctx.height = rt_raster_get_height(ctx.raster);
+	if (ctx.width > 0 && ctx.height > 0 && !rt_raster_get_inverse_geotransform_matrix(ctx.raster, NULL, ctx.igt))
+		elog(ERROR, "RASTER_drape: Could not compute inverse geotransform matrix");
+
+	lwgeom_in = lwgeom_from_gserialized(gser);
+	lwgeom_out = lwgeom_drape(lwgeom_in, !ctx.drape_m, ctx.drape_m, drape_raster_point_cb, drape_raster_segment_cb, &ctx);
+	lwgeom_free(lwgeom_in);
+	rt_raster_destroy_with_bands(ctx.raster);
+	PG_FREE_IF_COPY(gser, 0);
+	PG_FREE_IF_COPY(pgraster, 1);
+	PG_FREE_IF_COPY(resample_text, 3);
+	PG_FREE_IF_COPY(dim_text, 4);
+	if (!lwgeom_out)
+	{
+		CHECK_FOR_INTERRUPTS();
+		elog(ERROR, "RASTER_drape: Failed to drape geometry");
+	}
+	result = geometry_serialize(lwgeom_out);
+	lwgeom_free(lwgeom_out);
+	PG_RETURN_POINTER(result);
 }
 
 /* The buffers and the raster belong to PostgreSQL memory contexts. */
@@ -3234,18 +3512,75 @@ kde_above_pi_multiple(Datum numerator, Datum factor, Datum pi_low, Datum pi_high
 		kde_refine_pi_comparison(numerator, factor));
 }
 
+typedef struct {
+	double x, y, weight;
+	uint16_t xmin, xmax, ymin, ymax;
+} kde_obs;
+
+static inline bool
+kde_needs_recheck(double value)
+{ return value < 0 || value > KDE_PEAK_DENSITY; }
+
+static int
+kde_obs_cmp_ymin(const void *a, const void *b)
+{
+	const kde_obs *oa = a, *ob = b;
+	return (oa->ymin > ob->ymin) - (oa->ymin < ob->ymin);
+}
+
+static int
+kde_obs_ptr_cmp_xmin(const void *a, const void *b)
+{
+	const kde_obs *const *oa = a, *const *ob = b;
+	return ((*oa)->xmin > (*ob)->xmin) - ((*oa)->xmin < (*ob)->xmin);
+}
+
+static void
+kde_point_bounds(const POINT4D *point,
+		 const double *gt,
+		 int grid_exponent,
+		 const double *inverse,
+		 double rx,
+		 double ry,
+		 double grid_error_x,
+		 double grid_error_y,
+		 bool have_inverse,
+		 int width,
+		 int height,
+		 int *xmin,
+		 int *xmax,
+		 int *ymin,
+		 int *ymax)
+{
+	*xmin = 0;
+	*xmax = width;
+	*ymin = 0;
+	*ymax = height;
+	if (have_inverse)
+	{
+		double px = scalbn(point->x - gt[0], -grid_exponent);
+		double py = scalbn(point->y - gt[3], -grid_exponent);
+		kde_bounds(inverse[1] * px, inverse[2] * py, rx, grid_error_x, width, xmin, xmax);
+		kde_bounds(inverse[4] * px, inverse[5] * py, ry, grid_error_y, height, ymin, ymax);
+	}
+}
+
 /* At either end of float8, sum the exact dyadic numerators before
  * applying the common bandwidth and pi. */
 static double
-kde_recheck_density(ArrayType *points, int srid, const double *gt, int x, int y, double radius, bool underflow)
+kde_recheck_density(const kde_obs *const *obs,
+		    uint32_t nobs,
+		    const double *gt,
+		    int x,
+		    int y,
+		    double radius,
+		    bool underflow)
 {
 	MemoryContext work =
 	    AllocSetContextCreate(CurrentMemoryContext, "Kernel density exact sum", ALLOCSET_SMALL_SIZES);
 	MemoryContext previous = MemoryContextSwitchTo(work);
 	MemoryContext scratch = AllocSetContextCreate(work, "Kernel density observation", ALLOCSET_SMALL_SIZES);
-	ArrayIterator iterator = array_create_iterator(points, 0, NULL);
-	POINT4D point;
-	double weight, result;
+	double result;
 	Datum h = kde_numeric_double(radius);
 	Datum h2 = DirectFunctionCall2(numeric_mul, h, h);
 	Datum h4 = DirectFunctionCall2(numeric_mul, h2, h2);
@@ -3265,17 +3600,21 @@ kde_recheck_density(ArrayType *points, int srid, const double *gt, int x, int y,
 	Datum zero = DirectFunctionCall1(int8_numeric, Int64GetDatum(0));
 	Datum sum = DirectFunctionCall1(int8_numeric, Int64GetDatum(0));
 
-	while (true)
+	for (uint32_t i = 0; i < nobs; i++)
 	{
+		POINT4D point = {0};
 		Datum remainder;
+		if ((i & 255U) == 0)
+			CHECK_FOR_INTERRUPTS();
+		point.x = obs[i]->x;
+		point.y = obs[i]->y;
 		MemoryContextSwitchTo(scratch);
-		if (!kde_next_observation(iterator, srid, &point, &weight))
-			break;
 		remainder = kde_numeric_remainder(gt, &point, x, y, h2);
 		if (DatumGetInt32(DirectFunctionCall2(numeric_cmp, remainder, zero)) > 0)
 		{
 			Datum squared = DirectFunctionCall2(numeric_mul, remainder, remainder);
-			Datum contribution = DirectFunctionCall2(numeric_mul, squared, kde_numeric_double(weight));
+			Datum contribution =
+			    DirectFunctionCall2(numeric_mul, squared, kde_numeric_double(obs[i]->weight));
 			Datum previous_sum = sum;
 			MemoryContextSwitchTo(work);
 			sum = DirectFunctionCall2(numeric_add, sum, contribution);
@@ -3284,7 +3623,6 @@ kde_recheck_density(ArrayType *points, int srid, const double *gt, int x, int y,
 		MemoryContextReset(scratch);
 	}
 	MemoryContextSwitchTo(work);
-	array_free_iterator(iterator);
 	sum = DirectFunctionCall2(numeric_mul, sum, DirectFunctionCall1(int8_numeric, Int64GetDatum(3)));
 	if (underflow)
 	{
@@ -3315,6 +3653,153 @@ kde_recheck_density(ArrayType *points, int srid, const double *gt, int x, int y,
 	MemoryContextSwitchTo(previous);
 	MemoryContextDelete(work);
 	return result;
+}
+
+/* Sweep active observations by row and column so each flagged cell only
+ * checks points whose bounding boxes actually cover it, keeping memory flat. */
+static void
+kde_recheck_pixels(ArrayType *points,
+		   int srid,
+		   const double *gt,
+		   int grid_exponent,
+		   const double *inverse,
+		   double rx,
+		   double ry,
+		   double grid_error_x,
+		   double grid_error_y,
+		   bool have_inverse,
+		   int width,
+		   int height,
+		   double radius,
+		   double midpoint,
+		   double tolerance,
+		   double *pixels)
+{
+	int first_row = height, last_row = -1;
+	uint32_t cap = 64, nobs = 0, nyactive = 0, next_obs = 0;
+	kde_obs *obs;
+	const kde_obs **y_active, **x_active;
+	ArrayIterator iterator;
+	POINT4D point;
+	double weight;
+	bool y_dirty = false;
+
+	for (int y = 0; y < height; y++)
+	{
+		double *row = pixels + (size_t)y * width;
+		CHECK_FOR_INTERRUPTS();
+		for (int x = 0; x < width; x++)
+		{
+			if (row[x] < 0)
+			{
+				double scaled = -row[x];
+				if (fabs(scaled - midpoint) > tolerance)
+				{
+					row[x] = scalbn(scaled, -KDE_SMALL_SHIFT);
+					continue;
+				}
+			}
+			else if (!(row[x] > KDE_PEAK_DENSITY))
+				continue;
+			if (y < first_row)
+				first_row = y;
+			last_row = y;
+		}
+	}
+	if (last_row < first_row)
+		return;
+
+	obs = palloc(sizeof(*obs) * cap);
+	iterator = array_create_iterator(points, 0, NULL);
+	while (kde_next_observation(iterator, srid, &point, &weight))
+	{
+		int xmin, xmax, ymin, ymax;
+		kde_point_bounds(&point,
+				 gt,
+				 grid_exponent,
+				 inverse,
+				 rx,
+				 ry,
+				 grid_error_x,
+				 grid_error_y,
+				 have_inverse,
+				 width,
+				 height,
+				 &xmin,
+				 &xmax,
+				 &ymin,
+				 &ymax);
+		if (xmin >= xmax || ymin >= ymax || ymax <= first_row || ymin > last_row)
+			continue;
+		if (nobs == cap)
+		{
+			uint32_t max_cap = MaxAllocSize / sizeof(*obs);
+			if (cap >= max_cap)
+				elog(ERROR, "ST_KernelDensity: too many observations");
+			cap = cap <= max_cap / 2U ? cap * 2U : max_cap;
+			obs = repalloc(obs, sizeof(*obs) * cap);
+		}
+		obs[nobs++] =
+		    (kde_obs){point.x, point.y, weight, (uint16_t)xmin, (uint16_t)xmax, (uint16_t)ymin, (uint16_t)ymax};
+	}
+	array_free_iterator(iterator);
+	if (nobs > 1U)
+		qsort(obs, nobs, sizeof(*obs), kde_obs_cmp_ymin);
+
+	y_active = nobs ? palloc(sizeof(*y_active) * nobs) : NULL;
+	x_active = nobs ? palloc(sizeof(*x_active) * nobs) : NULL;
+	for (int y = first_row; y <= last_row; y++)
+	{
+		double *row = pixels + (size_t)y * width;
+		uint32_t keep = 0, nxactive = 0, next_y = 0;
+		bool has_flagged = false;
+
+		CHECK_FOR_INTERRUPTS();
+		for (uint32_t i = 0; i < nyactive; i++)
+			if (y_active[i]->ymax > y)
+				y_active[keep++] = y_active[i];
+		nyactive = keep;
+		while (next_obs < nobs && obs[next_obs].ymin <= y)
+		{
+			if (obs[next_obs].ymax > y)
+			{
+				y_active[nyactive++] = &obs[next_obs];
+				y_dirty = true;
+			}
+			next_obs++;
+		}
+		for (int x = 0; x < width && !has_flagged; x++)
+			has_flagged = kde_needs_recheck(row[x]);
+		if (!has_flagged)
+			continue;
+		if (y_dirty && nyactive > 1U)
+		{
+			qsort(y_active, nyactive, sizeof(*y_active), kde_obs_ptr_cmp_xmin);
+			y_dirty = false;
+		}
+		for (int x = 0; x < width; x++)
+		{
+			uint32_t xkeep = 0;
+			if (!kde_needs_recheck(row[x]))
+				continue;
+			for (uint32_t i = 0; i < nxactive; i++)
+				if (x_active[i]->xmax > x)
+					x_active[xkeep++] = x_active[i];
+			nxactive = xkeep;
+			while (next_y < nyactive && y_active[next_y]->xmin <= x)
+			{
+				if (y_active[next_y]->xmax > x)
+					x_active[nxactive++] = y_active[next_y];
+				next_y++;
+			}
+			row[x] = kde_recheck_density(x_active, nxactive, gt, x, y, radius, row[x] < 0);
+		}
+	}
+	if (x_active)
+		pfree(x_active);
+	if (y_active)
+		pfree(y_active);
+	pfree(obs);
 }
 
 static inline void
@@ -3449,13 +3934,21 @@ RASTER_kernelDensity(PG_FUNCTION_ARGS)
 		int xmin = 0, xmax = width, ymin = 0, ymax = height, pivot;
 		int scale_exponent = 0;
 
-		if (have_inverse)
-		{
-			double px = scalbn(point.x - gt[0], -grid_exponent);
-			double py = scalbn(point.y - gt[3], -grid_exponent);
-			kde_bounds(inverse[1] * px, inverse[2] * py, rx, grid_error_x, width, &xmin, &xmax);
-			kde_bounds(inverse[4] * px, inverse[5] * py, ry, grid_error_y, height, &ymin, &ymax);
-		}
+		kde_point_bounds(&point,
+				 gt,
+				 grid_exponent,
+				 inverse,
+				 rx,
+				 ry,
+				 grid_error_x,
+				 grid_error_y,
+				 have_inverse,
+				 width,
+				 height,
+				 &xmin,
+				 &xmax,
+				 &ymin,
+				 &ymax);
 		if (xmin >= xmax || ymin >= ymax)
 			continue;
 
@@ -3638,23 +4131,22 @@ RASTER_kernelDensity(PG_FUNCTION_ARGS)
 		 * roundoff units for the taper and its square. Add one
 		 * binary64 epsilon per observation for the scaled sum. */
 		double tolerance = midpoint * (0x1p-38 + observations * DBL_EPSILON);
-		for (int y = 0; y < height; y++)
-		{
-			double *row = pixels + (size_t)y * width;
-			CHECK_FOR_INTERRUPTS();
-			for (int x = 0; x < width; x++)
-			{
-				if (row[x] < 0)
-				{
-					double scaled = -row[x];
-					row[x] = fabs(scaled - midpoint) <= tolerance
-						     ? kde_recheck_density(points, srid, gt, x, y, radius, true)
-						     : scalbn(scaled, -KDE_SMALL_SHIFT);
-				}
-				else if (row[x] > KDE_PEAK_DENSITY)
-					row[x] = kde_recheck_density(points, srid, gt, x, y, radius, false);
-			}
-		}
+		kde_recheck_pixels(points,
+				   srid,
+				   gt,
+				   grid_exponent,
+				   inverse,
+				   rx,
+				   ry,
+				   grid_error_x,
+				   grid_error_y,
+				   have_inverse,
+				   width,
+				   height,
+				   radius,
+				   midpoint,
+				   tolerance,
+				   pixels);
 	}
 	if (columns)
 		pfree(columns);

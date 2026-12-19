@@ -423,7 +423,7 @@ void
 cart2geog(const POINT3D *p, GEOGRAPHIC_POINT *g)
 {
 	g->lon = atan2(p->y, p->x);
-	g->lat = asin(p->z);
+	g->lat = atan2(p->z, hypot(p->x, p->y));
 }
 
 /**
@@ -434,10 +434,33 @@ ll2cart(const POINT2D *g, POINT3D *p)
 {
 	double x_rad = M_PI * g->x / 180.0;
 	double y_rad = M_PI * g->y / 180.0;
-	double cos_y_rad = cos(y_rad);
-	p->x = cos_y_rad * cos(x_rad);
-	p->y = cos_y_rad * sin(x_rad);
-	p->z = sin(y_rad);
+	double cos_x, sin_x, cos_y, sin_y;
+
+	if (fabs(g->x) == 180.0)
+	{
+		sin_x = 0.0;
+		cos_x = -1.0;
+	}
+	else
+	{
+		sin_x = sin(x_rad);
+		cos_x = cos(x_rad);
+	}
+
+	if (fabs(g->y) == 90.0)
+	{
+		sin_y = copysign(1.0, g->y);
+		cos_y = 0.0;
+	}
+	else
+	{
+		sin_y = sin(y_rad);
+		cos_y = cos(y_rad);
+	}
+
+	p->x = cos_y * cos_x;
+	p->y = cos_y * sin_x;
+	p->z = sin_y;
 }
 
 /**
@@ -829,117 +852,6 @@ edge_point_in_cone(const GEOGRAPHIC_EDGE *e, const GEOGRAPHIC_POINT *p)
 }
 
 /**
- * True if the longitude of p is within the range of the longitude of the ends of e
- */
-int
-edge_contains_coplanar_point(const GEOGRAPHIC_EDGE *e, const GEOGRAPHIC_POINT *p)
-{
-	GEOGRAPHIC_EDGE g;
-	GEOGRAPHIC_POINT q;
-	double slon = fabs((e->start).lon) + fabs((e->end).lon);
-	double dlon = fabs(fabs((e->start).lon) - fabs((e->end).lon));
-	double slat = (e->start).lat + (e->end).lat;
-
-	LWDEBUGF(4, "e.start == GPOINT(%.6g %.6g) ", (e->start).lat, (e->start).lon);
-	LWDEBUGF(4, "e.end == GPOINT(%.6g %.6g) ", (e->end).lat, (e->end).lon);
-	LWDEBUGF(4, "p == GPOINT(%.6g %.6g) ", p->lat, p->lon);
-
-	/* Copy values into working registers */
-	g = *e;
-	q = *p;
-
-	/* Vertical plane, we need to do this calculation in latitude */
-	if (FP_EQUALS(g.start.lon, g.end.lon))
-	{
-		LWDEBUG(4, "vertical plane, we need to do this calculation in latitude");
-		/* Supposed to be co-planar... */
-		if (!FP_EQUALS(q.lon, g.start.lon))
-			return LW_FALSE;
-
-		if ((g.start.lat <= q.lat && q.lat <= g.end.lat) || (g.end.lat <= q.lat && q.lat <= g.start.lat))
-		{
-			return LW_TRUE;
-		}
-		else
-		{
-			return LW_FALSE;
-		}
-	}
-
-	/* Over the pole, we need normalize latitude and do this calculation in latitude */
-	if (FP_EQUALS(slon, M_PI) && (SIGNUM(g.start.lon) != SIGNUM(g.end.lon) || FP_EQUALS(dlon, M_PI)))
-	{
-		LWDEBUG(4, "over the pole...");
-		/* Antipodal, everything (or nothing?) is inside */
-		if (FP_EQUALS(slat, 0.0))
-			return LW_TRUE;
-
-		/* Point *is* the north pole */
-		if (slat > 0.0 && FP_EQUALS(q.lat, M_PI_2))
-			return LW_TRUE;
-
-		/* Point *is* the south pole */
-		if (slat < 0.0 && FP_EQUALS(q.lat, -1.0 * M_PI_2))
-			return LW_TRUE;
-
-		LWDEBUG(4, "coplanar?...");
-
-		/* Supposed to be co-planar... */
-		if (!FP_EQUALS(q.lon, g.start.lon))
-			return LW_FALSE;
-
-		LWDEBUG(4, "north or south?...");
-
-		/* Over north pole, test based on south pole */
-		if (slat > 0.0)
-		{
-			LWDEBUG(4, "over the north pole...");
-			if (q.lat > FP_MIN(g.start.lat, g.end.lat))
-				return LW_TRUE;
-			else
-				return LW_FALSE;
-		}
-		else
-		/* Over south pole, test based on north pole */
-		{
-			LWDEBUG(4, "over the south pole...");
-			if (q.lat < FP_MAX(g.start.lat, g.end.lat))
-				return LW_TRUE;
-			else
-				return LW_FALSE;
-		}
-	}
-
-	/* Dateline crossing, flip everything to the opposite hemisphere */
-	else if (slon > M_PI && (SIGNUM(g.start.lon) != SIGNUM(g.end.lon)))
-	{
-		LWDEBUG(4, "crosses dateline, flip longitudes...");
-		if (g.start.lon > 0.0)
-			g.start.lon -= M_PI;
-		else
-			g.start.lon += M_PI;
-		if (g.end.lon > 0.0)
-			g.end.lon -= M_PI;
-		else
-			g.end.lon += M_PI;
-
-		if (q.lon > 0.0)
-			q.lon -= M_PI;
-		else
-			q.lon += M_PI;
-	}
-
-	if ((g.start.lon <= q.lon && q.lon <= g.end.lon) || (g.end.lon <= q.lon && q.lon <= g.start.lon))
-	{
-		LWDEBUG(4, "true, this edge contains point");
-		return LW_TRUE;
-	}
-
-	LWDEBUG(4, "false, this edge does not contain point");
-	return LW_FALSE;
-}
-
-/**
  * Given two points on a unit sphere, calculate their distance apart in radians.
  */
 double
@@ -994,32 +906,6 @@ sphere_direction(const GEOGRAPHIC_POINT *s, const GEOGRAPHIC_POINT *e, __attribu
 	return heading;
 }
 
-#if 0 /* unused */
-/**
-* Computes the spherical excess of a spherical triangle defined by
-* the three vertices A, B, C. Computes on the unit sphere (i.e., divides
-* edge lengths by the radius, even if the radius is 1.0). The excess is
-* signed based on the sign of the delta longitude of A and B.
-*
-* @param a The first triangle vertex.
-* @param b The second triangle vertex.
-* @param c The last triangle vertex.
-* @return the signed spherical excess.
-*/
-static double sphere_excess(const GEOGRAPHIC_POINT *a, const GEOGRAPHIC_POINT *b, const GEOGRAPHIC_POINT *c)
-{
-	double a_dist = sphere_distance(b, c);
-	double b_dist = sphere_distance(c, a);
-	double c_dist = sphere_distance(a, b);
-	double hca = sphere_direction(c, a, b_dist);
-	double hcb = sphere_direction(c, b, a_dist);
-	double sign = SIGNUM(hcb-hca);
-	double ss = (a_dist + b_dist + c_dist) / 2.0;
-	double E = tan(ss/2.0)*tan((ss-a_dist)/2.0)*tan((ss-b_dist)/2.0)*tan((ss-c_dist)/2.0);
-	return 4.0 * atan(sqrt(fabs(E))) * sign;
-}
-#endif
-
 /**
  * Returns true if the point p is on the minor edge defined by the
  * end points of e.
@@ -1028,7 +914,6 @@ int
 edge_contains_point(const GEOGRAPHIC_EDGE *e, const GEOGRAPHIC_POINT *p)
 {
 	if (edge_point_in_cone(e, p) && edge_point_on_plane(e, p))
-	/*	if ( edge_contains_coplanar_point(e, p) && edge_point_on_plane(e, p) ) */
 	{
 		LWDEBUG(4, "point is on edge");
 		return LW_TRUE;
@@ -1126,8 +1011,8 @@ double
 edge_distance_to_point(const GEOGRAPHIC_EDGE *e, const GEOGRAPHIC_POINT *gp, GEOGRAPHIC_POINT *closest)
 {
 	double d1 = 1000000000.0, d2, d3, d_nearest;
-	POINT3D n, p, k;
-	GEOGRAPHIC_POINT gk, g_nearest;
+	POINT3D n, p, k, es, ee;
+	GEOGRAPHIC_POINT gk = {0}, g_nearest;
 
 	/* Zero length edge, */
 	if (geographic_point_equals(&(e->start), &(e->end)))
@@ -1138,28 +1023,49 @@ edge_distance_to_point(const GEOGRAPHIC_EDGE *e, const GEOGRAPHIC_POINT *gp, GEO
 		return sphere_distance(&(e->start), gp);
 	}
 
+	geog2cart(&(e->start), &es);
+	geog2cart(&(e->end), &ee);
+	if (edge_error_if_antipodal(&es, &ee))
+	{
+		if (closest)
+			*closest = e->start;
+		return FLT_MAX;
+	}
+
 	robust_cross_product(&(e->start), &(e->end), &n);
 	normalize(&n);
-	geog2cart(gp, &p);
-	vector_scale(&n, dot_product(&p, &n));
-	vector_difference(&p, &n, &k);
-	normalize(&k);
-	cart2geog(&k, &gk);
-	/* Check whether projected point k lies between start and end using chord
-	 * distance squared rather than edge_point_in_cone's 2e-16 dot-product
-	 * fuzz, which masks short edges; d2 and d3 already cover the endpoints. */
-	POINT3D vs, ve, vcp, dk, ds;
-	geog2cart(&(e->start), &vs);
-	geog2cart(&(e->end), &ve);
-	vector_sum(&vs, &ve, &vcp);
-	normalize(&vcp);
-	vector_difference(&k, &vcp, &dk);
-	vector_difference(&vs, &vcp, &ds);
-	/* gp at a pole of the edge's great circle: k is undefined, every arc point is equidistant */
-	if ((k.x != 0.0 || k.y != 0.0 || k.z != 0.0) &&
-	    ((vs.x == -ve.x && vs.y == -ve.y && vs.z == -ve.z) || dot_product(&dk, &dk) <= dot_product(&ds, &ds)))
+	/*
+	 * normalize() zeroes a degenerate normal (pole-to-pole or antipodal
+	 * edge); skip the projection.
+	 */
+	if (n.x != 0.0 || n.y != 0.0 || n.z != 0.0)
 	{
-		d1 = sphere_distance(gp, &gk);
+		double pn, klen;
+		geog2cart(gp, &p);
+		pn = dot_product(&p, &n);
+		k.x = p.x - pn * n.x;
+		k.y = p.y - pn * n.y;
+		k.z = p.z - pn * n.z;
+		klen = sqrt(dot_product(&k, &k));
+		if (klen > 0.0)
+		{
+			k.x /= klen;
+			k.y /= klen;
+			k.z /= klen;
+			if (point_in_cone(&es, &ee, &k))
+			{
+				if (FP_IS_ZERO(pn))
+				{
+					gk = *gp;
+					d1 = 0.0;
+				}
+				else
+				{
+					cart2geog(&k, &gk);
+					d1 = atan2(fabs(pn), klen);
+				}
+			}
+		}
 	}
 	d2 = sphere_distance(gp, &(e->start));
 	d3 = sphere_distance(gp, &(e->end));
@@ -1319,57 +1225,16 @@ sphere_project(const GEOGRAPHIC_POINT *r, double distance, double azimuth, GEOGR
 	return LW_SUCCESS;
 }
 
+/* Raise an error and return LW_TRUE when an edge connects exact antipodes. */
 int
-edge_calculate_gbox_slow(const GEOGRAPHIC_EDGE *e, GBOX *gbox)
+edge_error_if_antipodal(const POINT3D *A1, const POINT3D *A2)
 {
-	int steps = 1000000;
-	int i;
-	double dx, dy, dz;
-	double distance = sphere_distance(&(e->start), &(e->end));
-	POINT3D pn, p, start, end;
-
-	/* Edge is zero length, just return the naive box */
-	if (FP_IS_ZERO(distance))
+	if (FP_EQUALS(A1->x, -A2->x) && FP_EQUALS(A1->y, -A2->y) && FP_EQUALS(A1->z, -A2->z))
 	{
-		LWDEBUG(4, "edge is zero length. returning");
-		geog2cart(&(e->start), &start);
-		geog2cart(&(e->end), &end);
-		gbox_init_point3d(&start, gbox);
-		gbox_merge_point3d(&end, gbox);
-		return LW_SUCCESS;
+		lwerror("Antipodal (180 degrees long) edge detected!");
+		return LW_TRUE;
 	}
-
-	/* Edge is antipodal (one point on each side of the globe),
-	   set the box to contain the whole world and return */
-	if (FP_EQUALS(distance, M_PI))
-	{
-		LWDEBUG(4, "edge is antipodal. setting to maximum size box, and returning");
-		gbox->xmin = gbox->ymin = gbox->zmin = -1.0;
-		gbox->xmax = gbox->ymax = gbox->zmax = 1.0;
-		return LW_SUCCESS;
-	}
-
-	/* Walk along the chord between start and end incrementally,
-	   normalizing at each step. */
-	geog2cart(&(e->start), &start);
-	geog2cart(&(e->end), &end);
-	dx = (end.x - start.x) / steps;
-	dy = (end.y - start.y) / steps;
-	dz = (end.z - start.z) / steps;
-	p = start;
-	gbox->xmin = gbox->xmax = p.x;
-	gbox->ymin = gbox->ymax = p.y;
-	gbox->zmin = gbox->zmax = p.z;
-	for (i = 0; i < steps; i++)
-	{
-		p.x += dx;
-		p.y += dy;
-		p.z += dz;
-		pn = p;
-		normalize(&pn);
-		gbox_merge_point3d(&pn, gbox);
-	}
-	return LW_SUCCESS;
+	return LW_FALSE;
 }
 
 /**
@@ -1401,11 +1266,8 @@ edge_calculate_gbox(const POINT3D *A1, const POINT3D *A2, GBOX *gbox)
 		return LW_SUCCESS;
 
 	/* Error out on antipodal edge */
-	if (FP_EQUALS(A1->x, -1 * A2->x) && FP_EQUALS(A1->y, -1 * A2->y) && FP_EQUALS(A1->z, -1 * A2->z))
-	{
-		lwerror("Antipodal (180 degrees long) edge detected!");
+	if (edge_error_if_antipodal(A1, A2))
 		return LW_FAILURE;
-	}
 
 	/* Create A3, a vector in the plane of A1/A2, orthogonal to A1  */
 	unit_normal(A1, A2, &AN);
@@ -1505,26 +1367,24 @@ lwpoly_pt_outside_hack(const LWPOLY *poly, POINT2D *pt_outside)
 	return LW_SUCCESS;
 }
 
+static int
+lwpoly_pt_outside_gbox(const LWPOLY *poly, const GBOX *gbox, POINT2D *pt_outside)
+{
+	int rv = gbox_pt_outside(gbox, pt_outside);
+	if (rv == LW_FALSE)
+		return lwpoly_pt_outside_hack(poly, pt_outside);
+	return rv;
+}
+
 int
 lwpoly_pt_outside(const LWPOLY *poly, POINT2D *pt_outside)
 {
-	int rv;
-	/* Make sure we have boxes */
+	GBOX gbox;
 	if (poly->bbox)
-	{
-		rv = gbox_pt_outside(poly->bbox, pt_outside);
-	}
-	else
-	{
-		GBOX gbox;
-		lwgeom_calculate_gbox_geodetic((LWGEOM *)poly, &gbox);
-		rv = gbox_pt_outside(&gbox, pt_outside);
-	}
-
-	if (rv == LW_FALSE)
-		return lwpoly_pt_outside_hack(poly, pt_outside);
-
-	return rv;
+		return lwpoly_pt_outside_gbox(poly, poly->bbox, pt_outside);
+	if (lwgeom_calculate_gbox_geodetic((const LWGEOM *)poly, &gbox) == LW_FAILURE)
+		return LW_FALSE;
+	return lwpoly_pt_outside_gbox(poly, &gbox, pt_outside);
 }
 
 /**
@@ -2333,11 +2193,26 @@ lwgeom_distance_spheroid(const LWGEOM *lwgeom1, const LWGEOM *lwgeom2, const SPH
 	return -1.0;
 }
 
+static const LWPOLY *
+lwpoly_ensure_geodetic_box(const LWPOLY *poly, LWPOLY *view, GBOX *gbox)
+{
+	if (!poly->bbox && lwgeom_calculate_gbox_geodetic((const LWGEOM *)poly, gbox) == LW_SUCCESS)
+	{
+		*view = *poly;
+		view->bbox = gbox;
+		FLAGS_SET_BBOX(view->flags, 1);
+		return view;
+	}
+	return poly;
+}
+
 int
 lwgeom_covers_lwgeom_sphere(const LWGEOM *lwgeom1, const LWGEOM *lwgeom2)
 {
 	int type1, type2;
 	GBOX gbox1, gbox2;
+	LWPOLY poly1_view;
+	const LWGEOM *geom1 = lwgeom1;
 	gbox1.flags = gbox2.flags = 0;
 
 	assert(lwgeom1);
@@ -2357,6 +2232,8 @@ lwgeom_covers_lwgeom_sphere(const LWGEOM *lwgeom1, const LWGEOM *lwgeom2)
 	/* Make sure we have boxes */
 	if (lwgeom1->bbox)
 		gbox1 = *(lwgeom1->bbox);
+	else if (type1 == POLYGONTYPE)
+		geom1 = (const LWGEOM *)lwpoly_ensure_geodetic_box((const LWPOLY *)lwgeom1, &poly1_view, &gbox1);
 	else
 		lwgeom_calculate_gbox_geodetic(lwgeom1, &gbox1);
 
@@ -2371,15 +2248,15 @@ lwgeom_covers_lwgeom_sphere(const LWGEOM *lwgeom1, const LWGEOM *lwgeom2)
 	{
 		POINT2D pt_to_test;
 		getPoint2d_p(((LWPOINT *)lwgeom2)->point, 0, &pt_to_test);
-		return lwpoly_covers_point2d((LWPOLY *)lwgeom1, &pt_to_test);
+		return lwpoly_covers_point2d((const LWPOLY *)geom1, &pt_to_test);
 	}
 	else if (type1 == POLYGONTYPE && type2 == LINETYPE)
 	{
-		return lwpoly_covers_lwline((LWPOLY *)lwgeom1, (LWLINE *)lwgeom2);
+		return lwpoly_covers_lwline((const LWPOLY *)geom1, (LWLINE *)lwgeom2);
 	}
 	else if (type1 == POLYGONTYPE && type2 == POLYGONTYPE)
 	{
-		return lwpoly_covers_lwpoly((LWPOLY *)lwgeom1, (LWPOLY *)lwgeom2);
+		return lwpoly_covers_lwpoly((const LWPOLY *)geom1, (LWPOLY *)lwgeom2);
 	}
 	else if (type1 == LINETYPE && type2 == POINTTYPE)
 	{
@@ -2424,7 +2301,7 @@ lwgeom_covers_lwgeom_sphere(const LWGEOM *lwgeom1, const LWGEOM *lwgeom2)
 			if (lwgeom_is_empty(col->geoms[i]))
 				continue;
 			found_nonempty = true;
-			if (!lwgeom_covers_lwgeom_sphere(lwgeom1, col->geoms[i]))
+			if (!lwgeom_covers_lwgeom_sphere(geom1, col->geoms[i]))
 			{
 				return LW_FALSE;
 			}
@@ -2449,7 +2326,6 @@ lwpoly_covers_point2d(const LWPOLY *poly, const POINT2D *pt_to_test)
 	uint32_t i;
 	int in_hole_count = 0;
 	POINT3D p;
-	GEOGRAPHIC_POINT gpt_to_test;
 	POINT2D pt_outside;
 	GBOX gbox;
 #if POSTGIS_DEBUG_LEVEL >= 4
@@ -2467,12 +2343,11 @@ lwpoly_covers_point2d(const LWPOLY *poly, const POINT2D *pt_to_test)
 	/* Make sure we have boxes */
 	if (poly->bbox)
 		gbox = *(poly->bbox);
-	else
-		lwgeom_calculate_gbox_geodetic((LWGEOM *)poly, &gbox);
+	else if (lwgeom_calculate_gbox_geodetic((const LWGEOM *)poly, &gbox) == LW_FAILURE)
+		return LW_FALSE;
 
 	/* Point not in box? Done! */
-	geographic_point_init(pt_to_test->x, pt_to_test->y, &gpt_to_test);
-	geog2cart(&gpt_to_test, &p);
+	ll2cart(pt_to_test, &p);
 	if (!gbox_contains_point3d(&gbox, &p))
 	{
 		LWDEBUG(4, "the point is not in the box!");
@@ -2480,7 +2355,7 @@ lwpoly_covers_point2d(const LWPOLY *poly, const POINT2D *pt_to_test)
 	}
 
 	/* Calculate our outside point from the gbox */
-	lwpoly_pt_outside(poly, &pt_outside);
+	lwpoly_pt_outside_gbox(poly, &gbox, &pt_outside);
 
 	LWDEBUGF(4, "pt_outside POINT(%.18g %.18g)", pt_outside.x, pt_outside.y);
 	LWDEBUGF(4, "pt_to_test POINT(%.18g %.18g)", pt_to_test->x, pt_to_test->y);
@@ -2546,6 +2421,10 @@ lwpoly_covers_lwpoly(const LWPOLY *poly1, const LWPOLY *poly2)
 		LWDEBUG(4, "returning false, geometry2 is empty or null");
 		return LW_FALSE;
 	}
+
+	GBOX gbox;
+	LWPOLY view;
+	poly1 = lwpoly_ensure_geodetic_box(poly1, &view, &gbox);
 
 	/* check if all vertices of poly2 are inside poly1 */
 	for (i = 0; i < poly2->nrings; i++)
@@ -2614,8 +2493,12 @@ lwpoly_covers_lwline(const LWPOLY *poly, const LWLINE *line)
 int
 lwpoly_covers_pointarray(const LWPOLY *lwpoly, const POINTARRAY *pta)
 {
-	uint32_t i;
-	for (i = 0; i < pta->npoints; i++)
+	GBOX gbox;
+	LWPOLY view;
+	if (pta->npoints > 0)
+		lwpoly = lwpoly_ensure_geodetic_box(lwpoly, &view, &gbox);
+
+	for (uint32_t i = 0; i < pta->npoints; i++)
 	{
 		const POINT2D *pt_to_test = getPoint2d_cp(pta, i);
 
@@ -3184,6 +3067,7 @@ double
 ptarray_length_spheroid(const POINTARRAY *pa, const SPHEROID *s)
 {
 	GEOGRAPHIC_POINT a, b;
+	POINT3D ca, cb;
 	double za = 0.0, zb = 0.0;
 	POINT4D p;
 	uint32_t i;
@@ -3201,6 +3085,7 @@ ptarray_length_spheroid(const POINTARRAY *pa, const SPHEROID *s)
 	/* Initialize first point */
 	getPoint4d_p(pa, 0, &p);
 	geographic_point_init(p.x, p.y, &a);
+	geog2cart(&a, &ca);
 	if (hasz)
 		za = p.z;
 
@@ -3210,6 +3095,9 @@ ptarray_length_spheroid(const POINTARRAY *pa, const SPHEROID *s)
 		seglength = 0.0;
 		getPoint4d_p(pa, i, &p);
 		geographic_point_init(p.x, p.y, &b);
+		geog2cart(&b, &cb);
+		if (edge_error_if_antipodal(&ca, &cb))
+			return -1.0;
 		if (hasz)
 			zb = p.z;
 
@@ -3229,6 +3117,7 @@ ptarray_length_spheroid(const POINTARRAY *pa, const SPHEROID *s)
 
 		/* B gets incremented in the next loop, so we save the value here */
 		a = b;
+		ca = cb;
 		za = zb;
 	}
 	return length;
@@ -3460,6 +3349,9 @@ edge_interaction(const POINT3D *A1, const POINT3D *A2, const POINT3D *B1, const 
 	int a1_side, a2_side, b1_side, b2_side;
 	uint32_t rv = PIR_NO_INTERACT;
 
+	if (edge_error_if_antipodal(A1, A2) || edge_error_if_antipodal(B1, B2))
+		return PIR_NO_INTERACT;
+
 	/* Normals to the A-plane and B-plane */
 	unit_normal(A1, A2, &AN);
 	unit_normal(B1, B2, &BN);
@@ -3575,6 +3467,17 @@ edge_intersection(const GEOGRAPHIC_EDGE *e1, const GEOGRAPHIC_EDGE *e2, GEOGRAPH
 	POINT3D a1, a2, b1, b2, hit;
 	uint32_t flags;
 
+	if (geographic_point_equals(&e1->start, &e2->start) || geographic_point_equals(&e1->start, &e2->end))
+	{
+		*g = e1->start;
+		return LW_TRUE;
+	}
+	if (geographic_point_equals(&e1->end, &e2->start) || geographic_point_equals(&e1->end, &e2->end))
+	{
+		*g = e1->end;
+		return LW_TRUE;
+	}
+
 	geog2cart(&e1->start, &a1);
 	geog2cart(&e1->end, &a2);
 	geog2cart(&e2->start, &b1);
@@ -3584,12 +3487,37 @@ edge_intersection(const GEOGRAPHIC_EDGE *e1, const GEOGRAPHIC_EDGE *e2, GEOGRAPH
 	if (!flags)
 		return LW_FALSE;
 
+	if (!(flags & PIR_COLINEAR))
+	{
+		POINT3D ea, eb, vn;
+
+		/*
+		 * Use robust_cross_product() normals for the crossing point to avoid
+		 * A1 + A2 cancellation on nearly antipodal arcs, and refine near-touch
+		 * crossings that fall within FP_TOLERANCE of an endpoint plane.
+		 */
+		robust_cross_product(&e1->start, &e1->end, &ea);
+		normalize(&ea);
+		robust_cross_product(&e2->start, &e2->end, &eb);
+		normalize(&eb);
+		if ((ea.x != 0.0 || ea.y != 0.0 || ea.z != 0.0) && (eb.x != 0.0 || eb.y != 0.0 || eb.z != 0.0))
+		{
+			unit_normal(&ea, &eb, &vn);
+			if (dot_product(&vn, &vn) > 0.0)
+			{
+				if (dot_product(&vn, &hit) < 0.0)
+					vector_scale(&vn, -1);
+				if (flags == PIR_INTERSECTS ||
+				    (point_in_cone(&a1, &a2, &vn) && point_in_cone(&b1, &b2, &vn)))
+					hit = vn;
+			}
+		}
+	}
+
 	/* Use the horizontal components to retain latitude near the poles. */
 	g->lat = atan2(hit.z, hypot(hit.x, hit.y));
 	g->lon = atan2(hit.y, hit.x);
-	if ((flags & PIR_COLINEAR) && !geographic_point_equals(&e1->start, &e2->start) &&
-	    !geographic_point_equals(&e1->start, &e2->end) && !geographic_point_equals(&e1->end, &e2->start) &&
-	    !geographic_point_equals(&e1->end, &e2->end))
+	if (flags & PIR_COLINEAR)
 		return 2;
 	return LW_TRUE;
 }
