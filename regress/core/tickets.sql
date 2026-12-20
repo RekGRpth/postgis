@@ -1075,6 +1075,21 @@ SELECT '#3705b', ST_AsX3D('MULTIPOLYGON(((0 0,1 0,0 1,0 0)))'::geometry, 0) LIKE
 SELECT '#3705c', ST_AsX3D('GEOMETRYCOLLECTION(POINT(1 2),POINT(3 4))'::geometry, 0) LIKE '<Shape><Polypoint2D%';
 SELECT '#3705d', ST_AsX3D('POINTM(1 2 3)'::geometry, 0);
 
+-- #1332
+SELECT '#1332a', ST_AsX3D('LINESTRING(2 8,3 7,10 11)', 0, 8);
+SELECT '#1332b', ST_AsX3D('LINESTRING(2 8,3 7,10 11)', 0, 9);
+SELECT '#1332-null', ST_AsX3D(NULL::geometry, 0, 8) IS NULL;
+SELECT '#1332-empty', ST_AsX3D('LINESTRING EMPTY'::geometry, 0, 8) = '';
+SELECT '#1332-empty-col', ST_AsX3D('GEOMETRYCOLLECTION(POINT EMPTY)'::geometry, 0, 8) = '';
+SELECT '#1332-point2d', ST_AsX3D('POINT(1 2)'::geometry, 0, 8);
+SELECT '#1332-3d', ST_AsX3D('LINESTRING Z(1 2 3,4 5 9)'::geometry, 0, 8);
+SELECT '#1332-collection', ST_AsX3D('GEOMETRYCOLLECTION(POINT(1 2),POINT(3 4))'::geometry, 0, 8);
+SELECT '#1332-skip-shapes', ST_AsX3D('GEOMETRYCOLLECTION(POINT(1 2),POINT(3 4))'::geometry, 0, 12);
+SELECT '#1332-geocoords', ST_AsX3D('SRID=4326;LINESTRING(1 2,3 4)'::geometry, 0, 11);
+SELECT '#1332-curve', ST_AsX3D('CIRCULARSTRING(0 0,1 1,2 0)'::geometry, 0, 8);
+SELECT '#1332-m', ST_AsX3D('LINESTRING M(1 2 5,3 4 6)'::geometry, 0, 8);
+SELECT '#1332-srid-mismatch', ST_AsX3D('SRID=3857;LINESTRING(1 2,3 4)'::geometry, 0, 10);
+
 -- #3709
 select '#3709', ST_SnapToGrid(ST_Project('SRID=4326;POINT(1 1)'::geography, 100000, 20)::geometry, 0.0001) = ST_SnapToGrid(ST_Project('SRID=4326;POINT(1 1)'::geography, -100000, 20+pi())::geometry, 0.0001);
 
@@ -2495,3 +2510,163 @@ SELECT '#5095.' || label, ST_DWithin(closest, p, 1e-10),
        ST_DWithin(ST_StartPoint(shortest), p, 1e-10),
        ST_DWithin(ST_EndPoint(shortest), p, 1e-10)
 FROM measured ORDER BY label;
+
+-- #5832: the reporting geometry's first hole in surface 6 of fid 1258.
+-- A simple enclosing shell isolates the arc that fixed-segment stroking misses.
+WITH data AS (
+  SELECT 'SRID=3879;MULTISURFACE(CURVEPOLYGON(
+      (25492318 6676899.98,25492318 6677899.98,25493318 6677899.98,25493318 6676899.98,25492318 6676899.98),
+      COMPOUNDCURVE(
+        (25492739.7748 6677444.3615,25492747.0232 6677449.7828),
+        CIRCULARSTRING(25492747.0232 6677449.7828,25492822.2626 6677477.2365,25492900.1601 6677458.6175,
+                       25492901.1068 6677457.3233,25492900.7986 6677455.7498),
+        (25492900.7986 6677455.7498,25492885.9851 6677434.3719),
+        CIRCULARSTRING(25492885.9851 6677434.3719,25492832.3384 6677400.8583,25492771.1213 6677416.7832),
+        (25492771.1213 6677416.7832,25492739.7449 6677441.1816),
+        CIRCULARSTRING(25492739.7449 6677441.1816,25492738.9731 6677442.7789,25492739.7748 6677444.3615)
+      )))'::geometry AS surface,
+    ST_GeomFromText('POINT(25492818 6677399.98)', 3879) AS pt
+)
+SELECT '#5832', ST_Intersects(surface, pt), ST_Intersects(pt, surface),
+  ST_Disjoint(surface, pt), ST_Intersects(ST_CurveToLine(surface, 32), pt)
+FROM data;
+
+WITH surfaces (hole, circle) AS (VALUES (
+  'CURVEPOLYGON((-2 -7,12 -7,12 7,-2 7,-2 -7),CIRCULARSTRING(0 0,5 5,10 0,5 -5,0 0))'::geometry,
+  'MULTISURFACE(CURVEPOLYGON(CIRCULARSTRING(0 0,5 5,10 0,5 -5,0 0)))'::geometry
+)), cases (label, surface, point_set) AS (
+  SELECT label, surface, points::geometry
+  FROM surfaces CROSS JOIN LATERAL (VALUES
+    ('hole-interior', hole, 'POINT(7.9997 3.9996)'),
+    ('hole-boundary', hole, 'POINT(8 4)'),
+    ('multipoint', circle, 'MULTIPOINT((8 4),(30 30))'),
+    ('empty-children', circle, 'GEOMETRYCOLLECTION(POINT EMPTY,GEOMETRYCOLLECTION EMPTY,MULTIPOINT(EMPTY,(8 4),(30 30)))'),
+    ('empty-points', circle, 'MULTIPOINT EMPTY'),
+    ('full-circle-hole', 'CURVEPOLYGON((-2 -7,12 -7,12 7,-2 7,-2 -7),CIRCULARSTRING(0 0,10 0,0 0))', 'POINT(9 1)'),
+    ('point-zm', circle, 'POINT ZM(8 4 9 7)'),
+    ('mixed-collection', circle, 'GEOMETRYCOLLECTION(POINT(5 0),LINESTRING(20 20,21 21))'),
+    ('nurbs', 'CURVEPOLYGON(COMPOUNDCURVE(NURBSCURVE(2,(0 0,5 10,10 0)),(10 0,0 0)))', 'POINT(5 1)')
+  ) AS inputs(label, surface, points)
+)
+SELECT '#5832.' || label, ST_Intersects(surface, point_set), ST_Intersects(point_set, surface), ST_Disjoint(surface, point_set)
+FROM cases ORDER BY label;
+
+
+WITH tests(label, surface, point_set) AS (VALUES
+  ('arc-seam', 'CURVEPOLYGON(CIRCULARSTRING(5 0,-5 0,0 5,3 4,5 0))', 'POINT(0 0)'),
+  ('arc-seam-boundary', 'CURVEPOLYGON(CIRCULARSTRING(5 0,-5 0,0 5,3 4,5 0))', 'POINT(0 5)'),
+  ('arc-small', 'CURVEPOLYGON(CIRCULARSTRING(0 0,0.00001 0.00001,0.00002 0,0.00001 -0.00001,0 0))',
+   'POINT(0.00001 0)'),
+  ('arc-small-outside', 'CURVEPOLYGON(CIRCULARSTRING(0 0,0.00001 0.00001,0.00002 0,0.00001 -0.00001,0 0))',
+   'POINT(0.000019 0.000008)'),
+  ('arc-collinear', 'CURVEPOLYGON(CIRCULARSTRING(5 -5,5 0,5 5,-5 0,5 -5))', 'POINT(0 0)'),
+  ('arc-fractional-center-boundary', 'CURVEPOLYGON(CIRCULARSTRING(-4 -5,3 -6,7 2,2 7,-4 -5))', 'POINT(-5 -4)'),
+  ('arc-tangent', 'CURVEPOLYGON(CIRCULARSTRING(-5 0,-4 -3,-3 -4,-4 3,-5 0))', 'POINT(0 -4)'),
+  ('arc-tangent-outside', 'CURVEPOLYGON(CIRCULARSTRING(-5 0,-4 -3,-3 -4,-4 3,-5 0))', 'POINT(-4 -4)'),
+  ('empty-line', 'CURVEPOLYGON((-2 -7,12 -7,12 7,-2 7,-2 -7),CIRCULARSTRING(0 0,5 5,10 0,5 -5,0 0))',
+   'GEOMETRYCOLLECTION(POINT(7.9997 3.9996),LINESTRING EMPTY)'),
+  ('near-shell', 'CURVEPOLYGON(CIRCULARSTRING(0 0,5 5,10 0,5 -5,0 0))', 'POINT(8.0000000000001 4)'),
+  ('seam-with-circle-hole','CURVEPOLYGON(CIRCULARSTRING(5 0,-5 0,0 5,3 4,5 0),CIRCULARSTRING(1 0,3 0,1 0))', 'POINT(0 0)')
+)
+SELECT '#5832.' || label, ST_Intersects(surface::geometry, point_set::geometry),
+  ST_Intersects(point_set::geometry, surface::geometry), ST_Disjoint(surface::geometry, point_set::geometry)
+FROM tests ORDER BY label;
+
+-- Probe both sides of the same curved hole in a mixed MultiSurface.
+-- The inner probe lies between the circular arc and its 32-segment chord.
+WITH data(surface) AS (VALUES (
+  'SRID=3879;MULTISURFACE(
+    CURVEPOLYGON(
+      (25492700 6677300,25492900 6677300,25492900 6677500,25492700 6677500,25492700 6677300),
+      CIRCULARSTRING(25492865 6677400,25492800 6677335,25492735 6677400,25492800 6677465,25492865 6677400)),
+    ((25493000 6677400,25493010 6677400,25493010 6677410,25493000 6677410,25493000 6677400))
+  )'::geometry
+)), probes(label, pt) AS (VALUES
+  ('inside-hole', 'SRID=3879;POINT(25492833 6677455.999)'::geometry),
+  ('outside-hole', 'SRID=3879;POINT(25492833 6677456.001)'::geometry)
+)
+SELECT '#5832.mixed-surface-' || label, ST_Intersects(surface, pt), ST_Intersects(pt, surface),
+  ST_Disjoint(surface, pt), ST_Disjoint(pt, surface), ST_Intersects(ST_CurveToLine(surface, 32), pt)
+FROM data CROSS JOIN probes ORDER BY label;
+
+CREATE TEMP TABLE curves_5832(g geometry);
+INSERT INTO curves_5832 VALUES
+  ('CURVEPOLYGON(CIRCULARSTRING(0 0,0.00001 0.00001,0.00002 0,0.00001 -0.00001,0 0))');
+CREATE INDEX ON curves_5832 USING gist(g);
+SET enable_indexscan = off;
+SET enable_bitmapscan = off;
+SELECT '#5832.arc-small-seq', count(*) FROM curves_5832
+  WHERE ST_Intersects(g, 'POINT(0.00001 0)');
+SELECT '#5832.arc-small-offaxis-seq', count(*) FROM curves_5832
+  WHERE ST_Intersects(g, 'POINT(0.00001 0.000005)');
+RESET enable_indexscan;
+SET enable_seqscan = off;
+SELECT '#5832.arc-small-gist', count(*) FROM curves_5832
+  WHERE ST_Intersects(g, 'POINT(0.00001 0)');
+SELECT '#5832.arc-small-offaxis-gist', count(*) FROM curves_5832
+  WHERE ST_Intersects(g, 'POINT(0.00001 0.000005)');
+RESET enable_seqscan;
+RESET enable_bitmapscan;
+
+-- #4688: rectangle-covered ST_Union, ST_Difference, ST_SymDifference
+WITH env AS (
+  SELECT ST_MakeEnvelope(0, 0, 10, 10, 4326) AS rect,
+         ST_MakeEnvelope(0, 0, 10, 10) AS rect0
+), cases(label, g, g0) AS (VALUES
+  ('pt', 'SRID=4326;POINT(3 4)'::geometry, 'POINT(3 4)'::geometry),
+  ('pt_bd', 'SRID=4326;POINT(0 4)'::geometry, 'POINT(0 4)'::geometry),
+  ('mpt', 'SRID=4326;MULTIPOINT((2 2),(6 7))'::geometry, 'MULTIPOINT((2 2),(6 7))'::geometry),
+  ('line', 'SRID=4326;LINESTRING(1 1,5 6,8 2)'::geometry, 'LINESTRING(1 1,5 6,8 2)'::geometry),
+  ('line_bd', 'SRID=4326;LINESTRING(0 1,5 6)'::geometry, 'LINESTRING(0 1,5 6)'::geometry),
+  ('mline', 'SRID=4326;MULTILINESTRING((1 1,3 3),(4 4,8 2))'::geometry, 'MULTILINESTRING((1 1,3 3),(4 4,8 2))'::geometry),
+  ('poly', 'SRID=4326;POLYGON((2 2,6 2,6 6,2 6,2 2))'::geometry, 'POLYGON((2 2,6 2,6 6,2 6,2 2))'::geometry),
+  ('poly_bd', 'SRID=4326;POLYGON((0 2,4 2,4 6,0 6,0 2))'::geometry, 'POLYGON((0 2,4 2,4 6,0 6,0 2))'::geometry)
+)
+SELECT '#4688.' || label,
+  ST_Equals(ST_Union(g, rect), rect) AND ST_Equals(ST_Union(rect, g), rect),
+  ST_IsEmpty(ST_Difference(g, rect)),
+  GeometryType(ST_Difference(g, rect)),
+  ST_Equals(ST_Difference(rect, g), ST_Difference(rect, g, 0.0)),
+  ST_Equals(ST_SymDifference(g, rect), ST_SymDifference(g, rect, 0.0)),
+  ST_Equals(ST_SymDifference(rect, g), ST_SymDifference(rect, g, 0.0)),
+  ST_SRID(ST_Union(g, rect0)) = 4326
+FROM env CROSS JOIN cases
+ORDER BY label;
+
+SELECT '#4688.diff_z',
+  ST_IsEmpty(d), GeometryType(d), ST_HasZ(d), ST_HasM(d), ST_SRID(d)
+FROM (
+  SELECT ST_Difference('SRID=4326;LINESTRING ZM(1 1 5 9,2 2 6 8)'::geometry,
+                       ST_MakeEnvelope(0, 0, 10, 10, 4326)) AS d
+) q;
+
+SELECT '#4688.union_z',
+  ST_AsEWKT(ST_Normalize(ST_Union('POINT Z(1 2 9)'::geometry, ST_MakeEnvelope(0, 0, 4, 4))));
+
+CREATE FUNCTION pg_temp.catcherror_4688(sql text)
+RETURNS text
+AS $$
+BEGIN
+  EXECUTE sql;
+  RETURN 'NO ERROR';
+EXCEPTION WHEN OTHERS THEN
+  RETURN split_part(SQLERRM, ':', 1) || ':' || split_part(SQLERRM, ':', 2) || ':' || split_part(split_part(SQLERRM, ':', 3), ' ', 2);
+END;
+$$ LANGUAGE plpgsql;
+
+SELECT '#4688.invalid_union', pg_temp.catcherror_4688('SELECT ST_Union(''POLYGON((1 1,3 3,1 3,3 1,1 1))'', ST_MakeEnvelope(0, 0, 4, 4))');
+SELECT '#4688.invalid_diff1', pg_temp.catcherror_4688('SELECT ST_Difference(''POLYGON((1 1,3 3,1 3,3 1,1 1))'', ST_MakeEnvelope(0, 0, 4, 4))');
+SELECT '#4688.invalid_diff2', pg_temp.catcherror_4688('SELECT ST_Difference(ST_MakeEnvelope(0, 0, 4, 4), ''POLYGON((1 1,3 3,1 3,3 1,1 1))'')');
+SELECT '#4688.invalid_symdiff', pg_temp.catcherror_4688('SELECT ST_SymDifference(''POLYGON((1 1,3 3,1 3,3 1,1 1))'', ST_MakeEnvelope(0, 0, 4, 4))');
+-- #5563: sub-ULP off-line binary64 point-segment distance must match ST_Intersects/ST_DWithin(0)
+SELECT '#5563',
+  ST_Equals('LINESTRING(2 0, 0 1)'::geometry, 'LINESTRING(2 0, 0.2 0.9, 0 1)'::geometry),
+  ST_Intersects('LINESTRING(2 0, 0 1)'::geometry, 'POINT(0.2 0.9)'::geometry),
+  ST_DWithin('LINESTRING(2 0, 0 1)'::geometry, 'POINT(0.2 0.9)'::geometry, 0),
+  ST_DWithin('LINESTRING(0 1, 2 0)'::geometry, 'POINT(0.2 0.9)'::geometry, 0),
+  ST_Distance('LINESTRING(2 0, 0 1)'::geometry, 'POINT(0.2 0.9)'::geometry) =
+    ST_Distance('LINESTRING(0 1, 2 0)'::geometry, 'POINT(0.2 0.9)'::geometry),
+  ST_Distance('LINESTRING(2 0, 0 1)'::geometry, 'POINT(0.2 0.9)'::geometry) > 0,
+  ST_Distance('LINESTRING(2 0, 0 1)'::geometry, 'LINESTRING(0.2 0.9, 0.2 2)'::geometry) =
+    ST_Distance('LINESTRING(0 1, 2 0)'::geometry, 'LINESTRING(0.2 0.9, 0.2 2)'::geometry),
+  ST_Distance('LINESTRING(2 0, 0 1)'::geometry, 'LINESTRING(0.2 0.9, 0.2 2)'::geometry) > 0;

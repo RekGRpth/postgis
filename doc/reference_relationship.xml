@@ -761,7 +761,9 @@ WHERE ST_Crosses(roads.geom, highways.geom);</programlisting>
 
     <para role="enhanced" conformance="3.0.0">Enhanced: 3.0.0 enabled support for <varname>GEOMETRYCOLLECTION</varname></para>
 
-      <para>Performed by the GEOS module</para>
+      <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0
+      Tests points against circular arcs in curved polygons using the same
+      rules as <xref linkend="ST_Intersects"/>.</para>
       <note>
         <para>Neither this function nor <code>NOT ST_Intersects(A, B)</code>
           provides an index condition. To find rows with no intersection in
@@ -892,6 +894,8 @@ WHERE ST_Crosses(roads.geom, highways.geom);</programlisting>
       Geometries intersect if they have any point in common.
       </para>
 
+      <para>To get the geometry shared by the two inputs, use <xref linkend="ST_Intersection"/>.</para>
+
       <para>
       For geography, a distance tolerance of 0.00001 meters is used
       (so points that are very close are considered to intersect).</para>
@@ -926,7 +930,14 @@ WHERE ST_Crosses(roads.geom, highways.geom);</programlisting>
       <para role="changed" conformance="3.0.0">Changed: 3.0.0 SFCGAL version removed and native support for 2D TINS added.</para>
       <para role="enhanced" conformance="2.5.0">Enhanced: 2.5.0 Supports GEOMETRYCOLLECTION.</para>
       <para role="enhanced" conformance="2.3.0">Enhanced: 2.3.0 Enhancement to PIP short-circuit extended to support MultiPoints with few points. Prior versions only supported point in polygon.</para>
-      <para>Performed by the GEOS module (for geometry), geography is native</para>
+      <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0
+      When testing points against a <varname>CurvePolygon</varname> or
+      <varname>MultiSurface</varname>, circular arcs are evaluated directly.
+      The test accepts points, multipoints, and collections of points.
+      Curved surfaces containing NURBS and other geometry type combinations
+      may still be linearized before testing.</para>
+      <para>Geometry predicates use GEOS or native PostGIS code. The geography
+      predicate uses native PostGIS code.</para>
       <para role="availability" conformance="1.5">Availability: 1.5 support for geography was introduced.</para>
       <note>
         <para>For geography, this function has a distance tolerance of about 0.00001 meters and uses the sphere rather
@@ -950,6 +961,20 @@ WHERE ST_Crosses(roads.geom, highways.geom);</programlisting>
 <screen role="visual-primary text-primary">f</screen>
 <programlisting language="sql">SELECT ST_Intersects('POINT(0 0)'::geometry, 'LINESTRING ( 0 0,0 2 )'::geometry);</programlisting>
 <screen role="visual-primary text-primary">t</screen>
+<para>The point lies inside the circle. Approximating each quarter circle
+with one chord puts the same point outside the resulting polygon.</para>
+<programlisting language="sql">WITH data(circle, pt) AS (VALUES (
+  'CURVEPOLYGON(CIRCULARSTRING(0 0,5 5,10 0,5 -5,0 0))'::geometry,
+  'POINT(8 3)'::geometry
+))
+SELECT ST_Intersects(circle, pt) AS on_surface,
+       ST_Intersects(poly, pt) AS on_approximation,
+       ST_AsText(poly, 3) AS approximation
+FROM data CROSS JOIN LATERAL ST_CurveToLine(circle, 1) AS poly;</programlisting>
+<screen role="visual-primary text-primary visual-overlay"> on_surface | on_approximation |          approximation
+------------+------------------+----------------------------------
+ t          | f                | POLYGON((0 0,5 5,10 0,5 -5,0 0))
+(1 row)</screen>
 <para>The closest point on a line to another point is computed, so it is
 not exactly on the line. <code>ST_Intersects</code> is false; <code>ST_DWithin</code> finds it.</para>
 <programlisting language="sql">SELECT ST_AsText(pt) AS closest_point,
@@ -977,7 +1002,7 @@ FROM (SELECT line, ST_ClosestPoint(line, 'POINT(1 1)') AS pt
     </refsection>
     <refsection>
       <title>See Also</title>
-      <para><xref linkend="geometry_overlaps"/>, <xref linkend="ST_3DIntersects"/>, <xref linkend="ST_Disjoint"/>, <xref linkend="ST_DWithin"/></para>
+      <para><xref linkend="geometry_overlaps"/>, <xref linkend="ST_3DIntersects"/>, <xref linkend="ST_Contains"/>, <xref linkend="ST_Disjoint"/>, <xref linkend="ST_DWithin"/></para>
     </refsection>
   </refentry>
 
@@ -1109,8 +1134,14 @@ WHERE ST_LineCrossingDirection(s1.geom, s2.geom) > 0;
     <funcsynopsis>
       <funcprototype>
       <funcdef>boolean <function>ST_OrderingEquals</function></funcdef>
-      <paramdef><type>geometry </type> <parameter>A</parameter></paramdef>
-      <paramdef><type>geometry </type> <parameter>B</parameter></paramdef>
+      <paramdef><type>geometry </type> <parameter>geom1</parameter></paramdef>
+      <paramdef><type>geometry </type> <parameter>geom2</parameter></paramdef>
+      </funcprototype>
+      <funcprototype>
+      <funcdef>boolean <function>ST_OrderingEquals</function></funcdef>
+      <paramdef><type>geometry </type> <parameter>geom1</parameter></paramdef>
+      <paramdef><type>geometry </type> <parameter>geom2</parameter></paramdef>
+      <paramdef><type>float8 </type> <parameter>tolerance</parameter></paramdef>
       </funcprototype>
     </funcsynopsis>
     </refsynopsisdiv>
@@ -1118,12 +1149,20 @@ WHERE ST_LineCrossingDirection(s1.geom, s2.geom) > 0;
     <refsection>
     <title>Description</title>
 
-    <para>ST_OrderingEquals compares two geometries and returns t (TRUE) if the
-      geometries are equal and the coordinates are in the same order;
-      otherwise it returns f (FALSE).</para>
+    <para>The two-argument form compares two geometries for exact equality of
+      their coordinates, dimensions, and vertex order; otherwise it returns f (FALSE).</para>
 
+    <para>The three-argument form with <parameter>tolerance</parameter> compares
+      the 2D XY structure and vertex order via GEOS, returning true if both
+      geometries have the same component types and vertex counts in the same
+      order, and each corresponding pair of XY vertices is within
+      <parameter>tolerance</parameter> units of each other. Z and M coordinates
+      are ignored by the tolerance overload. Mismatched SRIDs or a negative or
+      non-finite tolerance cause an error.</para>
+
+    <para role="availability" conformance="3.8.0">Availability: 3.8.0 - 3-argument <parameter>tolerance</parameter> overload introduced.</para>
     <note>
-      <para>This function is implemented as per the ArcSDE SQL
+      <para>The two-argument form is implemented as per the ArcSDE SQL
     specification rather than SQL-MM.
     http://edndoc.esri.com/arcsde/9.1/sql_api/sqlapi3.htm#ST_OrderingEquals</para>
     </note>
@@ -1142,6 +1181,17 @@ WHERE ST_LineCrossingDirection(s1.geom, s2.geom) > 0;
 <programlisting language="sql">SELECT ST_OrderingEquals('POLYGON((0 0,0 1,1 1,1 0,0 0))',
 'POLYGON((0 0,1 0,1 1,0 1,0 0))');</programlisting>
 <screen role="visual-primary text-primary">f</screen>
+<programlisting language="sql">SELECT ST_OrderingEquals('LINESTRING(0 0, 10 10)'::geometry,
+                         'LINESTRING(0 0, 10.05 10)'::geometry, 0.1) AS within_tol,
+       ST_OrderingEquals('LINESTRING(0 0, 10 10)'::geometry,
+                         'LINESTRING(0 0, 10.2 10)'::geometry, 0.1) AS outside_tol,
+       ST_OrderingEquals('LINESTRING(0 0, 10 10)'::geometry,
+                         'LINESTRING(10 10, 0 0)'::geometry, 0.1) AS reversed,
+       ST_OrderingEquals('POINT Z (0 0 1)'::geometry,
+                         'POINT Z (0 0 2)'::geometry, 0) AS exact_xy;</programlisting>
+<screen role="text-primary"> within_tol | outside_tol | reversed | exact_xy
+------------+-------------+----------+----------
+ t          | f           | f        | t</screen>
       </refsection>
       <refsection>
       <title>See Also</title>
@@ -2103,6 +2153,8 @@ FROM (VALUES
 
     <para>Returns true if the geometries are within a given distance</para>
 
+    <para>To construct the area within a given distance of a geometry, use <xref linkend="ST_Buffer"/>.</para>
+
     <para>For <type>geometry</type>: The distance is specified in units defined by the
     spatial reference system of the geometries.  For this function to make
     sense, the source geometries must be in the same coordinate system
@@ -2194,7 +2246,7 @@ SELECT b.tower_id, b.geom
     <refsection>
     <title>See Also</title>
 
-    <para><xref linkend="ST_Distance"/>, <xref linkend="ST_3DDWithin"/></para>
+    <para><xref linkend="ST_Distance"/>, <xref linkend="ST_3DDWithin"/>, <xref linkend="ST_Intersects"/></para>
     </refsection>
   </refentry>
 

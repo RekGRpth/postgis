@@ -88,9 +88,11 @@ SA_OBJS = \
 	lwin_kml.o \
 	lwin_marc21.o \
 	lwin_x3d.o \
+	lwin_collada.o \
 	lwin_wkb.o \
 	lwin_twkb.o \
 	lwiterator.o \
+	lwgeom_centroid.o \
 	lwgeom_median.o \
 	lwout_wkt.o \
 	lwout_twkb.o \
@@ -121,6 +123,7 @@ SA_OBJS = \
 	lwout_geojson.o \
 	lwout_svg.o \
 	lwout_x3d.o \
+	lwout_collada.o \
 	lwout_marc21.o \
 	lwout_encoded_polyline.o \
 	lwgeom_debug.o \
@@ -138,7 +141,8 @@ SA_OBJS = \
 	lwmval.o \
 	lwkmeans.o \
 	varint.o \
-	lwgeom_remove_irrelevant_points_for_view.o
+	lwgeom_remove_irrelevant_points_for_view.o \
+	lwgeom_remove_holes.o
 
 NM_OBJS = \
 	lwspheroid.o
@@ -158,6 +162,8 @@ TOPO_OBJS = \
 	topo/lwt_edgeend.o \
 	topo/lwt_edgeend_star.o \
 	topo/lwt_node_edges.o \
+	topo/lwt_repair_faces.o \
+	topo/lwt_repair_patch.o \
 	topo/lwt_tolerance.o
 
 LT_SA_OBJS = $(SA_OBJS:.o=.lo)
@@ -195,6 +201,8 @@ TOPO_HEADERS = \
 	topo/lwt_edgeend.h \
 	topo/lwt_edgeend_star.h \
 	topo/lwt_node_edges.h \
+	topo/lwt_repair.h \
+	topo/lwt_repair_patch.h \
 	topo/lwt_tolerance.h
 
 all: liblwgeom.la

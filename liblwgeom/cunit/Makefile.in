@@ -60,6 +60,8 @@ OBJS=	\
 	cu_triangulate.o \
 	cu_topo.o \
 	cu_topo_internal.o \
+	cu_topo_repair.o \
+	cu_topo_repair_patch.o \
 	cu_topo_tolerance.o \
 	cu_homogenize.o \
 	cu_force_dims.o \
@@ -74,12 +76,14 @@ OBJS=	\
 	cu_out_encoded_polyline.o \
 	cu_surface.o \
 	cu_out_x3d.o \
+	cu_out_collada.o \
 	cu_out_marc21.o \
 	cu_in_geojson.o \
 	cu_in_gml.o \
 	cu_in_kml.o \
 	cu_in_marc21.o \
 	cu_in_x3d.o \
+	cu_in_collada.o \
 	cu_in_twkb.o \
 	cu_in_wkb.o \
 	cu_in_wkt.o \
@@ -120,6 +124,9 @@ cu_tester: ../liblwgeom-topo.la ../liblwgeom.la $(OBJS) cu_tester.h
 # This suite includes the implementation to reach private queue helpers.
 cu_topo_internal.o: $(srcdir)/../topo/lwgeom_topo.c $(srcdir)/../topo/lwt_tolerance.h
 
+cu_topo_repair.o: $(srcdir)/../topo/lwt_repair.h
+cu_topo_repair_patch.o: $(srcdir)/../topo/lwt_repair_patch.h $(srcdir)/../topo/lwt_tolerance.h
+
 cu_topo_tolerance.o: $(srcdir)/../topo/lwt_tolerance.h
 
 ../liblwgeom.la:
@@ -136,6 +143,7 @@ $(OBJS): %.o: %.c
 clean:
 	rm -f $(OBJS)
 	rm -f cu_tester
+	rm -rf .libs
 
 distclean: clean
 	rm -f Makefile

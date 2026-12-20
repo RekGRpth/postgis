@@ -1013,14 +1013,14 @@ SELECT ST_AsGML(
         <funcdef>text <function>ST_AsKML</function></funcdef>
         <paramdef><type>geometry </type> <parameter>geom</parameter></paramdef>
         <paramdef choice="opt"><type>integer </type> <parameter>maxdecimaldigits=15</parameter></paramdef>
-        <paramdef choice="opt"><type>text </type> <parameter>nprefix=NULL</parameter></paramdef>
+        <paramdef choice="opt"><type>text </type> <parameter>nprefix=''</parameter></paramdef>
       </funcprototype>
 
       <funcprototype>
         <funcdef>text <function>ST_AsKML</function></funcdef>
         <paramdef><type>geography </type> <parameter>geog</parameter></paramdef>
         <paramdef choice="opt"><type>integer </type> <parameter>maxdecimaldigits=15</parameter></paramdef>
-        <paramdef choice="opt"><type>text </type> <parameter>nprefix=NULL</parameter></paramdef>
+        <paramdef choice="opt"><type>text </type> <parameter>nprefix=''</parameter></paramdef>
       </funcprototype>
 
     </funcsynopsis>
@@ -1053,7 +1053,15 @@ SELECT ST_AsGML(
       <para>AsKML output will not work with geometries that do not have an SRID</para>
     </note>
 
+    <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 - Polyhedral surfaces are written as
+      a <literal>MultiGeometry</literal> with one <literal>Polygon</literal> per nonempty face.
+      KML does not retain the polyhedral surface type.</para>
+    <para>For a polyhedral surface with Z coordinates, each face uses the KML
+      <literal>absolute</literal> altitude mode. KML interprets the exported Z
+      values as meters above its vertical datum.</para>
+
     <para>&Z_support;</para>
+    <para>&P_support;</para>
     </refsection>
 
     <refsection>
@@ -1396,6 +1404,7 @@ SELECT ST_AsMARC21('SRID=4326;GEOMETRYCOLLECTION(POLYGON((13.1 52.65,13.51666666
         <title>See Also</title>
             <para>
                 <xref linkend="ST_AsMVT"/>,
+                <xref linkend="ST_FromMVT"/>,
                 <xref linkend="ST_TileEnvelope"/>,
                 <xref linkend="PostGIS_Wagyu_Version"/>
             </para>
@@ -1451,9 +1460,13 @@ SELECT ST_AsMARC21('SRID=4326;GEOMETRYCOLLECTION(POLYGON((13.1 52.65,13.51666666
     The rows must contain a geometry column which will be encoded as a feature geometry.
     The geometry must be in tile coordinate space
     and valid as per the <link xlink:href="https://www.mapbox.com/vector-tiles/specification/">MVT specification</link>.
+    Tile geometry whose coordinate deltas exceed the MVT range raises an error.
     <xref linkend="ST_AsMVTGeom"/> can be used to transform geometry into tile coordinate space.
     Other row columns are encoded as feature attributes.
     </para>
+
+    <para>Layer names, attribute keys and string values are encoded as UTF-8.
+    In SQL_ASCII databases, these strings must already be valid UTF-8.</para>
 
     <para>The <link xlink:href="https://www.mapbox.com/vector-tiles/">Mapbox Vector Tile</link> format
     can store features with varying sets of attributes.
@@ -1502,7 +1515,7 @@ FROM mvtgeom;
     <refsection>
       <title>See Also</title>
         <para>
-          <xref linkend="ST_AsMVTGeom"/>, <xref linkend="ST_TileEnvelope"/>
+          <xref linkend="ST_AsMVTGeom"/>, <xref linkend="ST_TileEnvelope"/>, <xref linkend="ST_FromMVT"/>
         </para>
       </refsection>
   </refentry>
@@ -1665,7 +1678,9 @@ M 7 -8 L 10 -10 6 -14 4 -11 Z</screen>
         <para>Below is how we currently map PostGIS 2D/3D types to X3D types</para>
     </note>
 
-        <para>The 'options' argument is a bitfield that denotes whether to represent coordinates with the X3D GeoCoordinates geospatial node, whether to flip the x/y axis, and whether GeometryCollection members should be emitted as geometry nodes without enclosing Shape tags.  By default, <code>ST_AsX3D</code> outputs in database form (long,lat or X,Y), but the X3D default of lat/lon, y/x may be preferred.</para>
+        <para>The <parameter>options</parameter> bit field controls how coordinates and geometry nodes are written.
+        Combine options by adding their values. By default coordinates are
+        in database order (longitude, latitude or X, Y).</para>
 
         <itemizedlist>
             <listitem>
@@ -1684,8 +1699,15 @@ M 7 -8 L 10 -10 6 -14 4 -11 Z</screen>
             <listitem>
               <para>4: For GeometryCollection output, omit the default Shape wrappers around child geometry nodes.</para>
             </listitem>
-        </itemizedlist>
 
+            <listitem>
+              <para>8: Output the axis-aligned bounding box of the geometry (Availability: 3.8.0).
+              A box with zero extent along one or more axes is emitted as a two-sided face, line or PointSet.
+              The box preserves Z coordinates, using Z=0 for 2D inputs, and ignores M.
+              Combine with 1 to flip X/Y or with 2 to use GeoCoordinates.
+              The result represents the entire input, including all members of a collection.</para>
+            </listitem>
+        </itemizedlist>
 
     <informaltable rowsep="1" frame="all" tabstyle="postgis-reference-table">
         <tgroup cols="3">
@@ -1748,6 +1770,7 @@ M 7 -8 L 10 -10 6 -14 4 -11 Z</screen>
     <para role="availability" conformance="2.0.0">Availability: 2.0.0: ISO-IEC-19776-1.2-X3DEncodings-XML</para>
     <para role="enhanced" conformance="2.2.0">Enhanced: 2.2.0: Support for GeoCoordinates and axis (x/y, long/lat) flipping.  Look at options for details.</para>
     <para role="enhanced" conformance="3.7.0">Enhanced: 3.7.0: Support for curve geometries. NURBSCURVE is emitted as X3D NurbsCurve; other curve types are linearized before output. Option 4 can emit GeometryCollection child geometry nodes without Shape wrappers.</para>
+    <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0: Support for axis-aligned bounding box output with option 8.</para>
     <!-- Optionally mention 3d support -->
     <para>&Z_support;</para>
         <!-- Optionally mention supports Polyhedral Surface  -->
@@ -1760,6 +1783,26 @@ M 7 -8 L 10 -10 6 -14 4 -11 Z</screen>
 
     <refsection>
     <title>Examples</title>
+
+        <para>For a 2D line, option 8 returns a single face at Z = 0. Setting
+          <literal>solid='false'</literal> makes the face visible from both sides.</para>
+        <programlisting language="sql">
+SELECT ST_AsX3D('LINESTRING(2 8,3 7,10 11)', 0, 8);
+        </programlisting>
+        <screen role="text-primary"><![CDATA[<IndexedFaceSet  convex='false' solid='false' coordIndex='0 1 2 3'><Coordinate point='2 7 0 2 11 0 10 11 0 10 7 0 ' /></IndexedFaceSet>]]></screen>
+
+        <para>A line spanning all three axes has a box with six faces. The
+          figure shows the line and its box at the same scale. The last
+          column checks that option 8 produces the same X3D as exporting
+          the box directly. The coordinates stay in the input axis order.</para>
+        <programlisting language="sql">WITH data(g) AS (
+  VALUES ('LINESTRING Z (1 1 2,4 2 5,3 6 4)'::geometry)
+)
+SELECT g AS input_line, Box3D(g)::geometry AS bounds,
+       ST_AsX3D(g, 0, 8) = ST_AsX3D(Box3D(g)::geometry, 0) AS same_x3d
+FROM data;</programlisting>
+        <screen role="visual-primary visual-separate-output geometry-as-text docbook-qa-ignore-wide-lines">LINESTRING(1 1 2,4 2 5,3 6 4) | POLYHEDRALSURFACE(((1 1 2,1 6 2,4 6 2,4 1 2,1 1 2)),((1 1 5,4 1 5,4 6 5,1 6 5,1 1 5)),((1 1 2,1 1 5,1 6 5,1 6 2,1 1 2)),((4 1 2,4 6 2,4 6 5,4 1 5,4 1 2)),((1 1 2,4 1 2,4 1 5,1 1 5,1 1 2)),((1 6 2,1 6 5,4 6 5,4 6 2,1 6 2))) | t</screen>
+
     <para>Create a complete X3D document containing a cube that is viewable in FreeWRL and other X3D viewers.</para>
     <programlisting language="sql"><![CDATA[SELECT '<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE X3D PUBLIC "ISO//Web3D//DTD X3D 3.0//EN" "http://www.web3d.org/specifications/x3d-3.0.dtd">
@@ -1863,6 +1906,59 @@ FROM ST_Subdivide(ST_Letters('PostGIS'),20) WITH ORDINALITY AS f(geom,i);
     <refsection>
       <title>See Also</title>
       <para><xref linkend="ST_GeomFromX3D"/></para>
+    </refsection>
+  </refentry>
+
+  <refentry xml:id="ST_AsCollada">
+    <refnamediv>
+      <refname>ST_AsCollada</refname>
+      <refpurpose>Returns a geometry as a COLLADA 1.4.1 XML document.</refpurpose>
+    </refnamediv>
+
+    <refsynopsisdiv>
+      <funcsynopsis>
+        <funcprototype>
+          <funcdef>text <function>ST_AsCollada</function></funcdef>
+          <paramdef><type>geometry </type><parameter>geom</parameter></paramdef>
+          <paramdef choice="opt"><type>integer </type><parameter>maxdecimaldigits=15</parameter></paramdef>
+        </funcprototype>
+      </funcsynopsis>
+    </refsynopsisdiv>
+
+    <refsection>
+      <title>Description</title>
+
+      <para>Returns a geometry serialized as a COLLADA 1.4.1 XML document
+        (<literal>http://www.collada.org/2005/11/COLLADASchema</literal>) with
+        <literal>&lt;asset&gt;</literal> (<literal>&lt;up_axis&gt;Z_UP&lt;/up_axis&gt;</literal>),
+        <literal>&lt;library_geometries&gt;</literal>,
+        <literal>&lt;library_visual_scenes&gt;</literal>, and <literal>&lt;scene&gt;</literal>.
+        <parameter>maxdecimaldigits</parameter> controls coordinate precision and defaults to 15.</para>
+
+      <para>2D coordinates are promoted to 3D with <literal>Z=0</literal>, and M coordinates are omitted.
+        TINs and Triangles are exported as <literal>&lt;triangles&gt;</literal>; Polygons, MultiPolygons,
+        and PolyhedralSurfaces are exported as <literal>&lt;polylist&gt;</literal> (triangulating polygons
+        with holes into triangles); LineStrings and MultiLineStrings are exported as
+        <literal>&lt;lines&gt;</literal>; Points and MultiPoints are exported as position
+        <literal>&lt;source&gt;</literal> and <literal>&lt;vertices&gt;</literal> nodes;
+        curved types are linearized; and GeometryCollections emit one <literal>&lt;geometry&gt;</literal>
+        and <literal>&lt;node&gt;</literal> per non-empty member. Empty geometries emit a COLLADA document
+        without <literal>&lt;library_geometries&gt;</literal>.</para>
+
+      <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+      <para>&Z_support;</para>
+      <para>&P_support;</para>
+      <para>&T_support;</para>
+    </refsection>
+
+    <refsection>
+      <title>Examples</title>
+      <programlisting language="sql">SELECT ST_AsCollada('POLYGON Z ((0 0 1,4 0 1,4 3 1,0 3 1,0 0 1))'::geometry, 6);</programlisting>
+    </refsection>
+
+    <refsection>
+      <title>See Also</title>
+      <para><xref linkend="ST_GeomFromCollada"/>, <xref linkend="ST_AsX3D"/></para>
     </refsection>
   </refentry>
 

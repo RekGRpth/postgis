@@ -32,11 +32,12 @@
 
 use warnings;
 use strict;
+use File::Temp qw(tempfile);
 
 my $me = $0;
 
 my $usage = qq{
-Usage:	$me [-v] [-L TOC] [-s schema] <dumpfile>
+Usage:	$me [-v] [-L TOC] [-s schema] [-d] [--convert-to-typmod] <dumpfile> [-- pg_restore-arg ...]
         Restore a custom dump (pg_dump -Fc) of a PostGIS-enabled database.
         First dump the old database: pg_dump -Fc MYDB > MYDB.dmp
         Then create a new database: createdb NEWDB
@@ -50,17 +51,33 @@ Usage:	$me [-v] [-L TOC] [-s schema] <dumpfile>
         The -v switch writes detailed report on stderr.
         Use -L to provide a TOC rather than extracting it from the dump.
         Use -s if you installed PostGIS in a custom schema.
+        Use -d to specify the dump file as an option.
+        Use --convert-to-typmod to convert simple 2D constraint-based
+        geometry columns to typmod geometry columns while restoring.
+        This is opt-in: unlike the original ST_SRID CHECK constraint
+        which rejected SRID 0, a converted typmod column silently assigns
+        the column SRID to inserted geometries with SRID 0 (typmod
+        coercion runs before any CHECK constraint). A POINT typmod
+        also normalizes MULTIPOINT EMPTY to POINT EMPTY.
+        Put additional pg_restore arguments after -- following the dump file.
 
 };
 
 my $DEBUG = 0;
 my $POSTGIS_SCHEMA;
 my $POSTGIS_TOC;
+my $CONVERT_TO_TYPMOD = 0;
+my $ident = qr/"(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_\$]*/;
+my $table_name = qr/(?:($ident)\.)?($ident)/;
+my $create_table = qr/^CREATE (?:UNLOGGED )?TABLE /;
 
 # NOTE: the SRID limits here are being discussed:
 # http://lists.osgeo.org/pipermail/postgis-devel/2012-February/018440.html
 my $SRID_MAXIMUM = @SRID_MAXIMUM@;
 my $SRID_USER_MAXIMUM = @SRID_USER_MAXIMUM@;
+
+my $dumpfile;
+my @restoreArgs;
 
 while (@ARGV && $ARGV[0] =~ /^-/) {
   my $arg = shift(@ARGV);
@@ -68,12 +85,26 @@ while (@ARGV && $ARGV[0] =~ /^-/) {
     $DEBUG = 1;
   }
   elsif ( $arg eq '-s' ) {
+    die $usage unless @ARGV && $ARGV[0] ne '--';
     $POSTGIS_SCHEMA = shift(@ARGV);
   }
   elsif ( $arg eq '-L' ) {
+    die $usage if defined($POSTGIS_TOC) || !@ARGV || $ARGV[0] eq '--';
     $POSTGIS_TOC = shift(@ARGV);
   }
+  elsif ( $arg eq '-d' ) {
+    die $usage if defined($dumpfile) || !@ARGV || $ARGV[0] eq '--';
+    $dumpfile = shift(@ARGV);
+  }
+  elsif ( $arg eq '--convert-to-typmod' ) {
+    $CONVERT_TO_TYPMOD = 1;
+  }
+  elsif ( $arg eq '--help' || $arg eq '-h' ) {
+    print $usage;
+    exit 0;
+  }
   elsif ( $arg eq '--' ) {
+    unshift(@ARGV, $arg) if defined($dumpfile);
     last;
   }
   else {
@@ -82,14 +113,14 @@ while (@ARGV && $ARGV[0] =~ /^-/) {
   }
 }
 
-die $usage if (@ARGV < 1);
+$dumpfile //= shift(@ARGV);
 
-my $dumpfile = $ARGV[0];
-my $manifest = $dumpfile;
-$manifest =~ s/\/$//; # strip trailing slash
-$manifest .= ".lst";
-my $hasTopology = 0;
-
+die $usage if (!defined($dumpfile));
+if ( @ARGV ) {
+  die $usage unless shift(@ARGV) eq '--';
+  @restoreArgs = @ARGV;
+}
+my ($list_args, $replay_args, $single_transaction) = split_restore_args(@restoreArgs);
 die "$me:\tUnable to find 'pg_dump' on the path.\n" if ! `pg_dump --version`;
 die "$me:\tUnable to find 'pg_restore' on the path.\n" if ! `pg_restore --version`;
 die "$me:\tUnable to open dump file '$dumpfile'.\n" if ! -r $dumpfile;
@@ -119,39 +150,29 @@ while(my $l = <DATA>) {
 # are part of PostGIS
 #
 
-if(!defined($POSTGIS_TOC)) {
-  print STDERR "  Writing manifest of things to read from dump file...\n"
-    if $DEBUG;
-
-  open( DUMP, '-|', 'pg_restore', '-f', '-', '-l', $dumpfile ) || die "$me:\tCannot open dump file '$dumpfile'\n";
-} else {
-  open( DUMP, '<' . $POSTGIS_TOC) || die "$me:\tCannot open TOC file '$POSTGIS_TOC'\n";
+# Discover the installation independently of every user selection, including
+# -L.  A list containing only application objects cannot identify PostGIS.
+$POSTGIS_SCHEMA //= postgis_schema();
+print STDERR "  Writing manifest of things to read from dump file...\n" if $DEBUG;
+my $dump;
+if ( defined($POSTGIS_TOC) && !@restoreArgs ) {
+  open($dump, '<', $POSTGIS_TOC) || die "$me: Cannot open TOC file '$POSTGIS_TOC': $!\n";
 }
-my $filter_schema = $POSTGIS_SCHEMA;
-my $srs_data = qr/ TABLE DATA ([^ ]*) spatial_ref_sys /;
-# Keep signature-only filtering when the archive cannot identify one schema.
-if ( !defined($filter_schema) ) {
-  my %srs_schemas;
-  while ( my $l = <DUMP> ) {
-    next if $l =~ /^\;/;
-    $srs_schemas{$1} = 1 if $l =~ $srs_data;
-  }
-  close(DUMP) || die "$me: pg_restore returned an error\n";
-  ($filter_schema) = keys %srs_schemas if keys(%srs_schemas) == 1;
-
-  # The schema-discovery pass must not retain every archive entry in memory.
-  if ( !defined($POSTGIS_TOC) ) {
-    open( DUMP, '-|', 'pg_restore', '-f', '-', '-l', $dumpfile ) || die "$me:\tCannot open dump file '$dumpfile'\n";
-  } else {
-    open( DUMP, '<' . $POSTGIS_TOC) || die "$me:\tCannot open TOC file '$POSTGIS_TOC'\n";
-  }
+else {
+  push @$list_args, '-L', $POSTGIS_TOC if defined($POSTGIS_TOC);
+  $dump = open_toc(@$list_args);
 }
 
-open( MANIFEST, ">$manifest" ) || die "$me:\tCannot open manifest file '$manifest'\n";
-while ( my $l = <DUMP> ) {
+my ($manifest_file, $manifest) = tempfile('postgis-restore-XXXXXX', TMPDIR => 1, UNLINK => 1);
+my ($table_toc, $table_toc_path);
+my $has_table_toc = 0;
+if ( $CONVERT_TO_TYPMOD ) {
+  ($table_toc, $table_toc_path) = tempfile(UNLINK => 1, TMPDIR => 1);
+}
+while ( my $l = <$dump> ) {
 
   next if $l =~ /^\;/;
-  my ($sigHR, $schema) = linesignature($l);
+  my ($sigHR, $schema) = linesignature($l, $POSTGIS_SCHEMA);
   next unless length($sigHR);
   my $sig = $sigHR;
   # always skip associated comments associated to objects,
@@ -161,32 +182,29 @@ while ( my $l = <DUMP> ) {
   # see https://trac.osgeo.org/postgis/ticket/5569#comment:16
   $sig =~ s/^SHELLTYPE/TYPE/g;
   $sig =~ s/\s//g;
-  $hasTopology = 1 if $sig eq 'SCHEMAtopology';
 
-	if ( not defined ($POSTGIS_SCHEMA) )
-	{
-		if ( $l =~ $srs_data )
-		{
-			$POSTGIS_SCHEMA = $1;
-			print STDERR "  Setting postgis schema to $POSTGIS_SCHEMA, as found in the dump\n"
-			  if $DEBUG;
-		}
-	}
-
+  # Skip the spatial_ref_sys definition, but keep its TABLE DATA: the
+  # target already has the table and the dump may contain custom SRIDs.
   # A schema-qualified signature must never match an application object.
   if ( $skip{"$schema:$sig"} ||
        ( $skip{$sig} &&
-         ( !defined($filter_schema) || $schema eq $filter_schema ||
+         ( $schema eq $POSTGIS_SCHEMA ||
            $schema eq 'topology' || $schema eq 'pg_catalog' || $schema eq '-' ) ) ) {
     print STDERR "SKIP: $sigHR\n" if $DEBUG;
     next
   }
   print STDERR "KEEP: $sigHR\n" if $DEBUG;
-  print MANIFEST $l;
+  print {$manifest_file} $l or die "$me: Cannot write manifest '$manifest': $!\n";
+  if ( $table_toc && $l =~ /^\d+; \d+ \d+ (?:TABLE (?!DATA )|COMMENT .* CONSTRAINT )/ ) {
+    # Read table definitions, partition attachments and comments on checks.
+    # Leave data out of the prepass, even for very large tables.
+    print {$table_toc} $l or die "$me: Cannot write table manifest: $!\n";
+    $has_table_toc = 1;
+  }
 
 }
-close(MANIFEST);
-close(DUMP) || die "$me: pg_restore returned an error\n";
+close($manifest_file) || die "$me: Cannot close manifest '$manifest': $!\n";
+close($dump) || die "$me: pg_restore returned an error\n";
 
 ######################################################################
 # Convert the dump file into an ASCII file, stripping out the
@@ -194,43 +212,58 @@ close(DUMP) || die "$me: pg_restore returned an error\n";
 #
 print STDERR "  Writing ASCII to stdout...\n"
   if $DEBUG;
-open( INPUT, '-|', 'pg_restore', '-f', '-', '-L', $manifest, $dumpfile ) || die "$me:\tCan't run pg_restore\n";
-
-if ( defined $POSTGIS_SCHEMA ) {
-  print STDOUT "SET search_path = \"" . $POSTGIS_SCHEMA . "\";\n";
+my $unconverted_tables = {};
+if ( $table_toc ) {
+  close($table_toc) || die "$me: could not write table manifest: $!\n";
+  $unconverted_tables = tables_to_keep($table_toc_path) if $has_table_toc;
 }
+open( INPUT, '-|', 'pg_restore', @$replay_args, '-f', '-', '-L', $manifest, '--', $dumpfile )
+  || die "$me:\tCan't run pg_restore\n";
 
-#
-# Disable topology metadata tables triggers to allow for population
-# in arbitrary order.
-#
-if ( $hasTopology ) {
-  print STDOUT "ALTER TABLE topology.layer DISABLE TRIGGER ALL;\n";
-}
+# Keep catalog preparation and cleanup in the same transaction as replay.
+# The native transaction flag was validated while selecting the TOC.
+print STDOUT "BEGIN;\n" if $single_transaction;
 
-# Drop the spatial_ref_sys_srid_check to allow for custom invalid SRIDs in the dump
-print STDOUT "ALTER TABLE spatial_ref_sys DROP constraint "
-           . "spatial_ref_sys_srid_check;\n";
-# Drop the spatial_ref_sys primary key to allow for SRID conversions
-# which possibly end up taking the same spot
-print STDOUT "ALTER TABLE spatial_ref_sys DROP constraint "
-           . "spatial_ref_sys_pkey;\n";
-
-# Backup entries found in new spatial_ref_sys for later updating the
-print STDOUT "CREATE TEMP TABLE _pgis_restore_spatial_ref_sys AS "
-            ."SELECT * FROM spatial_ref_sys;\n";
-print STDOUT "DELETE FROM spatial_ref_sys;\n";
+# Prepare PostGIS tables only when replay emits their data.
+my ($restore_srs, $restore_topology, $restore_layer);
+(my $quoted_schema = $POSTGIS_SCHEMA) =~ s/"/""/g;
+my $postgis_prefix = qq{"$quoted_schema".};
+my $srs_table = $postgis_prefix . 'spatial_ref_sys';
+print STDOUT "SET search_path = \"$quoted_schema\";\n";
 
 my $inCopy;
+my $standard_strings = 1;
+my %table_geom_columns;
 while( my $l = <INPUT> ) {
-  if ( $l =~ /^COPY .+ FROM stdin;$/ ) {
-    $inCopy = 1;
-  }
-  elsif ( $inCopy && $l =~ /^\\\.$/ ) {
-    $inCopy = 0;
+  # COPY rows are data even when a text field looks like SQL or a dump
+  # header. The spatial_ref_sys block below consumes its own COPY data.
+  if ( $inCopy ) {
+    print STDOUT $l;
+    $inCopy = 0 if $l =~ /^\\\.$/;
+    next;
   }
 
-  next if !$inCopy && $l =~ /^ *--/;
+  if ( $l =~ /^(?:INSERT INTO|COMMENT ON|CREATE (?:FUNCTION|PROCEDURE|(?:MATERIALIZED )?VIEW)) / ) {
+    copy_statement($l, $standard_strings);
+    next;
+  }
+  $standard_strings = $1 eq 'on' if $l =~ /^SET standard_conforming_strings = (on|off);$/;
+
+  if ( $l =~ /^-- Data for Name: (spatial_ref_sys|layer|topology); Type: TABLE DATA; Schema: (.*); Owner: / ) {
+    my ($table, $schema) = ($1, $2);
+    if ( $table eq 'spatial_ref_sys' && $schema eq $POSTGIS_SCHEMA && !$restore_srs ) {
+      prepare_spatial_ref_sys($srs_table);
+      $restore_srs = 1;
+    }
+    elsif ( $schema eq 'topology' ) {
+      if ( $table eq 'layer' && !$restore_layer ) {
+        prepare_topology_layer();
+        $restore_layer = 1;
+      }
+      $restore_topology = 1 if $table eq 'topology';
+    }
+  }
+  next if $l =~ /^ *--/;
 
   if ( $l =~ /^SET search_path/ ) {
     $l =~ s/; *$/, public;/;
@@ -314,46 +347,28 @@ while( my $l = <INPUT> ) {
   # );
   #
   #
-  elsif ( $l =~ /CREATE TABLE *([^ ,]*)/)
+  elsif ( $l =~ $create_table )
   {
-    print STDOUT $l;
-    while( my $subline = <INPUT>)
-    {
-      if ( $subline =~ /CONSTRAINT "?enforce_dims_/i ) {
-        $subline =~ s/\bndims\(/st_ndims(/;
-      }
-      if ( $subline =~ /CONSTRAINT "?enforce_srid_/i ) {
-        $subline =~ s/\bsrid\(/st_srid(/;
-        if ( $subline =~ /=\s\(?([-0-9][0-9]*)\)/ ) {
-          my $oldsrid = $1;
-          my $newsrid = clamp_srid($oldsrid);
-          $subline =~ s/=\s*(\(?)[-0-9][0-9]*/= $1$newsrid/;
-        } else {
-          print STDERR "WARNING: could not find SRID value in: $subline";
-        }
-      }
-      print STDOUT $subline;
-      last if $subline =~ /;[\t ]*$/;
-    }
+    print STDOUT rewrite_table_spatial_constraints(
+      \%table_geom_columns, $unconverted_tables, read_statement(\*INPUT, $l));
     next;
   }
 
-  # Parse comments, to avoid skipping quoted comments
-  # See http://trac.osgeo.org/postgis/ticket/2759
-  elsif ( $l =~ /^COMMENT ON .* IS '(.*)/)
+  elsif ( $l =~ /^ALTER TABLE / )
   {
-    print STDOUT $l;
-    while( my $subline = <INPUT>)
-    # A comment ends with an odd number of single quotes and a semicolon
+    my @sublines = read_statement(\*INPUT, $l);
+    for my $subline (@sublines)
     {
-      print STDOUT $subline;
-      last if ( $subline !~ /('*)[\t ]*;[\t ]*$/ || length($1) % 2 == 0)
+      rewrite_legacy_spatial_constraint(\$subline)
+        if $subline =~ /\bADD CONSTRAINT /;
     }
+    print STDOUT @sublines;
     next;
   }
 
   # Clamp SRIDS in spatial_ref_sys
-  elsif ( $l =~ /COPY spatial_ref_sys /)
+  elsif ( $l =~ /^COPY (?:($ident)\.)?spatial_ref_sys / &&
+          (!defined($1) || normalize_sql_identifier($1) eq ($POSTGIS_SCHEMA // 'public')) )
   {
     print STDOUT $l;
     while( my $subline = <INPUT>)
@@ -364,57 +379,235 @@ while( my $l = <INPUT> ) {
           $subline =~ s/^[0-9]*\t/${newsrid}\t/;
       }
       print STDOUT $subline;
-      last if $subline =~ /^\\.$/;
+      last if $subline =~ /^\\\.$/;
     }
     next;
   }
 
+  $inCopy = 1 if $l =~ /^COPY .+ FROM stdin;$/;
   print STDOUT $l;
 
 }
+close(INPUT) || die "$me: pg_restore returned an error\n";
 
-if ( defined $POSTGIS_SCHEMA ) {
-  print STDOUT "SET search_path = \"" . $POSTGIS_SCHEMA . "\";\n";
-}
+print STDOUT "SET search_path = \"$quoted_schema\";\n";
 
-if ( $hasTopology ) {
-
-  # Re-enable topology.layer table triggers
+if ( $restore_layer ) {
   print STDOUT "ALTER TABLE topology.layer ENABLE TRIGGER ALL;\n";
-
+}
+if ( $restore_topology ) {
   # Update topology SRID from geometry_columns view.
   # This is mainly to fix srids of -1
   # May be worth providing a "populate_topology_topology"
   print STDOUT "UPDATE topology.topology t set srid = g.srid "
-             . "FROM geometry_columns g WHERE t.name = g.f_table_schema "
+             . "FROM ${postgis_prefix}geometry_columns g WHERE t.name = g.f_table_schema "
              . "AND g.f_table_name = 'face' and f_geometry_column = 'mbr';\n";
 
 }
 
-# Update spatial_ref_sys with entries found in new table
-print STDOUT "UPDATE spatial_ref_sys o set auth_name = n.auth_name, "
-           . "auth_srid = n.auth_srid, srtext = n.srtext, "
-           . "proj4text = n.proj4text FROM "
-           . "_pgis_restore_spatial_ref_sys n WHERE o.srid = n.srid;\n";
-# Insert entries only found in new table
-print STDOUT "INSERT INTO spatial_ref_sys SELECT * FROM "
-           . "_pgis_restore_spatial_ref_sys n WHERE n.srid "
-           . "NOT IN ( SELECT srid FROM spatial_ref_sys );\n";
-# DROP TABLE _pgis_restore_spatial_ref_sys;
-print STDOUT "DROP TABLE _pgis_restore_spatial_ref_sys;\n";
-
-# Try re-enforcing spatial_ref_sys_srid_check, would fail if impossible
-# but you'd still have your data
-print STDOUT "ALTER TABLE spatial_ref_sys ADD constraint "
-           . "spatial_ref_sys_srid_check check "
-           . "( srid > 0 and srid < " . ($SRID_USER_MAXIMUM+1) ." ) ;\n";
-# Try re-enforcing spatial_ref_sys primary key, would fail if impossible
-# but you'd still have your data
-print STDOUT "ALTER TABLE spatial_ref_sys ENABLE TRIGGER ALL;\n";
-print STDOUT "ALTER TABLE spatial_ref_sys ADD PRIMARY KEY(srid);\n";
-
-
+finish_spatial_ref_sys($srs_table) if $restore_srs;
+print STDOUT "COMMIT;\n" if $single_transaction;
 print STDERR "Done.\n";
+
+sub open_toc {
+  open(my $toc, '-|', 'pg_restore', '-l', @_, '-f', '-', '--', $dumpfile)
+    || die "$me: Cannot open dump file '$dumpfile'\n";
+  return $toc;
+}
+
+sub postgis_schema {
+  my $toc = open_toc();
+  my (%tables, %data, %scripts, $extension);
+  while ( my $line = <$toc> ) {
+    next unless $line =~ s/^\d+; \d+ \d+ //;
+    # A script installation owns both the table and the PostGIS functions.
+    # An extension dump contains its configuration data but no CREATE TABLE.
+    $scripts{$1} = 1 if $line =~ /^FUNCTION (.+) postgis_full_version\(\) /;
+    $extension = 1 if $line =~ /^EXTENSION - postgis /;
+    $data{$1} = 1 if $line =~ /^TABLE DATA (.+) spatial_ref_sys /;
+    $tables{$1} = 1 if $line =~ /^TABLE (?!DATA )(.+) spatial_ref_sys /;
+  }
+  close($toc) || die "$me: pg_restore returned an error\n";
+
+  my @schemas = $extension ? grep { !$tables{$_} } keys %data : keys %scripts;
+  # Partial and old dumps may contain only the catalog data. Use the
+  # conventional public schema to disambiguate only in that case.
+  if ( !$extension && !@schemas ) {
+    @schemas = keys %data;
+    return 'public' if $data{public};
+  }
+  die "$me: Cannot identify the PostGIS schema, specify it with -s\n" if @schemas > 1;
+  return $schemas[0] // 'public';
+}
+
+sub split_restore_args {
+  my @args = @_;
+  my (@list, @replay);
+  my $single_transaction = 0;
+  my $has_list = defined($POSTGIS_TOC);
+  # Apply the complete selection once, while building the manifest.
+  # Replaying individual selectors would intersect that result with a
+  # second selection, after pg_restore has already consumed --filter=-.
+  my %select = map { $_ => 1 } qw(filter index schema exclude-schema function
+      table trigger use-list strict-names);
+  # Match pg_restore's option operands so a name or path is never treated
+  # as a flag. pg_restore itself evaluates the selection and its ordering.
+  my @values = qw(dbname file format filter host index jobs port schema exclude-schema
+      function role restrict-key section superuser table transaction-size trigger use-list username);
+  while ( @args ) {
+    my $arg = shift @args;
+    if ( $arg =~ /^--([^=]+)(=.*)?$/s ) {
+      my ($name, $attached) = ($1, $2);
+      die "$me: pg_restore option '$arg' does not produce restore SQL\n"
+        if grep { index($_, $name) == 0 } qw(dbname file list help version);
+      my ($value_option) = grep { index($_, $name) == 0 } @values;
+      if ( ($value_option // '') eq 'use-list' ) {
+        die "$me: Use one form of -L/--use-list\n" if $has_list++;
+      }
+      if ( !defined($attached) && $name =~ /^verb(?:o(?:s(?:e)?)?)?$/ ) {
+        push @replay, $arg;
+      }
+      elsif ( length($name) >= 2 && index('single-transaction', $name) == 0 ) {
+        push @list, $arg;
+        $single_transaction = 1;
+      }
+      else {
+        my @option = ($arg);
+        if ( $value_option && !defined($attached) ) {
+          die "$me: Missing operand for $arg\n" unless @args;
+          push @option, shift @args;
+        }
+        push @list, @option;
+        push @replay, @option unless $select{$value_option // $name};
+      }
+    }
+    elsif ( $arg =~ /^-([^-].*)$/s ) {
+      my $bundle = $1;
+      my ($list_flags, $replay_flags) = ('', '');
+      my (@operand, @replay_operand);
+      while ( length $bundle ) {
+        my $flag = substr($bundle, 0, 1, '');
+        die "$me: pg_restore option '-$flag' does not produce restore SQL\n"
+          if $flag =~ /^[dflV?]$/;
+        die "$me: Use one form of -L/--use-list\n"
+          if $flag eq 'L' && $has_list++;
+        $list_flags .= $flag unless $flag eq 'v';
+        my $selection = $flag =~ /^[ILnNPTt]$/;
+        $replay_flags .= $flag unless $flag eq '1' || $selection;
+        $single_transaction = 1 if $flag eq '1';
+        if ( $flag =~ /^[FhIjLnNPpSTtU]$/ ) {
+          $list_flags .= $bundle;
+          $replay_flags .= $bundle unless $selection;
+          if ( !length $bundle ) {
+            die "$me: Missing operand for -$flag\n" unless @args;
+            @operand = (shift @args);
+            @replay_operand = @operand unless $selection;
+          }
+          last;
+        }
+      }
+      push @list, '-' . $list_flags, @operand if length $list_flags;
+      push @replay, '-' . $replay_flags, @replay_operand if length $replay_flags;
+    }
+    else {
+      die "$me: Expected a pg_restore option, got '$arg'\n";
+    }
+  }
+  return (\@list, \@replay, $single_transaction);
+}
+
+# A pg_dump statement can contain multiline strings that look like SQL or
+# dump headers (#2759). Copy through its first unquoted semicolon.
+sub copy_statement {
+  my ($line, $standard_strings) = @_;
+  my $quote = '';
+  my $escape;
+  while ( defined($line) ) {
+    print STDOUT $line;
+    while ( $line =~ /(\b[Ee])?(['";\\]|(?<![\w\$])\$(?:[a-zA-Z_]\w*)?\$)/g ) {
+      my ($prefix, $token) = ($1, $2);
+      if ( length $quote ) {
+        if ( $escape && $token eq '\\' ) {
+          pos($line)++ if pos($line) < length($line);
+        }
+        elsif ( $token eq $quote ) {
+          if ( substr($line, pos($line), 1) eq $quote ) {
+            pos($line)++;
+          } else {
+            $quote = '';
+          }
+        }
+      }
+      elsif ( length($token) > 1 ) {
+        # Only the identical dollar tag can close this literal.
+        my $end = index($line, $token, pos($line));
+        while ( $end < 0 ) {
+          $line = <INPUT>;
+          die "$me: Incomplete dollar-quoted string in restore SQL\n" unless defined $line;
+          print STDOUT $line;
+          $end = index($line, $token);
+        }
+        pos($line) = $end + length($token);
+      }
+      elsif ( $token eq ';' ) {
+        return;
+      }
+      elsif ( $token ne '\\' ) {
+        $quote = $token;
+        $escape = $token eq "'" && (!$standard_strings || $prefix);
+      }
+    }
+    $line = <INPUT>;
+  }
+}
+
+sub prepare_topology_layer {
+  # Topology metadata can be loaded in arbitrary order.
+  print STDOUT "ALTER TABLE topology.layer DISABLE TRIGGER ALL;\n";
+}
+
+sub prepare_spatial_ref_sys {
+  my ($table) = @_;
+
+  # Drop the spatial_ref_sys_srid_check to allow for custom invalid SRIDs in the dump
+  print STDOUT "ALTER TABLE $table DROP constraint "
+             . "spatial_ref_sys_srid_check;\n";
+  # Drop the spatial_ref_sys primary key to allow for SRID conversions
+  # which possibly end up taking the same spot
+  print STDOUT "ALTER TABLE $table DROP constraint "
+             . "spatial_ref_sys_pkey;\n";
+
+  # Backup entries found in new spatial_ref_sys for later updating the
+  print STDOUT "CREATE TEMP TABLE _pgis_restore_spatial_ref_sys AS "
+              ."SELECT * FROM $table;\n";
+  print STDOUT "DELETE FROM $table;\n";
+}
+
+sub finish_spatial_ref_sys {
+  my ($table) = @_;
+
+  # Update spatial_ref_sys with entries found in new table
+  print STDOUT "UPDATE $table o set auth_name = n.auth_name, "
+             . "auth_srid = n.auth_srid, srtext = n.srtext, "
+             . "proj4text = n.proj4text FROM "
+             . "_pgis_restore_spatial_ref_sys n WHERE o.srid = n.srid;\n";
+  # Insert entries only found in new table
+  print STDOUT "INSERT INTO $table SELECT * FROM "
+             . "_pgis_restore_spatial_ref_sys n WHERE n.srid "
+             . "NOT IN ( SELECT srid FROM $table );\n";
+  # DROP TABLE _pgis_restore_spatial_ref_sys;
+  print STDOUT "DROP TABLE _pgis_restore_spatial_ref_sys;\n";
+
+  # Try re-enforcing spatial_ref_sys_srid_check, would fail if impossible
+  # but you'd still have your data
+  print STDOUT "ALTER TABLE $table ADD constraint "
+             . "spatial_ref_sys_srid_check check "
+             . "( srid > 0 and srid < " . ($SRID_USER_MAXIMUM+1) ." ) ;\n";
+  # Try re-enforcing spatial_ref_sys primary key, would fail if impossible
+  # but you'd still have your data
+  print STDOUT "ALTER TABLE $table ENABLE TRIGGER ALL;\n";
+  print STDOUT "ALTER TABLE $table ADD PRIMARY KEY(srid);\n";
+}
 
 ######################################################################
 # Strip a dump file manifest line down to the unique elements of
@@ -422,9 +615,10 @@ print STDERR "Done.\n";
 #
 sub linesignature {
 
-  my $line = shift;
+  my ($line, $postgis_schema) = @_;
   my $sig;
   my $schema = '-';
+  my $namespace = defined($postgis_schema) ? qr/(?:\Q$postgis_schema\E|\S+)/ : qr/\S+/;
 
   $line =~ s/\n$//;
   $line =~ s/\r$//;
@@ -435,12 +629,12 @@ sub linesignature {
   $line =~ s/SEQUENCE SET/SEQUENCE_SET/;
   $line =~ s/SEQUENCE OWNED BY/SEQUENCE/;
 
-  if( $line =~ /^(\d+)\; (\d+) (\d+) FK (\w+) (\S+) (.*) (\w*)/ ) {
+  if( $line =~ /^(\d+)\; (\d+) (\d+) FK (\w+) ($namespace) (.*) (\w*)/ ) {
     $sig = "FK " . $4 . " " . $6;
     $schema = $5;
   }
   # We strip argument names from function/procedure comments
-  elsif ( $line =~ /COMMENT (\S+) (FUNCTION|PROCEDURE) ([^\(]*)\((.*)\)/ )
+  elsif ( $line =~ /COMMENT ($namespace) (FUNCTION|PROCEDURE) ([^\(]*)\((.*)\)/ )
   {
     ($schema, my $kind, my $name, my $args) = ($1, $2, $3, $4);
     my @args = split('\s*,\s*', $args);
@@ -456,7 +650,7 @@ sub linesignature {
   elsif( $line =~ /^(\d+)\; (\d+) (\d+) (\w+) - (\w+) (.*) (\w*)/ ) {
     $sig = $4 . " " . $5 . " " . $6;
   }
-  elsif( $line =~ /^(\d+)\; (\d+) (\d+) (\w+) (\S+) (.*) (\w*)/ ) {
+  elsif( $line =~ /^(\d+)\; (\d+) (\d+) (\w+) ($namespace) (.*) (\w*)/ ) {
     $sig = $4 . " " . $6;
     # Legacy operator-family signatures already include their schema in $sig.
     $schema = $5 unless $4 eq 'OPERATOR' && $5 eq 'FAMILY';
@@ -600,6 +794,279 @@ sub strip_argument_names {
 	}
 	#print "XXX striped: " . join(',', @out) . "\n";
 	return @out;
+}
+
+sub normalize_sql_identifier
+{
+	my $ident = shift;
+	if ( $ident =~ /^"(.*)"$/s )
+	{
+		$ident = $1;
+		$ident =~ s/""/"/g;
+		return $ident;
+	}
+	return lc($ident);
+}
+
+sub normalize_table_name
+{
+	my ($schema, $table) = @_;
+	return (defined($schema) ? normalize_sql_identifier($schema) : '') . "\0" .
+		normalize_sql_identifier($table);
+}
+
+# Read one statement in pg_restore's line-oriented SQL output.
+sub read_statement
+{
+	my ($input, $line) = @_;
+	my @lines = ($line);
+	while ( $lines[-1] !~ /;[\t ]*$/ && defined($line = <$input>) )
+	{
+		push @lines, $line;
+	}
+	return @lines;
+}
+
+sub parent_tables
+{
+	my (@lines) = @_;
+	for my $line (@lines)
+	{
+		next unless $line =~ /^(?:\) )?INHERITS \(((?:$ident\.)?$ident(?:, (?:$ident\.)?$ident)*)\)/;
+		my $list = $1;
+		my @parents;
+		while ( $list =~ /$table_name/g )
+		{
+			push @parents, normalize_table_name($1, $2);
+		}
+		return @parents;
+	}
+	return ();
+}
+
+# A child with multiple parents must merge columns with identical typmods.
+# Preserve its whole inheritance family rather than changing a parent before
+# finding a conflicting sibling. Scan only table definitions, never table data.
+sub tables_to_keep
+{
+	my ($toc) = @_;
+	open(my $input, '-|', 'pg_restore', '--schema-only', '-f', '-', '-L', $toc, '--', $dumpfile)
+		|| die "$me: can't inspect archive table definitions: $!\n";
+	my (%related, %seen, %keep);
+	while ( my $line = <$input> )
+	{
+		# A later COMMENT ON CONSTRAINT needs the named CHECK to survive.
+		# Keep the table and its inheritance family in their original form.
+		if ( $line =~ /^COMMENT ON CONSTRAINT ($ident) ON $table_name IS / )
+		{
+			my ($constraint, $schema, $table) = ($1, $2, $3);
+			if ( normalize_sql_identifier($constraint) =~ /^enforce_(?:dims|geotype|srid)_/i )
+			{
+				$keep{normalize_table_name($schema, $table)} = 1;
+			}
+			next;
+		}
+		if ( $line =~ /^ALTER TABLE (?:ONLY )?(?:$ident\.)?$ident ATTACH PARTITION $table_name / )
+		{
+			$keep{normalize_table_name($1, $2)} = 1;
+		}
+		next unless $line =~ /$create_table$table_name(?=\s|\()/;
+		my $table = normalize_table_name($1, $2);
+		$seen{$table} = 1;
+		my @lines = read_statement($input, $line);
+		my @parents = parent_tables(@lines);
+		$keep{$table} = 1 if @parents > 1 || grep { /^(?:\) )?PARTITION (?:BY|OF) / } @lines;
+		for my $parent (@parents)
+		{
+			push @{$related{$table}}, $parent;
+			push @{$related{$parent}}, $table;
+		}
+	}
+	close($input) || die "$me: pg_restore could not inspect archive table definitions\n";
+
+	# A filtered restore may leave an inheritance parent outside the archive.
+	my @pending = (keys %keep, grep { !$seen{$_} } keys %related);
+	%keep = ();
+	while ( @pending )
+	{
+		my $table = pop @pending;
+		next if $keep{$table};
+		$keep{$table} = 1;
+		push @pending, @{$related{$table}} if $related{$table};
+	}
+	return \%keep;
+}
+
+sub rewrite_legacy_spatial_constraint
+{
+	my $line = shift;
+	return unless $$line =~ /^\s*(?:ALTER TABLE (?:ONLY )?(?:$ident\.)?$ident ADD )?(?:ADD )?CONSTRAINT "?enforce_(dims|srid)_/i;
+	if ( lc($1) eq 'dims' )
+	{
+		$$line =~ s/\bndims(?=\()/st_ndims/;
+		return;
+	}
+
+	$$line =~ s/\bsrid(?=\()/st_srid/;
+	if ( $$line =~ /\bst_srid\(\s*$ident\s*\)\s*=\s*\(?\s*(-?[0-9]+)/i )
+	{
+		my ($oldsrid, $offset, $length) = ($1, $-[1], $+[1] - $-[1]);
+		substr($$line, $offset, $length, clamp_srid($oldsrid));
+	}
+	else
+	{
+		print STDERR "WARNING: could not find SRID value in: $$line";
+	}
+}
+
+sub eligible_typmod
+{
+	my ($col_info, $constr) = @_;
+	return undef unless defined $constr;
+	return undef if $constr->{'ambiguous'};
+	return undef unless defined $constr->{'dims'};
+	return undef unless defined $constr->{'geotype'};
+	return undef unless defined $constr->{'srid'};
+
+	if ( $constr->{'srid'} == 0 )
+	{
+		print STDERR "  Leaving $col_info->{'name'} as constraint-based geometry: SRID 0 does not constrain typmod SRIDs\n" if $DEBUG;
+		return undef;
+	}
+	if ( $constr->{'dims'} != 2 )
+	{
+		print STDERR "  Leaving $col_info->{'name'} as constraint-based geometry: only 2D typmod conversion is supported\n" if $DEBUG;
+		return undef;
+	}
+
+	my $geotype = $constr->{'geotype'};
+	# Geometry typmods accept promoted singleton values for multi types,
+	# and GEOMETRYCOLLECTION typmods accept multi-geometries. Removing
+	# those exact-type checks would broaden the restored column. Convert
+	# only the three simple single-geometry types. POINT typmods also
+	# normalize MULTIPOINT EMPTY to POINT EMPTY.
+	if ( $geotype ne 'POINT' && $geotype ne 'LINESTRING' && $geotype ne 'POLYGON' )
+	{
+		print STDERR "  Leaving $col_info->{'name'} as constraint-based geometry: exact type equivalence is not supported for $geotype\n" if $DEBUG;
+		return undef;
+	}
+
+	return $geotype . ',' . $constr->{'srid'};
+}
+
+sub rewrite_table_spatial_constraints
+{
+	my ($table_geom_columns_ref, $unconverted_tables, @sublines) = @_;
+	my $table_key;
+	if ( $sublines[0] =~ /$create_table$table_name(?=\s|\()/ )
+	{
+		$table_key = normalize_table_name($1, $2);
+	}
+
+	for my $line (@sublines)
+	{
+		rewrite_legacy_spatial_constraint(\$line);
+	}
+	return @sublines unless $CONVERT_TO_TYPMOD && defined $table_key &&
+		!$unconverted_tables->{$table_key};
+
+	my (%columns, %constraints, @output);
+	my $schema = $POSTGIS_SCHEMA // 'public';
+	my $quoted_schema = $schema;
+	$quoted_schema =~ s/"/""/g;
+	my $postgis_prefix = qr/(?:(?-i:\Q$schema\E|"\Q$quoted_schema\E")\.)?/;
+	my %constraint_patterns = (
+		dims => qr/\(\s*(?:$postgis_prefix)st_ndims\(\s*($ident)\s*\)\s*=\s*(\(?[0-9]+\)?)\s*\)/i,
+		geotype => qr/\(\s*\(\s*(?:$postgis_prefix)geometrytype\(\s*($ident)\s*\)\s*=\s*'([^']+)'::text\s*\)\s+OR\s+\(\s*($ident)\s+IS\s+NULL\s*\)\s*\)/i,
+		srid => qr/\(\s*(?:$postgis_prefix)st_srid\(\s*($ident)\s*\)\s*=\s*(\(?[0-9]+\)?)\s*\)/i,
+	);
+
+	for (my $i = 0; $i <= $#sublines; $i++)
+	{
+		my $subline = $sublines[$i];
+
+		if ( $subline =~ /^(\s*)($ident)\s+((?:$postgis_prefix)geometry)((?:\s+(?!\(|\[)\S.*?)?\s*,?\s*)$/i &&
+		     $2 !~ /^(?:CONSTRAINT|CHECK|UNIQUE|PRIMARY|FOREIGN|EXCLUDE|LIKE)$/i )
+		{
+			$columns{normalize_sql_identifier($2)} = {
+				'index' => $i,
+				'indent' => $1,
+				'name' => $2,
+				'type' => $3,
+				'suffix' => $4
+			};
+		}
+
+		next unless $subline =~ /^\s*CONSTRAINT "?enforce_(dims|geotype|srid)_.*? CHECK \((.*)\)\s*,?\s*$/i;
+		my ($kind, $expr) = (lc($1), $2);
+		next unless $expr =~ /^$constraint_patterns{$kind}$/;
+		my ($col, $value, $null_col) = ($1, $2, $3);
+		$value =~ s/[()]//g if $kind ne 'geotype';
+		$col = normalize_sql_identifier($col);
+		next if defined $null_col && $col ne normalize_sql_identifier($null_col);
+		my $constraint = $constraints{$col} //= {};
+		$constraint->{'ambiguous'} = 1 if defined $constraint->{$kind};
+		$constraint->{$kind} = $value;
+		$constraint->{lines}{$kind} = $i;
+	}
+
+	# A convertible family has at most one direct parent for each table.
+	my ($parent) = parent_tables(@sublines);
+	my %inherited_type = defined $parent ? %{$table_geom_columns_ref->{$parent} // {}} : ();
+	$table_geom_columns_ref->{$table_key} = { %inherited_type };
+
+	foreach my $col (keys %columns)
+	{
+		my $local_typmod = eligible_typmod($columns{$col}, $constraints{$col});
+		my $target_typmod;
+
+		if ( defined $inherited_type{$col} )
+		{
+			if ( $inherited_type{$col} eq '' )
+			{
+				print STDERR "  Leaving $columns{$col}{'name'} as constraint-based geometry: inherited parent column is unconverted\n" if $DEBUG;
+				$table_geom_columns_ref->{$table_key}{$col} = '';
+				next;
+			}
+			$target_typmod = $inherited_type{$col};
+		}
+		else
+		{
+			$target_typmod = $local_typmod;
+		}
+
+		if ( !defined $target_typmod )
+		{
+			$table_geom_columns_ref->{$table_key}{$col} = '';
+			next;
+		}
+
+		$sublines[$columns{$col}{'index'}] =
+			$columns{$col}{'indent'} . $columns{$col}{'name'} . ' ' .
+			$columns{$col}{'type'} . '(' . $target_typmod . ')' .
+			$columns{$col}{'suffix'};
+		if ( defined $local_typmod && $local_typmod eq $target_typmod )
+		{
+			undef $sublines[$_] for values %{$constraints{$col}{lines}};
+		}
+		$table_geom_columns_ref->{$table_key}{$col} = $target_typmod;
+		print STDERR "  Converted $columns{$col}{'name'} to typmod geometry($target_typmod)\n" if $DEBUG;
+	}
+
+	foreach my $subline (@sublines)
+	{
+		push @output, $subline if defined $subline;
+	}
+
+	for (my $i = 1; $i <= $#output; $i++)
+	{
+		if ( $output[$i] =~ /^\)(?:\s|;|$)/ && $output[$i - 1] =~ /,\s*$/ )
+		{
+			$output[$i - 1] =~ s/,\s*$/\n/;
+		}
+	}
+
+	return @output;
 }
 
 
@@ -827,7 +1294,6 @@ SHELLTYPE geometry
 SHELLTYPE gidx
 SHELLTYPE raster
 SHELLTYPE spheroid
-TABLEDATA spatial_ref_sys
 topology:TABLE layer
 TABLE spatial_ref_sys
 topology:TABLE topology

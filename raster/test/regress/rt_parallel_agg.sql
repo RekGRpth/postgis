@@ -80,6 +80,8 @@ SELECT 'countagg_null_parameter_mismatch',
 CALL p_force_parallel_mode('off');
 SET max_parallel_workers_per_gather = 0;
 
+-- The mask selects -10 and id from the top row. Sample whole tiles across
+-- the table so several workers see them without rasterizing 20,000 masks.
 CREATE TEMP TABLE raster_parallel_agg_serial AS
 SELECT
 	ST_RasterExtent(ST_SetUpperLeft(rast, (id - 1) * 2, (id - 1) * 4)) AS grid_extent,
@@ -88,7 +90,11 @@ SELECT
 	ST_CountAgg(rast, TRUE) AS count_default_band,
 	ST_SummaryStatsAgg(rast, 1, TRUE, 1) AS stats_full,
 	ST_SummaryStatsAgg(rast, TRUE, 1) AS stats_default_band,
-	ST_SummaryStatsAgg(rast, 1, TRUE) AS stats_default_sample
+	ST_SummaryStatsAgg(rast, 1, TRUE) AS stats_default_sample,
+	ST_CountAgg(rast, ST_MakeEnvelope(0, 9, 2, 10), 1, TRUE, FALSE)
+		FILTER (WHERE id % 100 = 0) AS masked_count,
+	ST_SummaryStatsAgg(rast, ST_MakeEnvelope(0, 9, 2, 10), 1, TRUE, FALSE)
+		FILTER (WHERE id % 100 = 0) AS masked
 FROM raster_parallel_agg_test;
 
 CALL p_force_parallel_mode('on');
@@ -104,6 +110,11 @@ SELECT 'countagg_plan',
 SELECT 'summarystatsagg_plan',
 	qnodes('SELECT ST_SummaryStatsAgg(rast, 1, TRUE, 1) FROM raster_parallel_agg_test');
 
+SELECT 'masked_stats_plan',
+	qnodes('SELECT ST_CountAgg(rast, ST_MakeEnvelope(0, 9, 2, 10), 1, TRUE, FALSE),
+		ST_SummaryStatsAgg(rast, ST_MakeEnvelope(0, 9, 2, 10), 1, TRUE, FALSE)
+		FILTER (WHERE id % 100 = 0) FROM raster_parallel_agg_test');
+
 -- Different origins force each worker to track its own grid offsets.
 SELECT 'rasterextent_plan',
 	qnodes('SELECT ST_RasterExtent(ST_SetUpperLeft(rast, (id - 1) * 2, (id - 1) * 4))
@@ -117,7 +128,11 @@ WITH parallel_result AS (
 		ST_CountAgg(rast, TRUE) AS count_default_band,
 		ST_SummaryStatsAgg(rast, 1, TRUE, 1) AS stats_full,
 		ST_SummaryStatsAgg(rast, TRUE, 1) AS stats_default_band,
-		ST_SummaryStatsAgg(rast, 1, TRUE) AS stats_default_sample
+		ST_SummaryStatsAgg(rast, 1, TRUE) AS stats_default_sample,
+		ST_CountAgg(rast, ST_MakeEnvelope(0, 9, 2, 10), 1, TRUE, FALSE)
+			FILTER (WHERE id % 100 = 0) AS masked_count,
+		ST_SummaryStatsAgg(rast, ST_MakeEnvelope(0, 9, 2, 10), 1, TRUE, FALSE)
+			FILTER (WHERE id % 100 = 0) AS masked
 	FROM raster_parallel_agg_test
 )
 SELECT 'parallel_results',
@@ -132,7 +147,13 @@ SELECT 'parallel_results',
 	(p.stats_full).min = (s.stats_full).min,
 	(p.stats_full).max = (s.stats_full).max,
 	p.stats_default_band = p.stats_full,
-	p.stats_default_sample = p.stats_full
+	p.stats_default_sample = p.stats_full,
+	p.masked_count = 400 AND p.masked_count = s.masked_count,
+	(p.masked).count = 400 AND (p.masked).count = (s.masked).count,
+	(p.masked).sum = 2008000 AND (p.masked).sum = (s.masked).sum,
+	(p.masked).mean = (s.masked).mean,
+	abs((p.masked).stddev - (s.masked).stddev) < 1e-8,
+	(p.masked).min = -10 AND (p.masked).max = 20000
 FROM parallel_result p, raster_parallel_agg_serial s;
 
 -- Exercise partial states containing only NULL or NODATA rasters.
@@ -203,6 +224,223 @@ DROP TABLE distribution_parallel;
 DROP VIEW raster_distributions;
 
 DROP TABLE raster_parallel_sample_test;
+
+-- ST_Union parallel aggregation across workers.
+SELECT 'union_catalog',
+	count(*) FILTER (
+		WHERE a.aggcombinefn <> 0::oid
+			AND a.aggserialfn <> 0::oid
+			AND a.aggdeserialfn <> 0::oid
+	),
+	count(*)
+FROM pg_proc p
+JOIN pg_aggregate a ON a.aggfnoid = p.oid
+WHERE pg_function_is_visible(p.oid)
+	AND p.proname = 'st_union'
+	AND p.prokind = 'a'
+	AND a.aggfnoid::regprocedure::text LIKE 'st_union(raster%';
+
+CREATE TABLE raster_parallel_union_test AS
+SELECT
+	id,
+	ST_SetValue(
+		ST_SetValue(
+			ST_SetUpperLeft(
+				CASE
+					WHEN id % 5 = 0 THEN
+						ST_AddBand(
+							ST_AddBand(
+								ST_MakeEmptyRaster(4, 4, 0, 4, 1, -1, 0, 0, 0),
+								1, '16BSI'::text, (id % 17)::double precision, -999
+							),
+							2, '32BF'::text, (id % 13)::double precision * 0.5, -1
+						)
+					WHEN id % 5 = 1 THEN
+						ST_AddBand(
+							ST_MakeEmptyRaster(4, 4, 0, 4, 1, -1, 0, 0, 0),
+							1, '8BUI'::text, (id % 11)::double precision, 255
+						)
+					ELSE
+						ST_AddBand(
+							ST_AddBand(
+								ST_MakeEmptyRaster(4, 4, 0, 4, 1, -1, 0, 0, 0),
+								1, '8BUI'::text, (id % 7)::double precision, 0
+							),
+							2, '16BUI'::text, (id % 19)::double precision, 0
+						)
+				END,
+				(id % 4) * 2, (id % 3) * 2 + 4
+			),
+			1, 1, 1, CASE WHEN id % 2 = 0 THEN NULL ELSE (id % 9)::double precision END
+		),
+		1, 2, 2, (id % 5 + 1)::double precision * 10
+	) AS rast
+FROM generate_series(1, 20000) AS id;
+
+ALTER TABLE raster_parallel_union_test SET (parallel_workers = 4);
+ANALYZE raster_parallel_union_test (id);
+
+CALL p_force_parallel_mode('off');
+SET max_parallel_workers_per_gather = 0;
+
+CREATE TEMP TABLE raster_parallel_union_serial AS
+SELECT
+	ST_Union(rast) AS u_all,
+	ST_Union(rast, 'COUNT'::text) AS u_all_count,
+	ST_Union(rast, 1) AS u_band1,
+	ST_Union(rast, 1, 'COUNT') AS u_count,
+	ST_Union(rast, 1, 'SUM') AS u_sum,
+	ST_Union(rast, 1, 'MIN') AS u_min,
+	ST_Union(rast, 1, 'MAX') AS u_max,
+	ST_Union(rast, 1, 'MEAN') AS u_mean,
+	ST_Union(rast, 1, 'RANGE') AS u_range,
+	(SELECT ST_Union(s.rast,
+		ARRAY[ROW(1, 'MEAN')::unionarg, ROW(2, 'RANGE')::unionarg, ROW(1, 'COUNT')::unionarg])
+		FROM raster_parallel_union_test s WHERE s.id % 5 <> 1) AS u_args
+FROM raster_parallel_union_test;
+
+CALL p_force_parallel_mode('on');
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+SET min_parallel_table_scan_size = 0;
+SET max_parallel_workers_per_gather = 4;
+SET parallel_leader_participation = off;
+
+SELECT 'union_plan_count', qnodes('SELECT ST_Union(rast, 1, ''COUNT'') FROM raster_parallel_union_test');
+SELECT 'union_plan_mean', qnodes('SELECT ST_Union(rast, 1, ''MEAN'') FROM raster_parallel_union_test');
+SELECT 'union_plan_all', qnodes('SELECT ST_Union(rast) FROM raster_parallel_union_test');
+SELECT 'union_plan_orderby',
+	qnodes('SELECT ST_Union(rast, 1, ''FIRST'' ORDER BY id) FROM raster_parallel_union_test')
+		NOT LIKE '%Partial Aggregate%';
+
+CREATE FUNCTION rast_pixels_equal(a raster, c raster) RETURNS boolean LANGUAGE sql AS $$
+	SELECT ST_Metadata(a) IS NOT DISTINCT FROM ST_Metadata(c)
+		AND NOT EXISTS (
+			SELECT 1
+			FROM generate_series(1, ST_NumBands(a)) b,
+				generate_series(1, ST_Width(a)) x,
+				generate_series(1, ST_Height(a)) y
+			WHERE ST_Value(a, b, x, y) IS DISTINCT FROM ST_Value(c, b, x, y)
+		);
+$$;
+
+WITH parallel_u AS (
+	SELECT
+		ST_Union(rast) AS u_all,
+		ST_Union(rast, 'COUNT'::text) AS u_all_count,
+		ST_Union(rast, 1) AS u_band1,
+		ST_Union(rast, 1, 'COUNT') AS u_count,
+		ST_Union(rast, 1, 'SUM') AS u_sum,
+		ST_Union(rast, 1, 'MIN') AS u_min,
+		ST_Union(rast, 1, 'MAX') AS u_max,
+		ST_Union(rast, 1, 'MEAN') AS u_mean,
+		ST_Union(rast, 1, 'RANGE') AS u_range,
+		(SELECT ST_Union(s.rast,
+			ARRAY[ROW(1, 'MEAN')::unionarg, ROW(2, 'RANGE')::unionarg, ROW(1, 'COUNT')::unionarg])
+			FROM raster_parallel_union_test s WHERE s.id % 5 <> 1) AS u_args
+	FROM raster_parallel_union_test
+)
+SELECT 'union_parallel_parity',
+	ST_AsBinary(p.u_all_count) = ST_AsBinary(s.u_all_count),
+	ST_AsBinary(p.u_count) = ST_AsBinary(s.u_count),
+	rast_pixels_equal(p.u_sum, s.u_sum),
+	rast_pixels_equal(p.u_min, s.u_min),
+	rast_pixels_equal(p.u_max, s.u_max),
+	rast_pixels_equal(p.u_mean, s.u_mean),
+	rast_pixels_equal(p.u_range, s.u_range),
+	rast_pixels_equal(p.u_args, s.u_args),
+	ST_Width(p.u_all) = ST_Width(s.u_all) AND ST_Height(p.u_all) = ST_Height(s.u_all)
+		AND ST_NumBands(p.u_all) = 2 AND ST_NumBands(p.u_band1) = 1
+FROM parallel_u p, raster_parallel_union_serial s;
+
+-- Scaled SUM/MEAN overflow above DBL_MAX + NULL/empty states across workers.
+CREATE TABLE raster_parallel_union_scale AS
+SELECT
+	id,
+	CASE
+		WHEN id % 400 = 0 THEN NULL::raster
+		WHEN id % 400 = 1 THEN ST_MakeEmptyRaster(0, 0, 0, 0, 1, -1, 0, 0, 0)
+		ELSE ST_SetValue(
+			ST_AddBand(ST_MakeEmptyRaster(2, 2, 0, 2, 1, -1, 0, 0, 0), 1, '64BF'::text, 1e306, -1),
+			1, 1, 1, CASE WHEN id <= 400 THEN 1e307 ELSE -1e307 END
+		)
+	END AS rast
+FROM generate_series(1, 800) AS id;
+ALTER TABLE raster_parallel_union_scale SET (parallel_workers = 4);
+ANALYZE raster_parallel_union_scale (id);
+
+SELECT 'union_scaled_plan', qnodes('SELECT ST_Union(rast, 1, ''MEAN'') FROM raster_parallel_union_scale');
+SELECT 'union_scaled_parallel',
+	ST_Union(NULL::raster, 1, 'SUM') IS NULL,
+	abs(ST_Value(ST_Union(rast, 1, 'SUM'), 1, 1)) < 1e295,
+	abs(ST_Value(ST_Union(rast, 1, 'MEAN'), 1, 1)) < 1e295,
+	abs(ST_Value(ST_Union(
+		CASE WHEN rast IS NOT NULL AND NOT ST_IsEmpty(rast)
+			THEN ST_SetValue(rast, 1, 1, 1, 1e307) ELSE rast END,
+		1, 'MEAN'), 1, 1) - 1e307) < 1e295
+FROM raster_parallel_union_scale;
+
+-- Aligned sparse mosaic across workers exercises fast aligned combine path.
+CREATE TABLE raster_parallel_union_mosaic AS
+SELECT
+	id,
+	ST_AddBand(
+		ST_MakeEmptyRaster(8, 8, ((id - 1) % 40) * 8, ((id - 1) / 40) * 8 + 8, 1, -1, 0, 0, 0),
+		1, '16BUI'::text, (id % 500 + 1)::float8, 0
+	) AS rast
+FROM generate_series(1, 1600) AS id;
+ALTER TABLE raster_parallel_union_mosaic SET (parallel_workers = 4);
+ANALYZE raster_parallel_union_mosaic (id);
+
+CALL p_force_parallel_mode('off');
+SET max_parallel_workers_per_gather = 0;
+CREATE TEMP TABLE raster_parallel_mosaic_serial AS
+SELECT
+	ST_Union(rast) AS u_last,
+	ST_Union(rast, 1, 'MIN') AS u_min,
+	ST_Union(rast, 1, 'MAX') AS u_max,
+	ST_Union(rast, 1, 'COUNT') AS u_count,
+	ST_Union(rast, 1, 'SUM') AS u_sum,
+	ST_Union(rast, 1, 'MEAN') AS u_mean,
+	ST_Union(rast, 1, 'RANGE') AS u_range
+FROM raster_parallel_union_mosaic;
+
+CALL p_force_parallel_mode('on');
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+SET min_parallel_table_scan_size = 0;
+SET max_parallel_workers_per_gather = 4;
+SET parallel_leader_participation = off;
+
+SELECT 'union_mosaic_plan', qnodes('SELECT ST_Union(rast) FROM raster_parallel_union_mosaic');
+WITH p AS (
+	SELECT
+		ST_Union(rast) AS u_last,
+		ST_Union(rast, 1, 'MIN') AS u_min,
+		ST_Union(rast, 1, 'MAX') AS u_max,
+		ST_Union(rast, 1, 'COUNT') AS u_count,
+		ST_Union(rast, 1, 'SUM') AS u_sum,
+		ST_Union(rast, 1, 'MEAN') AS u_mean,
+		ST_Union(rast, 1, 'RANGE') AS u_range
+	FROM raster_parallel_union_mosaic
+)
+SELECT 'union_mosaic_parity',
+	ST_AsBinary(p.u_last) = ST_AsBinary(s.u_last),
+	ST_AsBinary(p.u_min) = ST_AsBinary(s.u_min),
+	ST_AsBinary(p.u_max) = ST_AsBinary(s.u_max),
+	ST_AsBinary(p.u_count) = ST_AsBinary(s.u_count),
+	ST_AsBinary(p.u_sum) = ST_AsBinary(s.u_sum),
+	ST_AsBinary(p.u_mean) = ST_AsBinary(s.u_mean),
+	ST_AsBinary(p.u_range) = ST_AsBinary(s.u_range),
+	ST_Width(p.u_last), ST_Height(p.u_last)
+FROM p, raster_parallel_mosaic_serial s;
+
+DROP TABLE raster_parallel_mosaic_serial;
+DROP TABLE raster_parallel_union_mosaic;
+DROP TABLE raster_parallel_union_scale;
+DROP TABLE raster_parallel_union_serial;
+DROP TABLE raster_parallel_union_test;
+DROP FUNCTION rast_pixels_equal(raster, raster);
 
 RESET client_min_messages;
 RESET parallel_leader_participation;

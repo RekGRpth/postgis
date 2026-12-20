@@ -53,7 +53,7 @@ endif
 WAGYU_LIBPATH = ../deps/wagyu/@WAGYU_LIB@
 
 ifeq (@HAVE_PROTOBUF@,yes)
-PROTOBUF_OBJ = vector_tile.pb-c.o geobuf.pb-c.o
+PROTOBUF_OBJ = vector_tile.pb-c.o geobuf.pb-c.o mvt_decode.o
 UTHASH_INCLUDE = -I@top_srcdir@/deps/uthash/include
 
 WAYGU_INCLUDE = -I@top_srcdir@/deps/wagyu
@@ -93,6 +93,7 @@ PG_OBJS= \
 	lwgeom_in_gml.o \
 	lwgeom_in_kml.o \
 	lwgeom_in_x3d.o \
+	lwgeom_in_collada.o \
 	lwgeom_in_marc21.o \
 	lwgeom_out_marc21.o \
 	lwgeom_in_geohash.o \
@@ -126,6 +127,7 @@ PG_OBJS= \
 	postgis_libprotobuf.o \
 	$(PROTOBUF_OBJ) \
 	mvt.o \
+	lwgeom_in_mvt.o \
 	lwgeom_out_mvt.o \
 	geobuf.o \
 	lwgeom_out_geobuf.o \
@@ -225,8 +227,9 @@ ifeq (@HAVE_PROTOBUF@,yes)
 
 # Get protobuf-c compiler command
 PROTOCC=@PROTOCC@
-lwgeom_out_mvt.o mvt.o: vector_tile.pb-c.h
+lwgeom_in_mvt.o lwgeom_out_mvt.o mvt.o mvt_decode.o: vector_tile.pb-c.h
 lwgeom_out_geobuf.o geobuf.o: geobuf.pb-c.h
+vector_tile.pb-c.o geobuf.pb-c.o: override CFLAGS += -Wno-missing-braces
 vector_tile.pb-c.h: vector_tile.pb-c.c
 geobuf.pb-c.h: geobuf.pb-c.c
 

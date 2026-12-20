@@ -1482,7 +1482,7 @@ face without edges |   1 |
 			<!-- Optionally add a "See Also" section -->
 			<refsection>
 				<title>See Also</title>
-				<para><xref linkend="ST_ValidateTopoGeo"/>, <xref linkend="validatetopology_returntype"/></para>
+				<para><xref linkend="ST_ValidateTopoGeo"/>, <xref linkend="validatetopology_returntype"/>, <xref linkend="RepairTopology"/></para>
 			</refsection>
 		</refentry>
 
@@ -1777,6 +1777,170 @@ linkend="ValidateTopology"/>.
 <xref linkend="ValidateTopologyPrecision"/>,
 <xref linkend="ValidateTopology"/>
                 </para>
+			</refsection>
+		</refentry>
+
+		<refentry xml:id="RepairTopology">
+			<refnamediv>
+				<refname>RepairTopology</refname>
+				<refpurpose>Plans or applies repairs to an invalid topology.</refpurpose>
+			</refnamediv>
+			<refsynopsisdiv><funcsynopsis><funcprototype>
+				<funcdef>table(phase text, action text, element_type text, old_id bigint, new_id bigint, displacement float8, detail jsonb) <function>RepairTopology</function></funcdef>
+				<paramdef><type>text </type><parameter>atopology</parameter></paramdef>
+				<paramdef choice="opt"><type>float8 </type><parameter>tolerance=0</parameter></paramdef>
+				<paramdef choice="opt"><type>geometry </type><parameter>bbox=NULL</parameter></paramdef>
+				<paramdef choice="opt"><type>boolean </type><parameter>dry_run=false</parameter></paramdef>
+			</funcprototype></funcsynopsis></refsynopsisdiv>
+			<refsection>
+				<title>Description</title>
+				<para>
+Repairs edge crossings, self-intersections, coincident nodes and edge
+incidence in place. Rebuilds edge links and face labels, corrects face
+bounding boxes and node <varname>containing_face</varname> values, and
+retires unreferenced faces without edges. The function validates the
+repaired area and checks topology relations before returning.
+				</para>
+				<para>
+The default <varname>tolerance</varname> of zero requires exact XY recovery.
+An edge endpoint can be reassigned to an existing node at that location.
+Otherwise, moving it to its recorded node requires sufficient tolerance.
+An intersection such as (1/3, 1/3) cannot be stored exactly in double
+precision and may also require a positive tolerance. Positive values bound
+XY displacement in the coordinate system of the topology. The value
+<literal>-1</literal> uses only the registered precision, even when it is
+zero. Other negative values, infinity, NaN and NULL are errors. Conflicting
+Z values at a shared node can prevent repair.
+				</para>
+				<para>
+The optional <varname>bbox</varname> selects where repair starts. Its SRID
+must match the topology. An empty geometry selects nothing. The repair can
+extend beyond the box to complete incident edge stars, rings and faces.
+Use <xref linkend="TP_RecomputeEdgeLinking"/> for links alone.
+Unlike <xref linkend="MakeTopologyPrecise"/>, this function does not round
+all coordinates to a grid.
+				</para>
+				<para>
+A split edge is replaced in each simple TopoGeometry by its pieces with
+the original traversal direction. A split face contributes all its parts.
+Merging faces requires identical sets of TopoGeometry memberships.
+Hierarchical layers keep their references to the children. Ambiguous
+referenced faces, loss of a referenced primitive, or exceeding a planner
+limit can cause a refusal. Applying a refused plan raises SQLSTATE
+<literal>55000</literal> and leaves the topology unchanged.
+				</para>
+				<para>
+The result has one row per change, followed by a row with
+<varname>phase</varname> and <varname>action</varname> both equal to
+<literal>summary</literal>. Its JSON <varname>detail</varname> reports
+<literal>changes</literal>, <literal>refused</literal> and the resolved
+<literal>tolerance</literal>. A valid topology returns just the summary.
+For a creation <varname>old_id</varname> is NULL. For a deletion
+<varname>new_id</varname> is NULL. Relation changes identify the
+TopoGeometry and give its layer in <varname>detail</varname>.
+<varname>displacement</varname> reports the XY displacement bound for
+edge pieces.
+				</para>
+				<para>
+The function checks the requested area with <xref linkend="ValidateTopology"/>
+and checks relations across the topology when <varname>bbox</varname> is NULL.
+A clean area returns the summary without staging a repair. Validation itself
+can create temporary tables. A clean read-only preview uses an internal
+validator that can work without temporary tables.
+				</para>
+				<para>
+Repair stores changes in temporary tables and looks up unchanged primitives
+through the topology indexes. Local cost depends on the selected primitives,
+the complete rings and faces reached from them, and affected TopoGeometries.
+Validation includes the old and new extents of changed faces. A large extent
+can bring other defects into scope and cause a refusal. Without a box,
+checking all primitives, rings and relations takes work proportional to the
+size and complexity of the topology even for a single defect.
+The helper <function>_ValidateTopologyRepair</function> checks staged data
+and is internal to the repair process. Apply mode checks the stored result
+with <xref linkend="ValidateTopology"/>.
+				</para>
+				<para>
+The geometry planner processes separate clusters independently. Its limit of
+4096 elements applies per cluster, including a limit of 4096 line segments.
+The function refuses a repair if any cluster exceeds a limit.
+				</para>
+				<para>
+With <varname>dry_run</varname> true the function takes no topology write
+locks, writes no topology rows and consumes no topology sequence values.
+Negative identifiers stand for IDs that would be allocated. A refusal
+produces an action of <literal>refused</literal> before the summary.
+Both modes validate the staged plan before allocating sequence values.
+If new IDs are needed, both modes require SELECT on the corresponding
+sequences. A missing sequence or one more than 65536 IDs behind the largest
+stored ID causes a refusal. Cached or concurrently allocated values can
+differ from the preview. A trigger or sequence failure during application
+can still consume sequence values.
+Staging requires TEMP privilege on the database in both modes and cannot
+run on a hot standby. Applying changes also requires INSERT, UPDATE and
+DELETE privileges on the primitive and relation tables and permission to
+draw any required sequence values. A preview does
+not reserve the plan against concurrent edits. Applying a repair requires
+READ COMMITTED or READ UNCOMMITTED
+isolation and locks the primitive and relation tables against other
+writers until the transaction ends. See <xref linkend="Topology_ConcurrentEditing"/>.
+				</para>
+				<para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+			</refsection>
+			<refsection>
+				<title>Examples</title>
+				<para>A damaged import relabelled every edge side of face 2 as
+face 1, so ValidateTopology reports <literal>face without edges</literal>
+and <literal>face has multiple shells</literal>. Preview the repair, apply
+it and validate. The transaction rolls back the example topology
+afterwards.</para>
+<programlisting language="sql"><![CDATA[BEGIN;
+SELECT topology.CreateTopology('repair_example');
+SELECT topology.TopoGeo_AddPolygon('repair_example', 'POLYGON((0 0,2 0,2 1,0 1,0 0))');
+SELECT topology.TopoGeo_AddLineString('repair_example', 'LINESTRING(1 0,1 1)');
+UPDATE repair_example.edge_data SET left_face = 1 WHERE left_face = 2;
+UPDATE repair_example.edge_data SET right_face = 1 WHERE right_face = 2;
+SELECT error, id1, id2 FROM topology.ValidateTopology('repair_example');
+-- Preview the plan without changing the topology
+SELECT phase, action, element_type, old_id, new_id
+FROM topology.RepairTopology('repair_example', dry_run => true);
+SELECT phase, action, element_type, old_id, new_id
+FROM topology.RepairTopology('repair_example');
+SELECT count(*) AS errors FROM topology.ValidateTopology('repair_example');
+-- errors: 0
+ROLLBACK;]]></programlisting>
+
+				<para>Two edges cross at (1/3, 1/3), which has no exact
+double-precision coordinate. With <literal>tolerance => 0</literal> the call
+is refused. A tolerance of 1e-12 allows the intersection to be rounded.</para>
+<programlisting language="sql"><![CDATA[BEGIN;
+SELECT topology.CreateTopology('repair_tolerance');
+SELECT topology.TopoGeo_AddLineString('repair_tolerance', 'LINESTRING(0 0,1 1)');
+SELECT topology.TopoGeo_AddLineString('repair_tolerance', 'LINESTRING(10 1,10.5 0)');
+-- Move the second line so that the stored edges cross
+UPDATE repair_tolerance.edge_data SET geom = ST_Translate(geom, -10, 0)
+WHERE ST_XMin(geom) >= 10;
+UPDATE repair_tolerance.node SET geom = ST_Translate(geom, -10, 0)
+WHERE ST_X(geom) >= 10;
+SELECT action, element_type, old_id, new_id, displacement <= 1e-12 AS within_tolerance
+FROM topology.RepairTopology('repair_tolerance', tolerance => 1e-12)
+WHERE phase <> 'summary';
+SELECT count(*) AS errors FROM topology.ValidateTopology('repair_tolerance');
+-- errors: 0
+ROLLBACK;]]></programlisting>
+			</refsection>
+
+			<refsection>
+				<title>See Also</title>
+				<para>
+<xref linkend="ValidateTopology"/>,
+<xref linkend="ValidateTopologyRelation"/>,
+<xref linkend="TP_RecomputeEdgeLinking"/>,
+<xref linkend="MakeTopologyPrecise"/>,
+<xref linkend="ValidateTopologyPrecision"/>,
+<xref linkend="FindVertexSegmentPairsBelowDistance"/>,
+<xref linkend="TP_RemoveUnusedPrimitives"/>
+				</para>
 			</refsection>
 		</refentry>
 
@@ -2094,6 +2258,32 @@ data changes committed by other sessions (or updates queried from
 <varname>pg_stats</varname>) until a new transaction starts.
 </para>
 </note>
+
+<para>
+For example, suppose <literal>mycoverage</literal> has an integer primary key
+<literal>id</literal>, a source geometry column <literal>geom</literal>,
+and a TopoGeometry column <literal>topogeom</literal> registered as layer 1 of
+<literal>mytopology</literal>. To keep two batches atomic and refresh statistics
+between them, split the update by ID within one transaction.
+</para>
+<programlisting>BEGIN;
+
+UPDATE mycoverage
+SET topogeom = topology.toTopoGeom(geom, 'mytopology', 1)
+WHERE id &lt; 10000 AND topogeom IS NULL;
+
+ANALYZE mytopology.edge_data, mytopology.node, mytopology.face, mytopology.relation;
+
+UPDATE mycoverage
+SET topogeom = topology.toTopoGeom(geom, 'mytopology', 1)
+WHERE id &gt;= 10000 AND topogeom IS NULL;
+
+COMMIT;</programlisting>
+<para>
+Choose batch boundaries for the load. A successful <command>ANALYZE</command>
+makes statistics that include the first batch available to the next
+<command>UPDATE</command> in the same transaction. Both batches commit together.
+</para>
 
 	</section>
 
@@ -2570,8 +2760,8 @@ Existing edges and faces may be split by the line.  New nodes and faces may be a
                 </para>
 
                 <para>
-In a topology with Z, crossings are determined in XY. A new node on an
-existing edge takes its Z from that edge, interpolated at the crossing.
+In a topology with Z, crossings and snaps are determined in XY. A new node on an
+existing edge takes its Z from that edge, interpolated at the crossing or snap.
 The incoming line uses that Z at the node. This preserves the shape of
 the stored edge, so loading the lines in reverse order can give a different
 elevation at the crossing.
@@ -4770,7 +4960,7 @@ This function does not use nor set the next_left_edge and next_right_edge fields
 			<refnamediv>
 				<refname>AddNode</refname>
 
-				<refpurpose>Adds a point node to the node table in the specified topology schema and returns the nodeid of new node. If point already exists as node, the existing nodeid is returned.</refpurpose>
+				<refpurpose>Deprecated: adds a point node to the node table in the specified topology schema and returns the nodeid of new node, or the existing nodeid if the point already exists. Use <function>TopoGeo_AddPoint</function> or <function>ST_AddIsoNode</function> instead.</refpurpose>
 			</refnamediv>
 
 			<refsynopsisdiv>
@@ -4808,6 +4998,7 @@ get the correct containing face computed.
 
                 <note><para>If the <varname>apoint</varname> geometry already exists as a node, the node is not added but the existing nodeid is returned.</para></note>
 
+                <warning><para><xref linkend="AddNode"/> is deprecated as of 3.8.0. Use <xref linkend="TopoGeo_AddPoint"/> or <xref linkend="ST_AddIsoNode"/> instead.</para></warning>
                 <!-- use this format if new function -->
                 <para role="availability" conformance="2.0.0">Availability: 2.0.0</para>
 			</refsection>
@@ -4822,7 +5013,7 @@ get the correct containing face computed.
 			<!-- Optionally add a "See Also" section -->
 			<refsection>
 				<title>See Also</title>
-				<para><xref linkend="AddEdge"/>, <xref linkend="CreateTopology"/></para>
+				<para><xref linkend="TopoGeo_AddPoint"/>, <xref linkend="ST_AddIsoNode"/>, <xref linkend="AddEdge"/>, <xref linkend="CreateTopology"/></para>
 			</refsection>
 		</refentry>
 
@@ -4881,7 +5072,7 @@ get the correct containing face computed.
 			<refnamediv>
 				<refname>AddFace</refname>
 
-				<refpurpose>Registers a face primitive to a topology and gets its identifier.</refpurpose>
+				<refpurpose>Deprecated: registers a face primitive to a topology and gets its identifier. Use <function>TopoGeo_AddPolygon</function> instead.</refpurpose>
 			</refnamediv>
 
 			<refsynopsisdiv>
@@ -4933,6 +5124,7 @@ existing face record be updated. It is up to the caller to deal with that.
 
                 <note><para>The <varname>apolygon</varname> geometry must have the same <varname>srid</varname> as defined for the topology otherwise an invalid spatial reference sys error will be thrown.</para></note>
 
+                <warning><para><xref linkend="AddFace"/> is deprecated as of 3.8.0. Use <xref linkend="TopoGeo_AddPolygon"/> instead.</para></warning>
                 <!-- use this format if new function -->
                 <para role="availability" conformance="2.0.0">Availability: 2.0.0</para>
 			</refsection>
@@ -4979,7 +5171,7 @@ SELECT topology.AddFace(
 			<!-- Optionally add a "See Also" section -->
 			<refsection>
 				<title>See Also</title>
-				<para><xref linkend="AddEdge"/>, <xref linkend="CreateTopology"/>, <xref linkend="spatial_ref_sys"/></para>
+				<para><xref linkend="TopoGeo_AddPolygon"/>, <xref linkend="AddEdge"/>, <xref linkend="CreateTopology"/>, <xref linkend="spatial_ref_sys"/></para>
 			</refsection>
 		</refentry>
 
@@ -5082,6 +5274,7 @@ before reading incident edges.
 			<title>See Also</title>
 			<para>
 <xref linkend="ValidateTopology"/>,
+<xref linkend="RepairTopology"/>,
 <xref linkend="GetNodeEdges"/>
             </para>
 		  </refsection>
@@ -5575,7 +5768,7 @@ FROM generate_series(1, 3) As e CROSS JOIN generate_series(1, 4) As t;</programl
 			</refsection>
 			<refsection>
 				<title>See Also</title>
-				<para><xref linkend="topoelement"/>, <xref linkend="topoelementarray"/></para>
+				<para><xref linkend="topoelement"/>, <xref linkend="topoelementarray"/>, <xref linkend="TopoElementArray_Constructor"/></para>
 			</refsection>
           </refentry>
 
@@ -5603,12 +5796,12 @@ FROM generate_series(1, 3) As e CROSS JOIN generate_series(1, 4) As t;</programl
 
 			<refsection>
 				<title>Examples</title>
-				<para>This is a full self-contained workflow</para>
+				<para>These examples assume a <literal>neighborhoods</literal> table with a <type>topology.TopoGeometry</type> column named <literal>topo</literal> and a <literal>city</literal> column for grouping. Include the <literal>topology</literal> schema in your search path.</para>
 				<para>Return the TopoElement representation of each topogeometry.</para>
 				<programlisting>SELECT TopoElement(topo)
 FROM neighborhoods;</programlisting>
 
-				<para>Use a cast to aggregate topogeometries into a TopoElementArray.</para>
+				<para>Use the <xref linkend="TopoElementArray_Agg"/> aggregate to collect topogeometries in a <xref linkend="topoelementarray"/>; cast each <xref linkend="topogeometry"/> to a <xref linkend="topoelement"/> first.</para>
 				<programlisting>SELECT topology.TopoElementArray_Agg(topo::topoelement)
 FROM neighborhoods
 GROUP BY city;</programlisting>
@@ -5639,7 +5832,8 @@ GROUP BY city;</programlisting>
 			<refsection>
 				<title>Description</title>
 				<para>Constructs a one-element <xref linkend="topoelementarray"/> from a single <xref linkend="topoelement"/>.</para>
-				<para>PostgreSQL resolves untyped string literals (such as <literal>'{101,2}'</literal>) and uncast <type>bigint[]</type> expressions (such as <literal>ARRAY[edge_id, 2]</literal>) passed to <function>topology.TopoElementArray(...)</function> using domain type-cast syntax unless cast to <type>::topology.TopoElement</type> (or supplied as a 2-D <type>::topology.TopoElementArray</type>). PostgreSQL also ignores <literal>CREATE CAST</literal> between domains, so use <function>topology.TopoElementArray(te)</function> rather than <literal>te::topology.topoelementarray</literal>.</para>
+				<para><xref linkend="topoelement"/> and <xref linkend="topoelementarray"/> share <type>bigint[]</type> as their PostgreSQL base type. Each array value carries its dimensions. Casting a <xref linkend="topoelement"/> to a <xref linkend="topoelementarray"/> changes its domain type and preserves the one-dimensional array (for example, casting <literal>{101,2}</literal> returns <literal>{101,2}</literal>), because PostgreSQL ignores <literal>CREATE CAST</literal> between domains. Use <function>topology.TopoElementArray(te)</function> to wrap a single element into <literal>{{101,2}}</literal>. <xref linkend="CreateTopoGeom"/> and <xref linkend="TopoElementArray_Agg"/> also accept and normalize single-element one-dimensional <xref linkend="topoelementarray"/> inputs.</para>
+				<para>PostgreSQL resolves untyped string literals (such as <literal>'{101,2}'</literal>) and uncast <type>bigint[]</type> expressions (such as <literal>ARRAY[edge_id, 2]</literal>) in a call to <function>topology.TopoElementArray(...)</function> using domain type-cast syntax. Cast the input to <type>topology.TopoElement</type> to call the one-element constructor, or supply an existing two-dimensional value cast to <type>topology.TopoElementArray</type>.</para>
 				<para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
 			</refsection>
 
@@ -5648,6 +5842,9 @@ GROUP BY city;</programlisting>
 				<para>Construct a TopoElementArray from a single TopoElement.</para>
 				<programlisting>SELECT topology.TopoElementArray(ARRAY[101::bigint, 2]::topology.topoelement) AS tea;</programlisting>
 <screen>{{101,2}}</screen>
+				<para>Casting a TopoElement to TopoElementArray preserves one dimension.</para>
+				<programlisting>SELECT array_ndims(('{101,2}'::topology.TopoElement)::topology.TopoElementArray) AS dimensions;</programlisting>
+<screen>1</screen>
 			</refsection>
 
 			<refsection>
@@ -6252,6 +6449,70 @@ FROM points p JOIN city_data.node n ON ST_DWithin(n.geom, p.geom, 5);</programli
 			</refsection>
 		</refentry>
 
+		<refentry xml:id="TG_Envelope">
+			<refnamediv>
+				<refname>Envelope</refname>
+				<refpurpose>Returns a geometry representing the bounding box of a TopoGeometry.</refpurpose>
+			</refnamediv>
+
+			<refsynopsisdiv>
+				<funcsynopsis>
+					<funcprototype>
+						<funcdef>geometry <function>Envelope</function></funcdef>
+						<paramdef><type>topogeometry</type> <parameter>tg</parameter></paramdef>
+					</funcprototype>
+				</funcsynopsis>
+			</refsynopsisdiv>
+
+			<refsection>
+				<title>Description</title>
+
+				<para>
+					Returns the 2D minimum bounding box geometry for the supplied TopoGeometry
+					in the topology's spatial reference system. The bounding box is computed
+					directly from topology primitive bounds (<varname>node.geom</varname>,
+					<varname>edge_data.geom</varname>, and <varname>face.mbr</varname>) and
+					recursive hierarchical memberships without converting the TopoGeometry to
+					a geometry.
+				</para>
+				<para>
+					Degenerate bounding boxes return a <varname>POINT</varname> or
+					<varname>LINESTRING</varname> geometry. An empty TopoGeometry returns
+					<varname>GEOMETRYCOLLECTION EMPTY</varname> with the topology's SRID.
+				</para>
+				<para>
+					This function is <literal>VOLATILE</literal> so it sees topology changes
+					made while evaluating its argument. To compute it once per feature in a
+					join and allow spatial index scans, use a materialized common table
+					expression.
+				</para>
+				<para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+			</refsection>
+
+			<refsection>
+				<title>Examples</title>
+
+				<para>Return the bounding box of parcel P1 in the city_data topology.</para>
+<programlisting language="sql">SELECT ST_AsEWKT(topology.Envelope(feature)) AS envelope
+FROM features.land_parcels
+WHERE feature_name = 'P1';</programlisting>
+<screen>                       envelope
+-------------------------------------------------------
+ SRID=4326;POLYGON((9 6,9 22,21 22,21 6,9 6))
+(1 row)</screen>
+			</refsection>
+
+			<refsection>
+				<title>See Also</title>
+				<para>
+					<xref linkend="ST_Envelope"/>,
+					<xref linkend="TG_ST_Extent"/>,
+					<xref linkend="TP_PointOnSurface"/>,
+					<xref linkend="topogeometry"/>
+				</para>
+			</refsection>
+		</refentry>
+
 		<refentry xml:id="TG_ST_Extent">
 			<refnamediv>
 				<refname>ST_Extent</refname>
@@ -6282,7 +6543,7 @@ FROM points p JOIN city_data.node n ON ST_DWithin(n.geom, p.geom, 5);</programli
 
 			<refsection>
 				<title>See Also</title>
-				<para><xref linkend="ST_Extent"/>, <xref linkend="GetTopoGeomElements"/>, <xref linkend="topogeometry"/></para>
+				<para><xref linkend="ST_Extent"/>, <xref linkend="TG_Envelope"/>, <xref linkend="GetTopoGeomElements"/>, <xref linkend="topogeometry"/></para>
 			</refsection>
 		</refentry>
 

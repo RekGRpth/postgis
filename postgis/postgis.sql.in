@@ -5759,6 +5759,13 @@ CREATE OR REPLACE FUNCTION ST_OrderingEquals(geom1 geometry, geom2 geometry)
 	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
 	_COST_HIGH;
 
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_OrderingEquals(geom1 geometry, geom2 geometry, tolerance float8)
+	RETURNS boolean
+	AS 'MODULE_PATHNAME','ST_OrderingEqualsTolerance'
+	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
+	_COST_HIGH;
+
 CREATE OR REPLACE FUNCTION ST_Equals(geom1 geometry, geom2 geometry)
 	RETURNS boolean
 	AS 'MODULE_PATHNAME','ST_Equals'
@@ -5794,6 +5801,13 @@ CREATE OR REPLACE FUNCTION ST_MinimumClearanceLine(geometry)
 CREATE OR REPLACE FUNCTION ST_Centroid(geometry)
 	RETURNS geometry
 	AS 'MODULE_PATHNAME', 'centroid'
+	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
+	_COST_MEDIUM;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_3DCentroid(geometry)
+	RETURNS geometry
+	AS 'MODULE_PATHNAME', 'ST_3DCentroid'
 	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
 	_COST_MEDIUM;
 
@@ -5907,6 +5921,13 @@ CREATE OR REPLACE FUNCTION ST_GeomFromKML(text)
 CREATE OR REPLACE FUNCTION ST_GeomFromX3D(x3d text, srid integer DEFAULT 0)
 	RETURNS geometry
 	AS 'MODULE_PATHNAME','ST_GeomFromX3D'
+	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
+	_COST_MEDIUM;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_GeomFromCollada(collada text, srid integer DEFAULT 0)
+	RETURNS geometry
+	AS 'MODULE_PATHNAME','ST_GeomFromCollada'
 	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
 	_COST_MEDIUM;
 
@@ -6342,6 +6363,25 @@ CREATE OR REPLACE FUNCTION ST_AsMVTGeom(geom geometry, bounds box2d, extent inte
 	AS 'MODULE_PATHNAME','ST_AsMVTGeom'
 	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE
 	_COST_MEDIUM;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_FromMVT(tile bytea, bounds geometry DEFAULT NULL)
+	RETURNS TABLE(layer text, extent bigint, feature_id numeric, geom geometry, properties jsonb)
+	AS 'MODULE_PATHNAME', 'ST_FromMVT'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE
+	_COST_HIGH;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_FromMVT(
+	tile bytea,
+	zoom integer,
+	x integer,
+	y integer,
+	bounds geometry DEFAULT 'SRID=3857;LINESTRING(-20037508.342789244 -20037508.342789244, 20037508.342789244 20037508.342789244)'::geometry)
+	RETURNS TABLE(layer text, extent bigint, feature_id numeric, geom geometry, properties jsonb)
+	AS 'SELECT * FROM @extschema@.ST_FromMVT($1, @extschema@.ST_TileEnvelope($2, $3, $4, $5))'
+	LANGUAGE 'sql' IMMUTABLE STRICT PARALLEL SAFE
+	_COST_HIGH;
 
 -- Availability: 2.4.0
 CREATE OR REPLACE FUNCTION postgis_libprotobuf_version()
@@ -7355,6 +7395,16 @@ END;
 $$
 LANGUAGE 'plpgsql' IMMUTABLE STRICT PARALLEL SAFE;
 
+-----------------------------------------------------------------------
+-- ST_RemoveHoles
+-----------------------------------------------------------------------
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_RemoveHoles(geom geometry, area_below double precision DEFAULT 'Infinity')
+RETURNS geometry
+AS 'MODULE_PATHNAME','ST_RemoveHoles'
+LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
+	_COST_MEDIUM;
+
 /* Should we include the .sql directly here ? */
 #include "geography.sql.in"
 
@@ -8112,6 +8162,16 @@ CREATE OR REPLACE FUNCTION ST_AsX3D(geom geometry, maxdecimaldigits integer DEFA
 	_COST_MEDIUM;
 
 -----------------------------------------------------------------------
+-- COLLADA OUTPUT
+-----------------------------------------------------------------------
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_AsCollada(geom geometry, maxdecimaldigits integer DEFAULT 15)
+	RETURNS text
+	AS 'MODULE_PATHNAME','LWGEOM_asCollada'
+	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
+	_COST_MEDIUM;
+
+-----------------------------------------------------------------------
 -- ST_Angle
 -----------------------------------------------------------------------
 -- Availability: 2.3.0
@@ -8156,7 +8216,6 @@ RETURNS geometry
 AS 'MODULE_PATHNAME','ST_RemoveSmallParts'
 LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
 	_COST_MEDIUM;
-
 
 #include "postgis_nurbs.sql.in"
 

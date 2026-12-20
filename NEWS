@@ -77,6 +77,24 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
  * New Features *
 
+ - GT-1548, #873, Add ST_AsCollada and ST_GeomFromCollada for COLLADA 1.4/1.5
+          XML export and import (requested by Regina Obe; implemented by
+          Darafei Praliaskouski)
+ - GT-1524, #853, [topology] Add topology.Envelope(TopoGeometry) for fast
+          bounding box computation from topology primitives without geometry
+          conversion (requested by Sandro Santilli; implemented by Darafei
+          Praliaskouski)
+ - #1467, GT-598, GH-1050, Convert simple 2D geometry columns to typmod on
+          opt-in restore. The typmod assigns the column SRID to SRID 0 inputs
+          (reported by Regina Obe; fixed by Darafei Praliaskouski)
+ - #1332, GT-602, GH-988, Export axis-aligned bounding boxes with ST_AsX3D
+          option 8 (requested by Regina Obe; implemented by Darafei
+          Praliaskouski)
+ - #4909, GT-1389, ST_FromMVT reads features from Mapbox Vector Tiles in tile or
+          map coordinates (requested by Augustin Trancart; implemented by
+          Darafei Praliaskouski)
+ - #3197, GT-1280, GH-934, ST_OrderingEquals(geom1, geom2, tolerance) for
+          tolerance-based vertex equality (Darafei Praliaskouski)
  - #4868, GT-1337, Add ST_InteriorsIntersect for geometry (GEOS 3.15+)
           (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
  - #2894, GT-1383, [raster] Add ST_KernelDensity for weighted points
@@ -104,6 +122,10 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (reported by Nathaniel Clay; fixed by Darafei Praliaskouski)
  - #2598, GT-1277, GH-1044, [raster] Gaussian blur with ST_Blur
           (reported by Nathaniel Clay; fixed by Darafei Praliaskouski)
+ - #1002, GT-1358, [raster] Filter ST_SummaryStats, ST_SummaryStatsAgg,
+          ST_Count, ST_CountAgg, ST_Histogram, ST_Quantile, ST_ValueCount
+          and ST_ValuePercent by geometry (requested by Bborie Park;
+          implemented by Darafei Praliaskouski)
  - #3363, GT-1364, Add ST_GeometricMedoid to find the collection member
           with the least total distance to the others in 2D or 3D
           (reported by Dan Baston; fixed by Darafei Praliaskouski)
@@ -150,6 +172,10 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
  - #1185, GT-410, [topology] Simplify TopoGeometry table removal
           (Darafei Praliaskouski)
+ - #5996, GT-1216, GH-968, Add ST_RemoveHoles for geometry and geography
+          to drop polygon holes smaller than a threshold, removing enclosed
+          islands in MultiPolygon and MultiSurface
+          (reported by Paul Ramsey; fixed by Darafei Praliaskouski)
  - #5314, GT-382, [topology] Add ST_Extent aggregate for TopoGeometry
           (Darafei Praliaskouski)
  - #2689, GT-716, Rewrite legacy.sql and legacy_minimal.sql aliases as SQL
@@ -160,8 +186,8 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
  - #4392, GT-1366, ST_VoronoiCell returns the cell for each point in a partition
           (GEOS 3.12+) (Darafei Praliaskouski)
  - #5932, #5933, GT-430, [topology] Add a TopoElementArray constructor and
-          accept single TopoElement inputs in CreateTopoGeom
-          (Darafei Praliaskouski)
+          accept single TopoElement inputs in CreateTopoGeom and
+          TopoElementArray_append (Darafei Praliaskouski)
  - GT-1420, GT-121, [topology] Add GetFaceExteriorRing
           (Sandro Santilli, Darafei Praliaskouski)
  - #5274, GT-414, [topology] Add GetNodeEdgesWithAzimuth for edge azimuths
@@ -170,6 +196,8 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (Darafei Praliaskouski)
  - #4847, GT-409, [topology] Union two TopoGeometry objects without changing
           inputs (Darafei Praliaskouski)
+ - #1783, GT-1376, Add ST_3DCentroid for points, lines and planar faces
+          (reported by Mike Taves; fixed by Darafei Praliaskouski)
  - #6123, GT-1367, ST_MakeSimple nodes linework and splits loops at junctions
           (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
  - #5327, #5328, GT-1349, Support geography in ST_ClusterWithin,
@@ -201,6 +229,8 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           nodes while retaining the starting node and signed edge ID
           (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
  - #4942, GT-387, [topology] Add RecomputeEdgeLinking repair function
+          (Darafei Praliaskouski)
+ - #5865, [topology] Add RepairTopology to repair invalid topologies
           (Darafei Praliaskouski)
  - #4400, GT-1362, Add ST_Contour(geometry, ...) to generate contour lines
           or polygonized elevation bands from a TIN, matching the raster
@@ -244,6 +274,8 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (reported by Pierre Racine; fixed by Darafei Praliaskouski)
  - #1379, GT-1370, [raster] Add raster2pgsql --append-band for existing tiles
           (reported by Christopher DeMars; fixed by Darafei Praliaskouski)
+ - #2058, GT-1287, GH-998, [raster] ST_SetValues copies pixels between bands
+          (reported by Pierre Racine; fixed by Darafei Praliaskouski)
  - #1267, Add ST_ResampleToGrid to match an exact raster grid
           (reported by serveralex, Bryce L. Nordgren; fixed by
           Darafei Praliaskouski)
@@ -255,6 +287,9 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Performance *
 
+ - #2993, [topology] Pre-compute face splits before inserting new edges and
+          keep outer face on clockwise islands to avoid redundant edge and
+          node updates (Darafei Praliaskouski)
  - #2629, GT-1289, [raster] Read only active cells of sparse ST_MapAlgebra masks
           (reported by Nathaniel Clay; fixed by Darafei Praliaskouski)
  - #1583, GT-1208, GH-1105, [raster] Speed up windowed ST_Intersection
@@ -293,6 +328,10 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
  - #4688, GT-1352, Speed up ST_Intersection for XY single-ring polygons
           strictly inside a rectangle (GEOS 3.15+) (requested by postgispaul;
           implemented by Darafei Praliaskouski)
+ - #4688, Speed up ST_Union, ST_Difference and ST_SymDifference when an
+          axis-aligned XY rectangle covers a point, line or single-ring
+          polygon (GEOS 3.15+ for rectangle-output paths) (requested by
+          postgispaul; implemented by Darafei Praliaskouski)
  - #6162, GT-957, GH-1199, Cache repeated envelopes and box2d casts in
           ST_TileEnvelope and ST_MakeEnvelope queries (108.5 ms to 72.1 ms on a
           200,000-point test) (John Carmack, Darafei Praliaskouski)
@@ -330,9 +369,18 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Enhancements *
 
+ - #4934, [topology] Deprecate AddNode and AddFace with runtime notices and
+          documentation warnings
+          (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
+ - #3077, [raster] Speed up axis-aligned unskewed same-SRS resampling via
+          GDALRasterIOEx for NearestNeighbour and 64BF Average/RMS, and expose
+          Average, Mode, Med, Q1, Q3, Sum, and RMS resampling algorithms
+          (reported by Bborie Park; fixed by Darafei Praliaskouski)
  - GT-1507, #444, [liblwgeom] Expose GML, MARC21, and X3D geometry parsers
           and MARC21 writer in liblwgeom (reported by Olivier Courtin;
           fixed by Darafei Praliaskouski)
+ - #3555, GT-1404, [raster] Parallelize ST_Union aggregate across workers
+          (reported by Regina Obe; fixed by Darafei Praliaskouski)
  - GT-1449, ST_ExteriorRing returns MultiPolygon shells as a MultiLineString;
           topology.GetFaceExteriorRing returns all outer rings for a corrupt
           multi-polygon face. After upgrading, reconnect and REINDEX affected
@@ -345,6 +393,8 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
  - #2144, GT-1350, [topology] Allow toTopoGeom to reuse existing primitives
           only (requested by Regina Obe; implemented by Darafei Praliaskouski)
+ - GT-1375, #430, Export polyhedral surface faces with ST_AsKML
+          (reported by Olivier Courtin; fixed by Darafei Praliaskouski)
  - #4565, GT-1237, GH-1072, ST_AddMeasure supports geography lines
           (reported by davidsmith9; fixed by Darafei Praliaskouski)
  - #2428, GT-1284, GH-952, Set the minimum number of segments per
@@ -387,6 +437,8 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           comments (Darafei Praliaskouski)
  - #3472, GT-706, ST_AsX3D can emit collection members without Shape wrappers
           (requested by Tom van Tilburg; implemented by Darafei Praliaskouski)
+ - #2584, GT-643, Pass pg_restore options through postgis_restore
+          (Jason Smith, Darafei Praliaskouski)
  - #1195, GT-435, [topology] Allow CopyTopology to skip layers
           (reported by Regina Obe; fixed by Darafei Praliaskouski)
  - #6097, [topology] Add exclude_shared_node parameter to
@@ -428,6 +480,13 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Bug Fixes *
 
+ - #5563, Fix 2D point-to-segment and segment-to-segment distance
+          returning 0 asymmetrically on sub-ULP off-line binary64 inputs,
+          aligning ST_Distance and ST_DWithin(..., 0) with ST_Intersects and
+          ST_Equals (reported by Wenjing; fixed by Darafei Praliaskouski)
+ - #1582, GT-1210, GH-1093, [raster] Fix pixel numbering in the optional
+          ST_CreateIndexRaster script (reported by Pierre Racine; fixed by
+          Darafei Praliaskouski)
  - #5865, [topology] ValidateTopology and RecomputeEdgeLinking now check
           incident edges even when a node has an incorrect containing_face
           (Darafei Praliaskouski)
@@ -509,6 +568,9 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
  - GT-1322, ORDER BY geom <-> ... no longer fails with "index returned tuples
           in wrong order" when the distance rounds below the GiST bound
           (Darafei Praliaskouski)
+ - #5832, GT-1342, Test points against curved polygons in ST_Intersects
+          and ST_Disjoint (reported by Andrea Aime; fixed by Darafei
+          Praliaskouski)
  - GT-1396, [topology] ValidateTopology with a bounding box no longer fails
           or reports a false "face has wrong mbr" when a hole or an isolated
           edge of a face computes as near to the corner of its bounding box
@@ -519,6 +581,11 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (Darafei Praliaskouski)
  - GT-1406, Reject raster union extents that exceed the raster size limit
           (Darafei Praliaskouski)
+ - #2281, GT-1381, [raster] Preserve values and NoData in ST_AsRaster when bands
+          have different pixel types. After upgrading, recompute affected
+          stored raster results and generated columns, REINDEX affected
+          expression and partial indexes, and refresh affected materialized
+          views. (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
  - #2111, GT-1410, [raster] Prevent out-db band numbers from wrapping
           to a different band and report band 256 correctly in ST_BandMetaData
           (reported by Bborie Park; fixed by Darafei Praliaskouski)
@@ -1073,8 +1140,11 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Developer Experience *
 
+ - #5381, Validate DocBook XML and entities in doc/po translations
+          (reported by Regina Obe; fixed by Darafei Praliaskouski)
  - GT-1206, GH-1188, Run Woodpecker checks on native macOS and Linux ARM64
           (Darafei Praliaskouski)
+ - GT-534, Verify that source tarballs build cleanly (Darafei Praliaskouski)
  - #4584, GT-1240, GH-1034, Generate the WKT parser for Git builds
           (reported by Raúl Marín Rodríguez; fixed by Darafei Praliaskouski)
  - #5796, GH-986, Build SQL extension bundles without PGXS

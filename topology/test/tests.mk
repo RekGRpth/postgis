@@ -84,6 +84,8 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/removeedges.sql \
 	$(top_srcdir)/topology/test/regress/removeunusedprimitives.sql \
 	$(top_srcdir)/topology/test/regress/recomputeedgelinking.sql \
+	$(top_srcdir)/topology/test/regress/repairtopology.sql \
+	$(top_srcdir)/topology/test/regress/repairplanfaces.sql \
 	$(top_srcdir)/topology/test/regress/renametopogeometrycolumn.sql \
 	$(top_srcdir)/topology/test/regress/renametopology.sql \
 	$(top_srcdir)/topology/test/regress/share_sequences.sql \
@@ -155,6 +157,7 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/topogeom_edit.sql \
 	$(top_srcdir)/topology/test/regress/topogeom_union.sql \
 	$(top_srcdir)/topology/test/regress/topogeometry_covers.sql \
+	$(top_srcdir)/topology/test/regress/topogeometry_envelope.sql \
 	$(top_srcdir)/topology/test/regress/topogeometry_extent.sql \
 	$(top_srcdir)/topology/test/regress/topogeometry_overlap.sql \
 	$(top_srcdir)/topology/test/regress/topogeometry_srid.sql \

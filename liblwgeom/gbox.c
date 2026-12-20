@@ -19,6 +19,7 @@
  **********************************************************************
  *
  * Copyright 2009 Paul Ramsey <pramsey@cleverelephant.ca>
+ * Copyright 2026 Darafei Praliaskouski <me@komzpa.net>
  *
  **********************************************************************/
 
@@ -82,6 +83,81 @@ BOX3D* box3d_from_gbox(const GBOX *gbox)
 
 	b->srid = SRID_UNKNOWN;
  	return b;
+}
+
+static LWGEOM *
+box3d_face(const POINT4D points[8], const uint8_t idx[4])
+{
+	POINT4D p1 = points[idx[0]], p2 = points[idx[1]], p3 = points[idx[2]], p4 = points[idx[3]];
+	return lwpoly_as_lwgeom(lwpoly_construct_rectangle(LW_TRUE, LW_FALSE, &p1, &p2, &p3, &p4));
+}
+
+/** Represent a box with the lowest-dimensional geometry that has its extent. */
+LWGEOM *
+lwgeom_from_box3d(const BOX3D *box)
+{
+	static const uint8_t box_faces[6][4] = {
+	    {0, 1, 2, 3}, /* z = zmin */
+	    {4, 7, 6, 5}, /* z = zmax */
+	    {0, 4, 5, 1}, /* x = xmin */
+	    {3, 2, 6, 7}, /* x = xmax */
+	    {0, 3, 7, 4}, /* y = ymin */
+	    {1, 5, 6, 2}, /* y = ymax */
+	};
+	static const uint8_t x_plane_face[4] = {0, 1, 5, 4};
+
+	/* Each axis contributes even if its extent is smaller than FP_TOLERANCE. */
+	const bool flat_x = box->xmin == box->xmax;
+	const bool flat_y = box->ymin == box->ymax;
+	const bool flat_z = box->zmin == box->zmax;
+	const uint32_t varying = (!flat_x) + (!flat_y) + (!flat_z);
+
+	if (varying == 0)
+		return lwpoint_as_lwgeom(lwpoint_make3dz(box->srid, box->xmin, box->ymin, box->zmin));
+
+	if (varying == 1)
+	{
+		POINTARRAY *pa = ptarray_construct_empty(LW_TRUE, LW_FALSE, 2);
+		POINT4D endpoints[2] = {
+		    {box->xmin, box->ymin, box->zmin, 0.0},
+		    {box->xmax, box->ymax, box->zmax, 0.0},
+		};
+		for (uint32_t i = 0; i < 2; i++)
+			ptarray_append_point(pa, &endpoints[i], LW_TRUE);
+		return lwline_as_lwgeom(lwline_construct(box->srid, NULL, pa));
+	}
+
+	POINT4D points[8] = {
+	    {box->xmin, box->ymin, box->zmin, 0.0},
+	    {box->xmin, box->ymax, box->zmin, 0.0},
+	    {box->xmax, box->ymax, box->zmin, 0.0},
+	    {box->xmax, box->ymin, box->zmin, 0.0},
+	    {box->xmin, box->ymin, box->zmax, 0.0},
+	    {box->xmin, box->ymax, box->zmax, 0.0},
+	    {box->xmax, box->ymax, box->zmax, 0.0},
+	    {box->xmax, box->ymin, box->zmax, 0.0},
+	};
+
+	if (varying == 2)
+	{
+		const uint8_t *face = box_faces[0];
+		if (flat_x)
+			face = x_plane_face;
+		else if (flat_y)
+			face = box_faces[4];
+		LWGEOM *plane = box3d_face(points, face);
+		lwgeom_set_srid(plane, box->srid);
+		return plane;
+	}
+
+	LWGEOM **geoms = lwalloc(sizeof(LWGEOM *) * 6);
+	LWGEOM *bbox_geom;
+	for (uint32_t i = 0; i < 6; i++)
+		geoms[i] = box3d_face(points, box_faces[i]);
+
+	bbox_geom = lwcollection_as_lwgeom(lwcollection_construct(POLYHEDRALSURFACETYPE, box->srid, NULL, 6, geoms));
+	FLAGS_SET_SOLID(bbox_geom->flags, 1);
+	return bbox_geom;
 }
 
 /* TODO to be removed */
@@ -472,68 +548,60 @@ size_t gbox_serialized_size(lwflags_t flags)
 
 int lw_arc_calculate_gbox_cartesian_2d(const POINT2D *A1, const POINT2D *A2, const POINT2D *A3, GBOX *gbox)
 {
-	POINT2D xmin, ymin, xmax, ymax;
-	POINT2D C;
-	int A2_side;
-	double radius_A;
+	long double ux, uy;
+	long double radius;
+	POINT2D extrema[4];
 
 	LWDEBUG(2, "lw_arc_calculate_gbox_cartesian_2d called.");
 
-	radius_A = lw_arc_center(A1, A2, A3, &C);
+	gbox->xmin = FP_MIN(FP_MIN(A1->x, A2->x), A3->x);
+	gbox->ymin = FP_MIN(FP_MIN(A1->y, A2->y), A3->y);
+	gbox->xmax = FP_MAX(FP_MAX(A1->x, A2->x), A3->x);
+	gbox->ymax = FP_MAX(FP_MAX(A1->y, A2->y), A3->y);
 
-	/* Negative radius signals straight line, p1/p2/p3 are collinear */
-	if (radius_A < 0.0)
+	if (p2d_same(A1, A3))
 	{
-        gbox->xmin = FP_MIN(A1->x, A3->x);
-        gbox->ymin = FP_MIN(A1->y, A3->y);
-        gbox->xmax = FP_MAX(A1->x, A3->x);
-        gbox->ymax = FP_MAX(A1->y, A3->y);
-	    return LW_SUCCESS;
+		ux = ((long double)A2->x - A1->x) / 2;
+		uy = ((long double)A2->y - A1->y) / 2;
+	}
+	else
+	{
+		long double bx = (long double)A2->x - A1->x;
+		long double by = (long double)A2->y - A1->y;
+		long double cx = (long double)A3->x - A1->x;
+		long double cy = (long double)A3->y - A1->y;
+		long double det = 2 * (bx * cy - by * cx);
+		long double b2, c2;
+
+		if (det == 0)
+			return LW_SUCCESS;
+
+		b2 = bx * bx + by * by;
+		c2 = cx * cx + cy * cy;
+		ux = (b2 * cy - c2 * by) / det;
+		uy = (c2 * bx - b2 * cx) / det;
 	}
 
-	/* Matched start/end points imply circle */
-	if ( A1->x == A3->x && A1->y == A3->y )
-	{
-		gbox->xmin = C.x - radius_A;
-		gbox->ymin = C.y - radius_A;
-		gbox->xmax = C.x + radius_A;
-		gbox->ymax = C.y + radius_A;
+	radius = hypotl(ux, uy);
+	if (!isfinite(ux) || !isfinite(uy) || !isfinite(radius))
 		return LW_SUCCESS;
+
+	extrema[0] = (POINT2D){(double)(A1->x + (ux - radius)), (double)(A1->y + uy)};
+	extrema[1] = (POINT2D){(double)(A1->x + ux), (double)(A1->y + (uy - radius))};
+	extrema[2] = (POINT2D){(double)(A1->x + (ux + radius)), (double)(A1->y + uy)};
+	extrema[3] = (POINT2D){(double)(A1->x + ux), (double)(A1->y + (uy + radius))};
+
+	for (int i = 0; i < 4; i++)
+	{
+		if (!isfinite(extrema[i].x) || !isfinite(extrema[i].y))
+			continue;
+		if (!lw_pt_in_arc(&extrema[i], A1, A2, A3))
+			continue;
+		gbox->xmin = FP_MIN(gbox->xmin, extrema[i].x);
+		gbox->ymin = FP_MIN(gbox->ymin, extrema[i].y);
+		gbox->xmax = FP_MAX(gbox->xmax, extrema[i].x);
+		gbox->ymax = FP_MAX(gbox->ymax, extrema[i].y);
 	}
-
-	/* First approximation, bounds of start/end points */
-    gbox->xmin = FP_MIN(A1->x, A3->x);
-    gbox->ymin = FP_MIN(A1->y, A3->y);
-    gbox->xmax = FP_MAX(A1->x, A3->x);
-    gbox->ymax = FP_MAX(A1->y, A3->y);
-
-	/* Create points for the possible extrema */
-	xmin.x = C.x - radius_A;
-	xmin.y = C.y;
-	ymin.x = C.x;
-	ymin.y = C.y - radius_A;
-	xmax.x = C.x + radius_A;
-	xmax.y = C.y;
-	ymax.x = C.x;
-	ymax.y = C.y + radius_A;
-
-	/* Divide the circle into two parts, one on each side of a line
-	   joining p1 and p3. The circle extrema on the same side of that line
-	   as p2 is on, are also the extrema of the bbox. */
-
-	A2_side = lw_segment_side(A1, A3, A2);
-
-	if ( A2_side == lw_segment_side(A1, A3, &xmin) )
-		gbox->xmin = xmin.x;
-
-	if ( A2_side == lw_segment_side(A1, A3, &ymin) )
-		gbox->ymin = ymin.y;
-
-	if ( A2_side == lw_segment_side(A1, A3, &xmax) )
-		gbox->xmax = xmax.x;
-
-	if ( A2_side == lw_segment_side(A1, A3, &ymax) )
-		gbox->ymax = ymax.y;
 
 	return LW_SUCCESS;
 }

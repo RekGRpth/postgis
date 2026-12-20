@@ -136,6 +136,8 @@ topology.sql: \
 	sql/cleanup/DropOrphanedTopoGeometries.sql.in \
 	sql/cleanup/RemoveUnusedPrimitives.sql.in \
 	sql/cleanup/RecomputeEdgeLinking.sql.in \
+	sql/cleanup/RepairPlanFaces.sql.in \
+	sql/cleanup/RepairTopology.sql.in \
 	sql/sqlmm.sql.in \
 	sql/populate.sql.in \
 	sql/polygonize.sql.in \
@@ -170,6 +172,7 @@ topology.sql: \
 	sql/topogeometry/IsValid.sql.in \
 	sql/topoelement/topoelement_agg.sql.in \
 	sql/topogeometry/type.sql.in \
+	sql/topogeometry/envelope.sql.in \
 	sql/topogeometry/pointonsurface.sql.in \
 	sql/topogeometry/extent.sql.in \
 	sql/topogeometry/geometry_search_path.sql.in \

@@ -376,6 +376,7 @@ int project_pt_pt(const POINT4D *A, const POINT4D *B, double distance, POINT4D *
  */
 double lwpoly_area(const LWPOLY *poly);
 double lwcurvepoly_area(const LWCURVEPOLY *curvepoly);
+long double lwcurve_ring_area_abs(const LWGEOM *ring);
 double lwcurve_ring_area_scaled(const LWGEOM *ring, double *scale);
 double lwcurve_ring_area_linear(const LWGEOM *ring);
 double lwtriangle_area(const LWTRIANGLE *triangle);
@@ -563,6 +564,7 @@ int ptarray_raycast_intersections(const POINTARRAY *pa, const POINT2D *p, int *o
 int ptarrayarc_raycast_intersections(const POINTARRAY *pa, const POINT2D *p, int *on_boundary);
 int lwcompound_contains_point(const LWCOMPOUND *comp, const POINT2D *pt);
 int lwgeom_contains_point(const LWGEOM *geom, const POINT2D *pt);
+int lwgeom_has_nurbs(const LWGEOM *geom);
 
 /*
  * The ways two line segments can intersect.
@@ -658,5 +660,11 @@ extern LWGEOM *lwgeom_from_x3d_internal(const char *x3d,
 					const char **errdetail,
 					lw_xml_set_cleanup_cb set_cleanup,
 					void *userdata);
+extern LWGEOM *lwgeom_from_collada_internal(const char *collada,
+					    size_t size,
+					    int32_t srid,
+					    const char **errdetail,
+					    lw_xml_set_cleanup_cb set_cleanup,
+					    void *userdata);
 
 #endif /* _LIBLWGEOM_INTERNAL_H */

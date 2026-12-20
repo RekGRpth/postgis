@@ -49,6 +49,7 @@ TESTS += \
 	$(top_srcdir)/regress/core/clipbybox2d \
 	$(top_srcdir)/regress/core/cluster_geography \
 	$(top_srcdir)/regress/core/cluster \
+	$(top_srcdir)/regress/core/collada \
 	$(top_srcdir)/regress/core/computed_columns \
 	$(top_srcdir)/regress/core/contour \
 	$(top_srcdir)/regress/core/ctors \
@@ -71,6 +72,7 @@ TESTS += \
 	$(top_srcdir)/regress/core/geography \
 	$(top_srcdir)/regress/core/geography_centroid \
 	$(top_srcdir)/regress/core/geography_covers \
+	$(top_srcdir)/regress/core/centroid3d \
 	$(top_srcdir)/regress/core/geometric_median \
 	$(top_srcdir)/regress/core/geometric_medoid \
 	$(top_srcdir)/regress/core/geos310 \
@@ -136,6 +138,7 @@ TESTS += \
 	$(top_srcdir)/regress/core/regress_selectivity \
 	$(top_srcdir)/regress/core/relate \
 	$(top_srcdir)/regress/core/relatematch \
+	$(top_srcdir)/regress/core/remove_holes \
 	$(top_srcdir)/regress/core/remove_irrelevant_points_for_view \
 	$(top_srcdir)/regress/core/removepoint \
 	$(top_srcdir)/regress/core/remove_repeated_points \

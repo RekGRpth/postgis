@@ -1,10 +1,11 @@
-countagg_catalog|3|3
-summarystatsagg_catalog|3|3
+countagg_catalog|4|4
+summarystatsagg_catalog|4|4
 countagg_null_parameter_mismatch|t
 countagg_plan|Finalize Aggregate,Gather,Partial Aggregate,Parallel Seq Scan
 summarystatsagg_plan|Finalize Aggregate,Gather,Partial Aggregate,Parallel Seq Scan
+masked_stats_plan|Finalize Aggregate,Gather,Partial Aggregate,Parallel Seq Scan
 rasterextent_plan|Finalize Aggregate,Gather,Partial Aggregate,Parallel Seq Scan
-parallel_results|POLYGON((0 79996,40008 79996,40008 -10,0 -10,0 79996))|t|t|t|t|t|t|t|t|t|t|t|t
+parallel_results|POLYGON((0 79996,40008 79996,40008 -10,0 -10,0 79996))|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t
 parallel_empty_states|t|t|t
 sampled_nodata_orders|t|t
 sampled_nodata_plan|Finalize Aggregate,Gather,Partial Aggregate,Parallel Seq Scan
@@ -13,3 +14,13 @@ full_nodata_parallel|t|t|t|t|t|t
 distribution_plan|Finalize Aggregate,Gather,Partial Aggregate,Parallel Seq Scan
 distribution_results|t|t|t|40000|0.25|0|40000|40000|3|0.5|0
 distribution_mixed|t|{0,1,3,4}|{40000,20000,20000,0}
+union_catalog|5|5
+union_plan_count|Finalize Aggregate,Gather,Partial Aggregate,Parallel Seq Scan
+union_plan_mean|Finalize Aggregate,Gather,Partial Aggregate,Parallel Seq Scan
+union_plan_all|Finalize Aggregate,Gather,Partial Aggregate,Parallel Seq Scan
+union_plan_orderby|t
+union_parallel_parity|t|t|t|t|t|t|t|t|t
+union_scaled_plan|Finalize Aggregate,Gather,Partial Aggregate,Parallel Seq Scan
+union_scaled_parallel|t|t|t|t
+union_mosaic_plan|Finalize Aggregate,Gather,Partial Aggregate,Parallel Seq Scan
+union_mosaic_parity|t|t|t|t|t|t|t|320|320
