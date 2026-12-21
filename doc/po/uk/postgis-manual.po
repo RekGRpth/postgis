@@ -7358,7 +7358,7 @@ msgstr ""
 "не вміщуються у звичайні сторінки даних (наприклад, довгі тексти, зображення "
 "або складні геометрії з великою кількістю вершин). Див. <link "
 "xlink:href=\"http://www.postgresql.org/docs/current/static/storage-"
-"toast.html \">документацію PostgreSQL щодо TOAST</link> для отримання "
+"toast.html\">документацію PostgreSQL щодо TOAST</link> для отримання "
 "додаткової інформації)."
 
 #. Tag: para
@@ -35789,7 +35789,7 @@ msgid ""
 msgstr ""
 "Для отримання додаткової інформації про поворот, експозицію та тіньове "
 "затінення див. <link xlink:href=\"http://webhelp.esri.com/arcgisdesktop/9.3/"
-"index.cfm? TopicName=How%20Hillshade%20works\">ESRI - Як працює тіньове "
+"index.cfm?TopicName=How%20Hillshade%20works\">ESRI - Як працює тіньове "
 "затінення</link> та <link xlink:href=\"http://e2b.erdas.com/fieldguide/"
 "wwhelp/wwhimpl/common/html/wwhelp.htm?"
 "context=FieldGuide&amp;file=Aspect_Images.html\">Польовий посібник ERDAS - "
@@ -36018,7 +36018,7 @@ msgid ""
 msgstr ""
 "Для отримання додаткової інформації про нахил, експозицію та тіньове "
 "затінення див. <link xlink:href=\"http://webhelp.esri.com/arcgisdesktop/9.3/"
-"index.cfm? TopicName=How%20Hillshade%20works\">ESRI - Як працює тіньове "
+"index.cfm?TopicName=How%20Hillshade%20works\">ESRI - Як працює тіньове "
 "затінення</link> та <link xlink:href=\"http://e2b.erdas.com/fieldguide/"
 "wwhelp/wwhimpl/common/html/wwhelp.htm?"
 "context=FieldGuide&amp;file=Slope_Images.html\">Польовий посібник ERDAS - "
@@ -36197,7 +36197,7 @@ msgid ""
 "contouring algorithm</link>.</refpurpose>"
 msgstr ""
 "<refpurpose>Генерує набір векторних контурів із наданого растрового каналу, "
-"використовуючи <link xlink:href=\"https://gdal.org/api/gdal_alg.html? "
+"використовуючи <link xlink:href=\"https://gdal.org/api/gdal_alg.html?"
 "highlight=contour#_CPPv421GDALContourGenerateEx15GDALRasterBandHPv12CSLConstList16GDALProgressFuncPv\">алгоритм "
 "контурного відображення GDAL</link>.</refpurpose>"
 
@@ -36210,7 +36210,7 @@ msgid ""
 "contouring algorithm</link>.</para>"
 msgstr ""
 "<para>Генерує набір векторних контурів із наданого растрового rfyfke, "
-"використовуючи <link xlink:href=\"https://gdal.org/api/gdal_alg.html? "
+"використовуючи <link xlink:href=\"https://gdal.org/api/gdal_alg.html?"
 "highlight=contour#_CPPv421GDALContourGenerateEx15GDALRasterBandHPv12CSLConstList16GDALProgressFuncPv\">алгоритму "
 "контурного відображення GDAL</link>.</para>"
 
@@ -49877,52 +49877,122 @@ msgstr ""
 #. Tag: para
 #, no-c-format
 msgid "Code"
-msgstr ""
+msgstr "Код"
 
 #. Tag: para
-#, fuzzy, no-c-format
+#, no-c-format
 msgid "Output"
-msgstr "Вивід растрових зображень"
+msgstr "Результат"
+
+#. Tag: para
+#, no-c-format
+msgid "Rows"
+msgstr "Кількість рядків"
 
 #. Tag: para
 #, no-c-format
 msgid "Figure"
-msgstr ""
+msgstr "Рисунок"
+
+#. Tag: para
+#, no-c-format
+msgid "Show figure"
+msgstr "Показати рисунок"
+
+#. Tag: para
+#, no-c-format
+msgid "Hide figure"
+msgstr "Приховати рисунок"
 
 #. Tag: para
 #, no-c-format
 msgid "Copy"
-msgstr ""
+msgstr "Скопіювати"
 
 #. Tag: para
 #, no-c-format
 msgid "Copied"
-msgstr ""
+msgstr "Скопійовано"
 
 #. Tag: para
 #, no-c-format
 msgid "Failed"
-msgstr ""
+msgstr "Не вдалося"
 
 #. Tag: para
 #, no-c-format
 msgid "Show text"
-msgstr ""
+msgstr "Показати текст"
 
 #. Tag: para
 #, no-c-format
 msgid "Hide text"
-msgstr ""
+msgstr "Приховати текст"
 
 #. Tag: para
 #, no-c-format
 msgid "Show output text"
-msgstr ""
+msgstr "Показати текст результату"
 
 #. Tag: para
 #, no-c-format
 msgid "Hide output text"
-msgstr ""
+msgstr "Приховати текст результату"
+
+#. Tag: para
+#, no-c-format
+msgid "shown as WKT or EWKT"
+msgstr "у форматі WKT або EWKT"
+
+#. Tag: para
+#, no-c-format
+msgid "shown as HEXEWKB"
+msgstr "у форматі HEXEWKB"
+
+#. Tag: para
+#, no-c-format
+msgid "Output format"
+msgstr "Формат результату"
+
+#. Tag: para
+#, no-c-format
+msgid "WKT / EWKT"
+msgstr "WKT / EWKT"
+
+#. Tag: para
+#, no-c-format
+msgid "HEXEWKB, as psql prints it"
+msgstr "HEXEWKB, як у psql"
+
+#. Tag: para
+#, no-c-format
+msgid "Language"
+msgstr "Мова"
+
+#. Tag: para
+#, no-c-format
+msgid "Translate this page"
+msgstr "Перекласти цю сторінку"
+
+#. Tag: para
+#, no-c-format
+msgid "Translate this section"
+msgstr "Перекласти цей розділ"
+
+#. Tag: para
+#, no-c-format
+msgid "Translate the manual"
+msgstr "Перекласти посібник"
+
+#. Tag: para
+#, no-c-format
+msgid "Edit on Gitea"
+msgstr "Редагувати в Gitea"
+
+#. Tag: para
+#, no-c-format
+msgid "View source"
+msgstr "Переглянути вихідний текст"
 
 #. Tag: para
 #, no-c-format
@@ -49983,6 +50053,278 @@ msgstr ""
 #, no-c-format
 msgid "Supports geography"
 msgstr ""
+
+#. Tag: title
+#, no-c-format
+msgid "Deprecated SFCGAL Function Aliases"
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"These <code>ST_</code> names remain available for compatibility and emit "
+"deprecation notices. Their entries contain only the legacy signature and "
+"migration link. Use the corresponding <code>CG_</code> pages for behavior, "
+"examples, and geometry support details."
+msgstr ""
+
+#. Tag: refpurpose
+#, no-c-format
+msgid "Deprecated alias for <function>CG_3DIntersection</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_3DIntersection</function> is deprecated as of 3.5.0. Use <xref "
+"linkend=\"CG_3DIntersection\"/> instead."
+msgstr ""
+
+#. Tag: refpurpose
+#, no-c-format
+msgid "Deprecated alias for <function>CG_3DDifference</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_3DDifference</function> is deprecated as of 3.5.0. Use <xref "
+"linkend=\"CG_3DDifference\"/> instead."
+msgstr ""
+
+#. Tag: refpurpose
+#, no-c-format
+msgid "Deprecated alias for <function>CG_3DUnion</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_3DUnion</function> is deprecated as of 3.5.0. Use <xref "
+"linkend=\"CG_3DUnion\"/> instead."
+msgstr ""
+
+#. Tag: refpurpose
+#, no-c-format
+msgid "Deprecated alias for <function>CG_Tesselate</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_Tesselate</function> is deprecated as of 3.5.0. Use <xref "
+"linkend=\"CG_Tesselate\"/> instead."
+msgstr ""
+
+#. Tag: refpurpose
+#, no-c-format
+msgid "Deprecated alias for <function>CG_3DArea</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_3DArea</function> is deprecated as of 3.5.0. Use <xref "
+"linkend=\"CG_3DArea\"/> instead."
+msgstr ""
+
+#. Tag: refpurpose
+#, no-c-format
+msgid "Deprecated alias for <function>CG_Extrude</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_Extrude</function> is deprecated as of 3.5.0. Use <xref "
+"linkend=\"CG_Extrude\"/> instead."
+msgstr ""
+
+#. Tag: refpurpose
+#, no-c-format
+msgid "Deprecated alias for <function>CG_ForceLHR</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_ForceLHR</function> is deprecated as of 3.5.0. Use <xref "
+"linkend=\"CG_ForceLHR\"/> instead."
+msgstr ""
+
+#. Tag: refpurpose
+#, no-c-format
+msgid "Deprecated alias for <function>CG_Orientation</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_Orientation</function> is deprecated as of 3.5.0. Use <xref "
+"linkend=\"CG_Orientation\"/> instead."
+msgstr ""
+
+#. Tag: refpurpose
+#, no-c-format
+msgid "Deprecated alias for <function>CG_MinkowskiSum</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_MinkowskiSum</function> is deprecated as of 3.5.0. Use <xref "
+"linkend=\"CG_MinkowskiSum\"/> instead."
+msgstr ""
+
+#. Tag: refpurpose
+#, no-c-format
+msgid "Deprecated alias for <function>CG_StraightSkeleton</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_StraightSkeleton</function> is deprecated as of 3.1.0. Use "
+"<xref linkend=\"CG_StraightSkeleton\"/> instead."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"Like <function>CG_StraightSkeleton</function>, this function ignores the Z "
+"dimension and always gives a 2D result, even when used on a 3D geometry."
+msgstr ""
+
+#. Tag: refpurpose
+#, no-c-format
+msgid "Deprecated alias for <function>CG_ApproximateMedialAxis</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_ApproximateMedialAxis</function> is deprecated as of 3.5.0. Use "
+"<xref linkend=\"CG_ApproximateMedialAxis\"/> instead."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"Like <function>CG_ApproximateMedialAxis</function>, this function ignores "
+"the Z dimension and always gives a 2D result, even when used on a 3D "
+"geometry."
+msgstr ""
+
+#. Tag: refpurpose
+#, no-c-format
+msgid "Deprecated alias for <function>CG_IsPlanar</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_IsPlanar</function> is deprecated as of 3.5.0. Use <xref "
+"linkend=\"CG_IsPlanar\"/> instead."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"Availability: 2.2.0: This was documented in 2.1.0 but got accidentally left "
+"out in 2.1 release."
+msgstr ""
+"Доступність: 2.2.0: Це було задокументовано в 2.1.0, але випадково пропущено "
+"у випуску 2.1."
+
+#. Tag: refpurpose
+#, no-c-format
+msgid "Deprecated alias for <function>CG_Volume</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_Volume</function> is deprecated as of 3.5.0. Use <xref "
+"linkend=\"CG_Volume\"/> instead."
+msgstr ""
+
+#. Tag: refpurpose
+#, no-c-format
+msgid "Deprecated alias for <function>CG_MakeSolid</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_MakeSolid</function> is deprecated as of 3.5.0. Use <xref "
+"linkend=\"CG_MakeSolid\"/> instead."
+msgstr ""
+
+#. Tag: refpurpose
+#, no-c-format
+msgid "Deprecated alias for <function>CG_IsSolid</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_IsSolid</function> is deprecated as of 3.5.0. Use <xref "
+"linkend=\"CG_IsSolid\"/> instead."
+msgstr ""
+
+#. Tag: refpurpose
+#, no-c-format
+msgid ""
+"Deprecated alias for <function>CG_ConstrainedDelaunayTriangles</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_ConstrainedDelaunayTriangles</function> is deprecated as of "
+"3.5.0. Use <xref linkend=\"CG_ConstrainedDelaunayTriangles\"/> instead."
+msgstr ""
+
+#. Tag: refpurpose
+#, no-c-format
+msgid "Deprecated alias for <function>CG_3DConvexHull</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_3DConvexHull</function> is deprecated as of 3.5.0. Use <xref "
+"linkend=\"CG_3DConvexHull\"/> instead."
+msgstr ""
+
+#. Tag: refpurpose
+#, no-c-format
+msgid "Deprecated alias for <function>CG_AlphaShape</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_AlphaShape</function> is deprecated as of 3.5.0. Use <xref "
+"linkend=\"CG_AlphaShape\"/> instead."
+msgstr ""
+
+#. Tag: refpurpose
+#, no-c-format
+msgid "Deprecated alias for <function>CG_OptimalAlphaShape</function>."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid ""
+"<function>ST_OptimalAlphaShape</function> is deprecated as of 3.5.0. Use "
+"<xref linkend=\"CG_OptimalAlphaShape\"/> instead."
+msgstr ""
+
+#. Tag: para
+#, no-c-format
+msgid "Availability: 3.3.0 - requires SFCGAL &gt;= 1.4.1."
+msgstr "Доступність: 3.3.0 — вимагає SFCGAL &gt;= 1.4.1."
 
 #, no-c-format
 #~ msgid ", <xref linkend=\"GetNodeEdges\"/>"
@@ -53067,14 +53409,6 @@ msgstr ""
 
 #, no-c-format
 #~ msgid ""
-#~ "Availability: 2.2.0: This was documented in 2.1.0 but got accidentally "
-#~ "left out in 2.1 release."
-#~ msgstr ""
-#~ "Доступність: 2.2.0: Це було задокументовано в 2.1.0, але випадково "
-#~ "пропущено у випуску 2.1."
-
-#, no-c-format
-#~ msgid ""
 #~ "is deprecated as of 3.5.0. Use <xref linkend=\"CG_IsSolid\"/> instead."
 #~ msgstr ""
 #~ "є застарілим з версії 3.5.0. Замість нього використовуйте <xref "
@@ -53385,10 +53719,6 @@ msgstr ""
 #~ msgstr ""
 #~ "є застарілим з версії 3.5.0. Замість нього використовуйте <xref "
 #~ "linkend=\"CG_OptimalAlphaShape\"/>."
-
-#, no-c-format
-#~ msgid "Availability: 3.3.0 - requires SFCGAL &gt;= 1.4.1."
-#~ msgstr "Доступність: 3.3.0 — вимагає SFCGAL &gt;= 1.4.1."
 
 #, no-c-format
 #~ msgid ""

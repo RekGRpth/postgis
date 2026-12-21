@@ -1552,7 +1552,7 @@ FROM mvtgeom;
       moves, the default (or 0) uses absolute moves. Third argument may
       be used to reduce the maximum number of decimal digits used in
       output (defaults to 15). Point geometries will be rendered as
-      cx/cy when 'rel' arg is 0, x/y when 'rel' is 1. Multipoint
+      cx/cy when 'rel' arg is 0, x/y when 'rel' is 1. MultiPoint
       geometries are delimited by commas (","), GeometryCollection
       geometries are delimited by semicolons (";").</para>
 
@@ -1568,23 +1568,23 @@ FROM mvtgeom;
     <refsection>
     <title>Examples</title>
     <programlisting language="sql">SELECT ST_AsSVG('POLYGON((0 0,0 1,1 1,1 0,0 0))'::geometry);</programlisting>
-<screen role="text-primary">M 0 0 L 0 -1 1 -1 1 0 Z</screen>
+<screen role="visual-skip text-primary">M 0 0 L 0 -1 1 -1 1 0 Z</screen>
 
         <para>Circular string</para>
     <programlisting language="sql">SELECT ST_AsSVG('CIRCULARSTRING(-2 0,0 2,2 0,0 2,2 4)'::geometry);</programlisting>
-	<screen role="text-primary">M -2 0 A 2 2 0 0 1 2 0 A 2 2 0 0 1 2 -4</screen>
+	<screen role="visual-skip text-primary">M -2 0 A 2 2 0 0 1 2 0 A 2 2 0 0 1 2 -4</screen>
 
         <para>Multi-curve</para>
         <programlisting language="sql">SELECT ST_AsSVG('MULTICURVE((5 5,3 5,3 3,0 3),
 CIRCULARSTRING(0 0,2 1,2 2))'::geometry, 0, 0);</programlisting>
-	<screen role="text-primary">M 5 -5 L 3 -5 3 -3 0 -3 M 0 0 A 2 2 0 0 0 2 -2</screen>
+	<screen role="visual-skip text-primary">M 5 -5 L 3 -5 3 -3 0 -3 M 0 0 A 2 2 0 0 0 2 -2</screen>
 
         <para>Multi-surface</para>
         <programlisting language="sql">SELECT ST_AsSVG('MULTISURFACE(
 CURVEPOLYGON(CIRCULARSTRING(-2 0,-1 -1,0 0,1 -1,2 0,0 2,-2 0),
     (-1 0,0 0.5,1 0,0 1,-1 0)),
 ((7 8,10 10,6 14,4 11,7 8)))'::geometry, 0, 2);</programlisting>
-	<screen role="text-primary">M -2 0 A 1 1 0 0 0 0 0 A 1 1 0 0 0 2 0 A 2 2 0 0 0 -2 0 Z
+	<screen role="visual-skip text-primary">M -2 0 A 1 1 0 0 0 0 0 A 1 1 0 0 0 2 0 A 2 2 0 0 0 -2 0 Z
 M -1 0 L 0 -0.5 1 0 0 -1 -1 0 Z
 M 7 -8 L 10 -10 6 -14 4 -11 Z</screen>
     </refsection>
@@ -1891,7 +1891,7 @@ FROM ST_Subdivide(ST_Letters('PostGIS'),20) WITH ORDINALITY AS f(geom,i);
 <IndexedTriangleSet  index='0 1 2 3 4 5'><Coordinate point='0 0 0 0 0 1 0 1 0 0 0 0 0 1 0 1 1 0'/></IndexedTriangleSet>
 ]]></screen>
 
-    <para>Closed multilinestring (the boundary of a polygon with holes).</para>
+    <para>Closed MultiLineString (the boundary of a polygon with holes).</para>
     <programlisting language="sql"><![CDATA[SELECT ST_AsX3D(ST_GeomFromEWKT('MULTILINESTRING((20 0 10,16 -12 10,0 -16 10,-12 -12 10,-20 0 10,-12 16 10,0 24 10,16 16 10,20 0 10),
   (12 0 10,8 8 10,0 12 10,-8 8 10,-8 0 10,-8 -4 10,0 -8 10,8 -4 10,12 0 10))')
 ) As x3dfrag;

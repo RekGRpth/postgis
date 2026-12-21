@@ -36,12 +36,19 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           requires both corners to have the same number of coordinates
           and rejects trailing non-whitespace characters.
           (Darafei Praliaskouski)
+ - #1329, GT-1436, ST_CombineBBox(box3d, ...), ST_Extent(geometry), and
+          ST_3DExtent(geometry) now raise an error on mixed SRID inputs
+          instead of picking an order-dependent SRID. Pass keep_srid => false
+          to ST_Extent(geometry, boolean) or ST_3DExtent(geometry, boolean)
+          to intentionally ignore SRIDs. (Darafei Praliaskouski)
  - #1990, GT-1353, ST_AsGML option 1 follows EPSG axis order in GML 2
           and 3. For EPSG:4326 it writes latitude first. Remove any
           ST_FlipCoordinates used to compensate for the old order.
           Geography URNs now identify the input CRS.
           This also changes the default output of topology.AsGML.
           (reported by Petr Morávek; fixed by Darafei Praliaskouski)
+ - GT-978, Prefix geometry and raster errors with the calling function
+          (Darafei Praliaskouski)
  - #4848, GT-421, [topology] With topology in search_path, ST_Union(tg) over
           TopoGeometry values returns a new TopoGeometry and writes it to the
           topology; aggregate tg::geometry to keep the old result
@@ -80,6 +87,10 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
  - GT-1548, #873, Add ST_AsCollada and ST_GeomFromCollada for COLLADA 1.4/1.5
           XML export and import (requested by Regina Obe; implemented by
           Darafei Praliaskouski)
+ - #1138, GT-603, GH-1030, [raster] Select the output pixel type in raster2pgsql
+          (reported by Etienne Bellemare Racine; fixed by Darafei Praliaskouski)
+ - #5960, [sfcgal] Add CG_3DContains and CG_3DWithin 3D topological
+          containment predicates (Darafei Praliaskouski)
  - GT-1524, #853, [topology] Add topology.Envelope(TopoGeometry) for fast
           bounding box computation from topology primitives without geometry
           conversion (requested by Sandro Santilli; implemented by Darafei
@@ -97,6 +108,11 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           tolerance-based vertex equality (Darafei Praliaskouski)
  - #4868, GT-1337, Add ST_InteriorsIntersect for geometry (GEOS 3.15+)
           (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
+ - #2136, [raster] Add ST_AsAPNG and ST_AsWebP to animate ordered raster frames,
+          with optional GDAL creation options and built-in temporal delta
+          optimization (duplicate-frame coalescing, dirty-rect cropping, and
+          transparent static-pixel masking)
+          (reported by Regina Obe; fixed by Darafei Praliaskouski)
  - #2894, GT-1383, [raster] Add ST_KernelDensity for weighted points
           (reported by jpk; fixed by Darafei Praliaskouski)
  - #3377, GT-1223, GH-1067, Add ST_Simplify support for geography and fix
@@ -117,8 +133,12 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (reported by cymed; fixed by Darafei Praliaskouski)
  - #4879, GT-1359, [topology] Add ST_Covers for TopoGeometry
           (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
+ - #2600, GT-1238, GH-1079, [raster] Detect edges with Sobel and Canny
+          (reported by Nathaniel Clay; fixed by Darafei Praliaskouski)
  - #2310, GT-1211, #2311, #2312, GH-1091, [raster] Focal statistics with
           ST_Circle, ST_Annulus and ST_Wedge
+          (reported by Nathaniel Clay; fixed by Darafei Praliaskouski)
+ - #2599, GT-1214, GH-1081, [raster] Add ST_Sharpen with UMM and LoG
           (reported by Nathaniel Clay; fixed by Darafei Praliaskouski)
  - #2598, GT-1277, GH-1044, [raster] Gaussian blur with ST_Blur
           (reported by Nathaniel Clay; fixed by Darafei Praliaskouski)
@@ -151,6 +171,10 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
  - #4065, GT-1435, Fit, compose and invert reusable transformations for
           ST_Affine (requested by Paul Ramsey; implemented by Darafei
           Praliaskouski)
+ - #1329, GT-1436, Add ST_SRID(box3d), ST_SetSRID(box3d, integer), and
+          keep_srid overloads for ST_Extent and ST_3DExtent returning box3d
+          (requested by Regina Obe and Sandro Santilli; implemented by
+          Darafei Praliaskouski)
  - GT-592, #398, GH-1023, [loader] Prompt for pgsql2shp passwords
           (reported by Mike Taves; fixed by Darafei Praliaskouski)
  - #4867, GT-379, [topology] Add InteriorsIntersect predicate for TopoGeometry
@@ -232,6 +256,8 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (Darafei Praliaskouski)
  - #5865, [topology] Add RepairTopology to repair invalid topologies
           (Darafei Praliaskouski)
+ - #6095, GT-1395, [topology] RepairTopology snaps close vertex-segment pairs
+          and merges close nodes when tolerance > 0 (Darafei Praliaskouski)
  - #4400, GT-1362, Add ST_Contour(geometry, ...) to generate contour lines
           or polygonized elevation bands from a TIN, matching the raster
           ST_Contour overload (Darafei Praliaskouski)
@@ -287,6 +313,10 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Performance *
 
+ - #2133, [raster] Speed up expression-based ST_MapAlgebra and
+          ST_MapAlgebraExpr by evaluating scalar expressions directly instead of
+          running SPI per pixel
+          (reported by Regina Obe; fixed by Darafei Praliaskouski)
  - #2993, [topology] Pre-compute face splits before inserting new edges and
           keep outer face on clockwise islands to avoid redundant edge and
           node updates (Darafei Praliaskouski)
@@ -369,6 +399,10 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Enhancements *
 
+ - #4048, Add geography overload for postgis_srs_search and fix CRS area
+          sorting element size (Darafei Praliaskouski)
+ - GT-1333, Opt-in manual builds run examples on a temporary PostgreSQL
+          cluster (Darafei Praliaskouski)
  - #4934, [topology] Deprecate AddNode and AddFace with runtime notices and
           documentation warnings
           (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
@@ -477,13 +511,23 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (Darafei Praliaskouski)
  - #2578, GT-391, [topology] Document topology.topology and topology.layer
           metadata tables (Darafei Praliaskouski)
+ - GT-1533, #785, [topology] Snap endpoints within topology precision in
+          ST_AddIsoEdge, ST_AddEdgeModFace, ST_AddEdgeNewFaces, and
+          ST_ChangeEdgeGeom; honor -1 tolerance in GetNodeByPoint,
+          GetEdgeByPoint, and GetFaceByPoint (Darafei Praliaskouski)
 
 * Bug Fixes *
 
+ - [raster] Fix ST_Slope and ST_Aspect returning degrees instead of radians
+          when units is 'RADIANS' or 'rad' due to a case mismatch
+          (Darafei Praliaskouski)
  - #5563, Fix 2D point-to-segment and segment-to-segment distance
           returning 0 asymmetrically on sub-ULP off-line binary64 inputs,
           aligning ST_Distance and ST_DWithin(..., 0) with ST_Intersects and
           ST_Equals (reported by Wenjing; fixed by Darafei Praliaskouski)
+ - #6121, [topology] Snap and split every edge segment within tolerance when
+          adding a node near multiple segments of the same edge
+          (Darafei Praliaskouski)
  - #1582, GT-1210, GH-1093, [raster] Fix pixel numbering in the optional
           ST_CreateIndexRaster script (reported by Pierre Racine; fixed by
           Darafei Praliaskouski)
@@ -565,6 +609,7 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           Refresh cached boxes on affected rows with
           postgis_addbbox(postgis_dropbbox(geom))
           (Darafei Praliaskouski)
+ - GT-1146, Clarify input and output in manual figures (Darafei Praliaskouski)
  - GT-1322, ORDER BY geom <-> ... no longer fails with "index returned tuples
           in wrong order" when the distance rounds below the GiST bound
           (Darafei Praliaskouski)
@@ -784,6 +829,12 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
  - #3915, GT-1394, [geography] Raise "Antipodal (180 degrees long) edge
           detected!" from geography distance, length, perimeter, and
           intersection functions instead of silently returning wrong values
+          (Darafei Praliaskouski)
+ - #3915, GT-1528, [geography] Fix wide (> 180-degree) geography features up to
+          one hemisphere per polygon in either ring orientation: fix bounding-box
+          pole expansion, _ST_PointOutside, cached CircTree point-in-polygon
+          across multi-part collections, collection ST_Covers order, hole-boundary
+          containment, antipodal stab lines, and ST_EstimatedExtent
           (Darafei Praliaskouski)
  - #2800, GT-595, GH-1021, [raster] Preserve ST_Rescale extent
           (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
@@ -1140,11 +1191,20 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Developer Experience *
 
- - #5381, Validate DocBook XML and entities in doc/po translations
-          (reported by Regina Obe; fixed by Darafei Praliaskouski)
+ - #3455, GT-1345, Document geometry names and SQL parameter conventions in the
+          developer guide, enforce geometry type casing in docbook_qa.py, and
+          normalize geometry type capitalization across the manual
+          (requested by Dan Baston; implemented by Darafei Praliaskouski)
+ - #5381, #6014, #5074, Validate DocBook XML/entities/elements in doc/po
+          translations via a dedicated non-blocking CI check and fall back
+          individual broken translations to English at build time so Weblate
+          typos never break English or website documentation builds
+          (reported by Regina Obe and Sandro Santilli;
+          fixed by Darafei Praliaskouski)
  - GT-1206, GH-1188, Run Woodpecker checks on native macOS and Linux ARM64
           (Darafei Praliaskouski)
  - GT-534, Verify that source tarballs build cleanly (Darafei Praliaskouski)
+ - GT-549, Manual FreeBSD full-suite CI (Darafei Praliaskouski)
  - #4584, GT-1240, GH-1034, Generate the WKT parser for Git builds
           (reported by Raúl Marín Rodríguez; fixed by Darafei Praliaskouski)
  - #5796, GH-986, Build SQL extension bundles without PGXS

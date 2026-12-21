@@ -49,10 +49,11 @@ function. The comparison is an uninstalled review artifact and
 
 Use `make -C doc check-localized` after translation-related changes, or run
 `python3 utils/docs/check_po_xml.py [file.po]` (or `make -C doc check-po`) to
-catch broken XML fragments and malformed entities such as
-`&last_release_version ;` before a full DocBook build. Use `make -C doc
-update-po` to refresh translation files when source XML changes need to be
-propagated.
+report broken XML fragments, unknown tags, and malformed entities such as
+`&last_release_version ;` in CI without blocking English or localized builds
+(localized builds automatically sanitize broken `msgstr` entries back to English
+at build time via `--sanitize`). Use `make -C doc update-po` to refresh
+translation files when source XML changes need to be propagated.
 
 Manual translations are coordinated in Weblate at
 <https://weblate.osgeo.org/projects/postgis/>. The website currently advertises
@@ -65,19 +66,30 @@ renderer. Static raster files under `doc/html/images/static` are limited to
 branding and interface icons; the DocBook checker rejects other raster image
 references. Use DocBook markup for equations and tables.
 
-Visual examples are off by default. Configure with `--with-visual-examples`
-(requires Python 3 and a running PostgreSQL server) to include example figures
-in HTML and PDF and the output representation selector in HTML. Without this
-flag, the build omits both. With it, `make -C doc html` or `make -C doc pdf`
-generates missing example assets automatically from a staged build. You can
-also generate them explicitly:
+Configure with `--with-visual-examples` to include generated figures in
+`make -C doc html`, `chunked-html` and `pdf`, and enable the EWKT / HEXEWKB
+output selector in HTML. The build starts a temporary PostgreSQL cluster
+using the configured binaries, connects through a private Unix socket and
+removes the cluster when the examples finish. Allow a few minutes for the
+first build to compile PostGIS if needed and run the examples. Subsequent
+builds reuse the figures and native output until the manual XML, renderer or
+example fixtures change.
 
-```sh
-./configure --with-visual-examples
-make -C regress visual-examples
-make -C doc html
-make -C doc pdf
-```
+By default, the manual omits example figures and the output selector.
+An opted-in build fails if it cannot run the examples. To disable them for a
+single build, use `make -C doc html VISUAL_EXAMPLES=no`.
+
+To regenerate the figures, run `make -C regress visual-examples`.
+This target and `make -C regress exampletest` also start a temporary server.
+They fail if it cannot start.
+
+If a CI job already started a disposable server, it can reuse that server
+with `make -C regress visual-examples EXAMPLETEST_USE_EXISTING=yes`.
+Set `PGHOST` and `PGPORT` for that server first. The tests create
+`postgis_exampletest` and remove it on exit. If the database already
+exists, the tests stop without changing it. Pass
+`EXAMPLETESTDB=<unused-name>` to choose another name. Supply a database
+name here. Connection strings are unsupported.
 
 The renderer writes SVG and a manifest under
 `doc/html/images/visual-examples`. HTML embeds those SVG files directly. The
@@ -177,9 +189,9 @@ such as psql, pgAdmin, and other tools that display PostgreSQL object comments,
 so the `refpurpose`, signatures, and examples should make sense outside the
 HTML manual too.
 
-Run `make -C regress visual-examples` before building HTML or PDF. It verifies
-every runnable example and automatically generates a figure for geometry found
-in the result or in SQL literals. The staged PostGIS library supplies the SVG
+The visual example run verifies examples selected for figures or native output
+and generates figures for geometry found in the result or in SQL literals.
+The staged PostGIS library supplies the SVG
 paths and the PDF fallbacks are rasterized from the same SVG, so no second
 geometry implementation or checked-in image is needed. Use
 `role="visual-primary"` with a stable `xml:id` only when an authored example
@@ -203,6 +215,11 @@ coordinate frame. Use `role="visual-separate-output"` when independent output
 columns should be compared in separate frames at a common scale. Geometry
 columns named with an `input_` prefix are treated as authored input layers; in
 separate-output mode their remaining column names also label their frames.
+Use `role="visual-geometry-columns"` on a `screen` when the example
+returns extra geometry columns for the figure alongside documented values
+such as areas or counts. Name the figure-only columns `input_*` or
+`result_*`. The figure includes those columns, and the example checker
+compares the remaining columns with the `screen`.
 Use `role="psql-expanded"` on a `screen` when a wide result is clearer in
 psql's expanded display: one `-[ RECORD n ]-` block per row and one
 `column | value` line per field. The example runner transposes this display
@@ -249,6 +266,70 @@ The public website also links training material, including the Introduction to
 PostGIS workshop. The workshop has its own upstream repository under the PostGIS
 umbrella at <https://github.com/postgis/postgis-workshops>; route workshop
 changes there instead of adding them to the core documentation tree.
+
+## Geometry Names in the Manual
+
+Use mixed case for named geometry types in prose and uppercase for WKT.
+Use lowercase for common nouns and the SQL types below.
+
+| Context | Example |
+| --- | --- |
+| A named geometry type in prose | A `<type>MultiPolygon</type>` contains zero or more `<type>Polygon</type>` elements. |
+| An ordinary description | The polygon has two holes. |
+| Well-known text (WKT) in an example | `MULTIPOLYGON(((0 0,0 1,1 1,0 0)))` |
+| SQL types in a signature | `<type>geometry</type>` and `<type>geography</type>` |
+
+Preserve the actual query output. For the WKT above, `ST_GeometryType` returns
+`ST_MultiPolygon` and `GeometryType` returns `MULTIPOLYGON`.
+
+Run `make check-spell` from the repository root with codespell installed, and
+`make -C doc check` (which validates geometry-type casing rules via
+`utils/docs/docbook_qa.py`). Check capitalization separately when reviewing
+examples.
+
+## SQL Parameter Names
+
+Prefer plain, complete English words separated by underscores (`lowercase
+snake_case`) so non-native English speakers do not have to guess abbreviations,
+acronyms, or glued words (for example: `tile_width` instead of `tw`,
+`pixel_type` instead of `pixeltype`, `nodata_value` instead of `nodataval`,
+`callback_function` instead of `onerastngbuserfunc`, `right_inclusive` instead
+of `right`). Use canonical lowercase `snake_case` parameter names in SQL
+function definitions and DocBook `<paramdef>`/`<parameter>` synopses.
+
+Parameter naming normalization applies to `IN` (and `VARIADIC`) input
+parameters. Do **not** rename existing `OUT` return columns (such as
+`columnx`, `rowy`, `numbands`, `idx`, `i`, `j`) because SQL callers reference
+them as record field names (for example, `(ST_WorldToRasterCoord(...)).columnx`).
+
+Avoid any PostgreSQL non-unreserved keyword (`SELECT word FROM pg_get_keywords()
+WHERE catcode <> 'U'`, including `precision`, `position`, `offset`, `right`,
+`table`, `schema`, `column`, `order`) as an `IN` parameter name so callers never
+need double quotes when using named notation (`=>`); use unambiguous
+alternatives such as `max_decimal_digits`, `decimal_digits`, `tolerance`,
+`index`, `left_right_offset`, or `right_inclusive`. PostgreSQL aggregate
+functions accept positional arguments only.
+
+Narrow mathematical and domain-standard exceptions are valid: affine matrix
+coefficients `a`–`i` in `ST_Affine` / `ST_MakeAffine`, grid cell outputs
+`OUT i`, `OUT j`, and standard unambiguous coordinate or format tokens (`x`, `y`,
+`z`, `m`, `dx`, `dy`, `dz`, `dm`, `srid`, `wkt`, `ewkt`, `wkb`, `ewkb`,
+`geojson`, `gml`, `kml`, `x3d`, `polyline`, `tin`, `eps`, `id`, `ids`). By
+contrast, `g`, `a`, `b`, and `i` are forbidden for geometry inputs or 1-based
+point indices.
+
+| Scope | Canonical names | Never |
+| --- | --- | --- |
+| Single spatial argument | `geom` (`geometry`), `geog` (`geography`), `rast` (`raster`), `topogeom` (`TopoGeometry`), or a specific semantic noun (`linestring`, `line`, `point`, `polygon`, `surface`, `box`) | `g`, `g1`, `geom1` (for 1-arg functions), `geomA`, `ageom`, `inputgeom`, `param_geom`, `a_point`, `a_linestring`, `geom_txt`, `tg`, `te`, `r` |
+| Two spatial arguments | `geom1`/`geom2`, `geog1`/`geog2`, `rast1`/`rast2` for symmetric operations; semantic pairs for asymmetric operations (`point1`/`point2`, `origin`/`target`, `input`/`reference`, `blade`, `linestring`/`point`) | `A`/`B` (non-matrix), `g1`/`g2`, `geomA`/`geomB`, `geogA`/`geogB`, `pointa`/`pointb`, `geogpolyA`/`geogpointB` |
+| Scalars, coordinates, tolerances, options & formats | `x`, `y`, `z`, `m`, `srid`, `tolerance`, `max_decimal_digits`, `decimal_digits`, `options`, `index`, `left_right_offset`, `distance`, `radius`, `quad_segs`, `max_vertices`, `right_inclusive`, `format`, `endian`, `wkt`, `ewkt`, `wkb`, `ewkb`, `geojson`, `gml`, `kml`, `polyline`, `world_x`, `world_y` | `XCoordinate`/`YCoordinate`/`ZCoordinate`/`MCoordinate`, `tol`, `toltype`, `atolerance`, PG non-unreserved keywords (`precision`/`position`/`offset`/`right`/…), `nprecision`, `prec`, `opts`, `precision_in`, `options_in`, `i` (non-grid/index), `txtin`, `tmpl`, `new_srid_in`, `tbl_oid`, `NDR_or_XDR`, `maxdecimaldigits`, `quadsegs`/`segs_per_quarter`, `precision_digits`, `radius_of_buffer`, `num_seg_quarter_circle`, `buffer_style_parameters`, `num_segs_per_qt_circ`, `pos`, `xw`/`yw` |
+| Topology | `topology_name`, `topology`, `topology_id`, `schema_name`, `table_name`, `column_name`, `layer_id`, `feature_type`, `child_layer`, `tolerance`, `grid_size`, `node_id`, `edge_id`, `face_id`, `topogeom`, `topoelement`, `use_large_ids`, `edge_map_table`, `use_smallest_type` | `atopology`, `toponame`, `topoid`, `topo` (when `TopoGeometry`), `useslargeids`, `schema`, `tbl`, `col`, `ltype`, `layertype`, `layerid`, `alayer`, `child`, `tg`, `tgid`, `te`, `ageom`, `acurve`, `anode`, `anedge`, `e1id`, `vis`, `newtopo`, `nsprefix_in`, `edgeMapTable`, `useSmallestType`, `gridSize` |
+| Raster | `rast`, `band`, `band1`, `band2`, `x`, `y`, `width`, `height`, `tile_width`, `tile_height`, `pixel_type`, `pixel_types`, `nodata_value`, `nodata_values`, `exclude_nodata_value`, `callback_function`, `positions`, `force_checking`, `out_as_in`, `algorithm` | `nband`, `nband1`, `nband2`, `bandnum`, `pt`, `tw`, `th`, `tab`, `col`, `algo`, `ext`, `pixeltype`, `nodataval`, `nodatavalue` (missing underscore), `outasin`, `forceChecking`, `xcolumn`/`xr`, `yr`, `rastercolumn`/`rastcolumn`/`geocolumn_name`, `onerastuserfunc`/`onerastngbuserfunc`/`tworastuserfunc` |
+
+Alignment rule: SQL definitions and DocBook synopses must match using canonical
+names. When an existing SQL function exposes a non-canonical `IN` parameter name,
+rename it in SQL via `-- Replaces ... deprecated in X.Y.0` rather than
+degrading the manual's parameter names.
 
 ## Review Style
 

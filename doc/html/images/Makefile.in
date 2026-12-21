@@ -37,10 +37,13 @@ ALL_IMAGES = $(STATIC_IMAGES)
 
 PDF_IMAGES_BUILD_DIR ?= pdf-images
 PDF_IMAGES = $(ALL_IMAGES:%=$(PDF_IMAGES_BUILD_DIR)/%)
-VISUAL_EXAMPLES = @VISUAL_EXAMPLES@
+VISUAL_EXAMPLES ?= @VISUAL_EXAMPLES@
 VISUAL_EXAMPLES_DIR = visual-examples
 VISUAL_EXAMPLES_MANIFEST = $(VISUAL_EXAMPLES_DIR)/manifest.json
 VISUAL_EXAMPLES_XML_MANIFEST = $(VISUAL_EXAMPLES_DIR)/manifest.xml
+ifeq ($(VISUAL_EXAMPLES),yes)
+have_visual_examples = $(and $(wildcard $(VISUAL_EXAMPLES_MANIFEST)),$(wildcard $(VISUAL_EXAMPLES_XML_MANIFEST)))
+endif
 
 all: visual-examples-check
 
@@ -57,7 +60,7 @@ else
 endif
 
 visual-examples-pdf: visual-examples-check
-ifeq ($(VISUAL_EXAMPLES),yes)
+ifneq ($(have_visual_examples),)
 	@mkdir -p $(PDF_IMAGES_BUILD_DIR)/$(VISUAL_EXAMPLES_DIR)
 	@converter=$${POSTGIS_DOC_CONVERTER:-}; rasterizer=convert; \
 	if test -z "$$converter"; then \
@@ -67,28 +70,33 @@ ifeq ($(VISUAL_EXAMPLES),yes)
 		elif command -v convert >/dev/null 2>&1; then converter="convert"; \
 		else echo "Could not find a converter for visual-example PDF fallbacks." >&2; exit 1; fi; \
 	fi; \
-	for source in $(VISUAL_EXAMPLES_DIR)/*.svg; do \
+	for source in $(wildcard $(VISUAL_EXAMPLES_DIR)/*.svg); do \
 		name=$$(basename "$$source" .svg); \
 		target="$(PDF_IMAGES_BUILD_DIR)/$(VISUAL_EXAMPLES_DIR)/$$name.png"; \
 		temporary="$$target.tmp.png"; \
 		diagnostics="$$target.tmp.log"; \
 		embedded_tmpdir=; \
+		converter_source="$$source"; \
+		pattern="(xlink:)?href=['\"]data:image/[^;]+;base64,"; \
+		if test "$$rasterizer" = rsvg; then \
+			pattern="(xlink:)?href=['\"]data:image/webp;base64,"; \
+		fi; \
+		if grep -Eq "$$pattern" "$$source"; then \
+			embedded_tmpdir=$$(mktemp -d "$${TMPDIR:-/tmp}/postgis-visual-svg.XXXXXX"); \
+			converter_source="$$embedded_tmpdir/$$name.svg"; \
+			$(PERL) $(srcdir)/prepare-svg-for-converter.pl "$$source" "$$converter_source" "$$embedded_tmpdir" || \
+				{ rm -rf "$$embedded_tmpdir"; exit 1; }; \
+		fi; \
 		rm -f "$$temporary" "$$diagnostics"; \
 		if test "$$rasterizer" = rsvg; then \
-			rsvg-convert -w 1200 -b white -o "$$temporary" "$$source" 2>"$$diagnostics" || \
-				{ cat "$$diagnostics" >&2; exit 1; }; \
+			rsvg-convert -w 1200 -b white -o "$$temporary" "$$converter_source" 2>"$$diagnostics"; \
 		else \
-			converter_source="$$source"; \
-			if grep -Eq "(xlink:)?href=['\"]data:image/[^;]+;base64," "$$source"; then \
-				embedded_tmpdir=$$(mktemp -d "$${TMPDIR:-/tmp}/postgis-visual-svg.XXXXXX"); \
-				converter_source="$$embedded_tmpdir/$$name.svg"; \
-				$(PERL) $(srcdir)/prepare-svg-for-converter.pl "$$source" "$$converter_source" "$$embedded_tmpdir" || exit 1; \
-			fi; \
 			$$converter -density 240 "$$converter_source" -background white -flatten \
-				-resize 1200x1200\> "$$temporary" 2>"$$diagnostics" || \
-				{ cat "$$diagnostics" >&2; test -z "$$embedded_tmpdir" || rm -rf "$$embedded_tmpdir"; exit 1; }; \
-			test -z "$$embedded_tmpdir" || rm -rf "$$embedded_tmpdir"; \
+				-resize 1200x1200\> "$$temporary" 2>"$$diagnostics"; \
 		fi; \
+		status=$$?; \
+		test -z "$$embedded_tmpdir" || rm -rf "$$embedded_tmpdir"; \
+		test "$$status" -eq 0 || { cat "$$diagnostics" >&2; exit 1; }; \
 		test ! -s "$$diagnostics" || { cat "$$diagnostics" >&2; exit 1; }; \
 		test -s "$$temporary" || { echo "Failed to rasterize $$source" >&2; exit 1; }; \
 		mv "$$temporary" "$$target"; \
@@ -101,15 +109,17 @@ endif
 images-install: visual-examples-check $(ALL_IMAGES)
 	mkdir -p $(DESTDIR)$(htmldir)/images
 	$(INSTALL_DATA) $(ALL_IMAGES) $(DESTDIR)$(htmldir)/images/
-ifeq ($(VISUAL_EXAMPLES),yes)
+ifneq ($(have_visual_examples),)
 	mkdir -p $(DESTDIR)$(htmldir)/images/$(VISUAL_EXAMPLES_DIR)
-	$(INSTALL_DATA) $(VISUAL_EXAMPLES_DIR)/*.svg $(VISUAL_EXAMPLES_MANIFEST) $(VISUAL_EXAMPLES_XML_MANIFEST) \
+	$(INSTALL_DATA) $(wildcard $(VISUAL_EXAMPLES_DIR)/*.svg) $(VISUAL_EXAMPLES_MANIFEST) $(VISUAL_EXAMPLES_XML_MANIFEST) \
 		$(DESTDIR)$(htmldir)/images/$(VISUAL_EXAMPLES_DIR)/
 endif
 
 images-uninstall:
 	rm -f $(ALL_IMAGES:%=$(DESTDIR)$(htmldir)/images/%)
-	rm -rf $(DESTDIR)$(htmldir)/images/$(VISUAL_EXAMPLES_DIR)
+ifeq ($(VISUAL_EXAMPLES),yes)
+	$(PERL) "$(srcdir)/uninstall-visual-examples.pl" "$(DESTDIR)$(htmldir)/images/$(VISUAL_EXAMPLES_DIR)"
+endif
 
 # Command to symlink each of the static images
 $(STATIC_IMAGES):

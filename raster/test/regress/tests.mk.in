@@ -103,6 +103,7 @@ RASTER_TEST_UTILITY = \
 	$(top_srcdir)/raster/test/regress/rt_astiff \
 	$(top_srcdir)/raster/test/regress/rt_asjpeg \
 	$(top_srcdir)/raster/test/regress/rt_aspng \
+	$(top_srcdir)/raster/test/regress/rt_asapng \
 	$(top_srcdir)/raster/test/regress/rt_reclass \
 	$(top_srcdir)/raster/test/regress/rt_reclassexact \
 	$(top_srcdir)/raster/test/regress/rt_gdalwarp \
@@ -131,9 +132,11 @@ RASTER_TEST_MAPALGEBRA = \
 	$(top_srcdir)/raster/test/regress/rt_mapalgebra_mask \
 	$(top_srcdir)/raster/test/regress/rt_union \
 	$(top_srcdir)/raster/test/regress/rt_invdistweight4ma \
+	$(top_srcdir)/raster/test/regress/rt_edgedetect \
 	$(top_srcdir)/raster/test/regress/rt_4ma \
 	$(top_srcdir)/raster/test/regress/rt_setvalues_geomval \
 	$(top_srcdir)/raster/test/regress/rt_elevation_functions \
+	$(top_srcdir)/raster/test/regress/rt_sharpen \
 	$(top_srcdir)/raster/test/regress/rt_colormap \
 	$(top_srcdir)/raster/test/regress/rt_grayscale
 
@@ -152,6 +155,7 @@ RASTER_TEST_BUGS = \
 
 RASTER_TEST_LOADER = \
 	$(top_srcdir)/raster/test/regress/loader/Basic \
+	$(top_srcdir)/raster/test/regress/loader/PixelTypes \
 	$(top_srcdir)/raster/test/regress/loader/BasicNoTransaction \
 	$(top_srcdir)/raster/test/regress/loader/AppendBand \
 	$(top_srcdir)/raster/test/regress/loader/Projected \
@@ -243,4 +247,10 @@ endif
 ifeq ($(shell expr "$(POSTGIS_GDAL_VERSION)" ">=" 31100),1)
     TESTS += \
         $(top_srcdir)/raster/test/regress/loader/OverviewNoDataFloat16
+endif
+
+HAVE_GDAL_WEBP := $(shell gdalinfo --format WEBP >/dev/null 2>&1 && echo yes)
+ifeq ($(HAVE_GDAL_WEBP),yes)
+    TESTS += \
+        $(top_srcdir)/raster/test/regress/rt_aswebp
 endif

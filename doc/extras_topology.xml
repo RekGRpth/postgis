@@ -365,7 +365,7 @@ number and an edge number.
 			  <refsection>
 				<title>Description</title>
 				<para>Each row describes one layer of <xref linkend="topogeometry"/> objects.  A layer usually corresponds to a feature-table column added by <xref linkend="AddTopoGeometryColumn"/>; the <varname>schema_name</varname>, <varname>table_name</varname>, and <varname>feature_column</varname> columns identify that table column.  The <varname>topology_id</varname> and <varname>layer_id</varname> columns form the layer primary key and are stored in every TopoGeometry value from the layer.  <type>SELECT</type> privilege on <varname>topology.layer</varname> is granted to <varname>PUBLIC</varname>.</para>
-				<para>The <varname>feature_type</varname> column records the geometry family of the layer: 1 for point or multipoint, 2 for line or multiline, 3 for polygon or multipolygon, and 4 for collection.  The <varname>level</varname> and <varname>child_id</varname> columns describe layer hierarchy.  A simple layer has <varname>level</varname> 0 and <varname>child_id</varname> <literal>NULL</literal>, and stores primitive node, edge, or face references in the topology <varname>relation</varname> table.  A hierarchical layer has <varname>level</varname> greater than 0 and a non-<literal>NULL</literal> <varname>child_id</varname>, and its <varname>relation</varname> rows reference <xref linkend="topogeometry"/> objects from the child layer in the same topology instead of referencing primitives directly.</para>
+				<para>The <varname>feature_type</varname> column records the geometry family of the layer: 1 for point or MultiPoint, 2 for line or multiline, 3 for polygon or MultiPolygon, and 4 for collection.  The <varname>level</varname> and <varname>child_id</varname> columns describe layer hierarchy.  A simple layer has <varname>level</varname> 0 and <varname>child_id</varname> <literal>NULL</literal>, and stores primitive node, edge, or face references in the topology <varname>relation</varname> table.  A hierarchical layer has <varname>level</varname> greater than 0 and a non-<literal>NULL</literal> <varname>child_id</varname>, and its <varname>relation</varname> rows reference <xref linkend="topogeometry"/> objects from the child layer in the same topology instead of referencing primitives directly.</para>
 				<informaltable tabstyle="styledtable">
 					<tgroup cols="3">
 						<thead>
@@ -404,7 +404,7 @@ number and an edge number.
 							<row>
 								<entry><varname>feature_type</varname></entry>
 								<entry><type>integer NOT NULL</type></entry>
-								<entry>Geometry family code: <literal>1</literal> (point/multipoint), <literal>2</literal> (line/multiline), <literal>3</literal> (polygon/multipolygon), or <literal>4</literal> (collection).</entry>
+								<entry>Geometry family code: <literal>1</literal> (point/MultiPoint), <literal>2</literal> (line/multiline), <literal>3</literal> (polygon/MultiPolygon), or <literal>4</literal> (collection).</entry>
 							</row>
 							<row>
 								<entry><varname>level</varname></entry>
@@ -468,13 +468,13 @@ being defined.
 		  </refsection>
             <refsection>
                 <title>Examples</title>
-                 <programlisting>SELECT te[1] AS id, te[2] AS type FROM
+                 <programlisting role="requires-topology-1.0">SELECT te[1] AS id, te[2] AS type FROM
 ( SELECT ARRAY[1, 2]::topology.topoelement AS te ) f;</programlisting>
 <screen> id | type
 ----+------
   1 |    2
                  </screen>
-                 <programlisting>SELECT ARRAY[1, 2]::topology.topoelement;</programlisting>
+                 <programlisting role="requires-topology-1.0">SELECT ARRAY[1, 2]::topology.topoelement;</programlisting>
 <screen>  te
 -------
  {1,2}
@@ -507,13 +507,13 @@ being defined.
 		  </refsection>
             <refsection>
                 <title>Examples</title>
-                 <programlisting>SELECT '{{1,2},{4,3}}'::topology.topoelementarray AS tea;</programlisting>
+                 <programlisting role="requires-topology-1.0">SELECT '{{1,2},{4,3}}'::topology.topoelementarray AS tea;</programlisting>
 <screen>{{1,2},{4,3}}</screen>
                  <para>This is the more verbose equivalent.</para>
-                 <programlisting>SELECT ARRAY[ARRAY[1, 2], ARRAY[4, 3]]::topology.topoelementarray AS tea;</programlisting>
+                 <programlisting role="requires-topology-1.0">SELECT ARRAY[ARRAY[1, 2], ARRAY[4, 3]]::topology.topoelementarray AS tea;</programlisting>
 <screen>{{1,2},{4,3}}</screen>
                  <para>This example uses the array aggregate function packaged with topology.</para>
-                 <programlisting>
+                 <programlisting role="requires-topology-1.0">
 SELECT topology.TopoElementArray_Agg(ARRAY[e, t] ORDER BY e, t) As tea
 FROM generate_series(1, 4) As e CROSS JOIN generate_series(1, 3) As t;
                  </programlisting>
@@ -1807,7 +1807,13 @@ An edge endpoint can be reassigned to an existing node at that location.
 Otherwise, moving it to its recorded node requires sufficient tolerance.
 An intersection such as (1/3, 1/3) cannot be stored exactly in double
 precision and may also require a positive tolerance. Positive values bound
-XY displacement in the coordinate system of the topology. The value
+XY displacement in the coordinate system of the topology. When positive,
+<function>RepairTopology</function> also snaps vertices and nodes within strict
+<varname>tolerance</varname> of non-incident segments or other nodes (matching
+the pairs reported by <xref linkend="FindVertexSegmentPairsBelowDistance"/>),
+merges close nodes, collapses short connecting edges, and retires squeezed-out
+sliver faces whose <varname>TopoGeometry</varname> memberships are already
+covered by a surviving neighbor face. The value
 <literal>-1</literal> uses only the registered precision, even when it is
 zero. Other negative values, infinity, NaN and NULL are errors. Conflicting
 Z values at a shared node can prevent repair.
@@ -2549,6 +2555,12 @@ Adds a collection of geometries to a given empty topology and returns a message 
                 <varname>TopoGeometry</varname>. Use <xref linkend="toTopoGeom"/>
                 to load individual feature geometries into a registered layer.</para>
 
+                <note><para>
+Initial input noding uses exact geometry operations, while inserting the
+resulting edges and isolated points uses the topology's <varname>precision</varname>
+when non-zero (or an automatic minimum floating-point tolerance when
+<varname>precision</varname> is <literal>0</literal>).
+                </para></note>
 
                 <!-- use this format if new function -->
                 <para role="availability" conformance="2.0">Availability: 2.0 </para>
@@ -2668,6 +2680,14 @@ leaves its Z unchanged.
 The input point SRID must match the SRID of the topology.
                 </para>
 
+                <note><para>
+When <varname>tolerance</varname> is omitted or <literal>-1</literal>, the
+function uses the topology's <varname>precision</varname> if non-zero, or
+derives an automatic minimum floating-point tolerance when
+<varname>precision</varname> is <literal>0</literal>. Pass <literal>0</literal>
+to disable snapping.
+                </para></note>
+
                 <!-- use this format if new function -->
                 <para role="availability" conformance="2.0.0">Availability: 2.0.0</para>
                 <para role="changed" conformance="3.8.0">Changed: 3.8.0 requires the input point SRID to match the topology SRID.</para>
@@ -2721,7 +2741,7 @@ COMMIT;</programlisting>
 				<refname>TopoGeo_AddLineString</refname>
 
 				<refpurpose>
-Adds a linestring to an existing topology using a tolerance and possibly splitting existing edges/faces.
+Adds a LineString to an existing topology using a tolerance and possibly splitting existing edges/faces.
 				</refpurpose>
 			</refnamediv>
 
@@ -2750,8 +2770,8 @@ Adds a linestring to an existing topology using a tolerance and possibly splitti
                 <title>Description</title>
 
                 <para>
-Adds a linestring to an existing topology and returns a set of signed edge identifiers forming it up
-(negative identifies mean the edge goes in the opposite direction of the input linestring).
+Adds a LineString to an existing topology and returns a set of signed edge identifiers forming it up
+(negative identifies mean the edge goes in the opposite direction of the input LineString).
                 </para>
 
                 <para>
@@ -2789,6 +2809,14 @@ line, provided the snap does not violate topology invariants.
                 </para>
 
                 <note><para>
+When <varname>tolerance</varname> is omitted or <literal>-1</literal>, the
+function uses the topology's <varname>precision</varname> if non-zero, or
+derives an automatic minimum floating-point tolerance when
+<varname>precision</varname> is <literal>0</literal>. Pass <literal>0</literal>
+to disable snapping.
+                </para></note>
+
+                <note><para>
 When adding many lines, the load order can have a large impact on
 performance because each call checks the line against topology elements
 already loaded. In bulk workflows, adding large closed or enclosing
@@ -2817,7 +2845,7 @@ up to caller, see <xref linkend="Topology_StatsManagement"/>.
 				<para>A horizontal line at elevation 0 crosses a vertical line at
 				elevation 10. The horizontal line is loaded first, so the four
 				edges meet at <literal>POINT Z (5 0 0)</literal>.</para>
-<programlisting language="sql" role="example-test">CREATE OR REPLACE FUNCTION pg_temp.crossing_edges()
+<programlisting language="sql" role="example-test requires-topology-1.0">CREATE OR REPLACE FUNCTION pg_temp.crossing_edges()
 RETURNS SETOF geometry
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -2864,7 +2892,7 @@ ORDER BY ST_X(ST_StartPoint(geom)), ST_Y(ST_StartPoint(geom)),
 				<refname>TopoGeo_AddLineStringDetails</refname>
 
 				<refpurpose>
-Adds a linestring to an existing topology and reports inserted line edges
+Adds a LineString to an existing topology and reports inserted line edges
 and side-effect splits of pre-existing edges.
 				</refpurpose>
 			</refnamediv>
@@ -2895,7 +2923,7 @@ and side-effect splits of pre-existing edges.
 				<title>Description</title>
 
 				<para>
-Adds a linestring to an existing topology using the same snapping and edge-limit
+Adds a LineString to an existing topology using the same snapping and edge-limit
 rules as <xref linkend="TopoGeo_AddLineString"/>, and returns detail rows
 describing the affected edges. Rows with <varname>event</varname> set to
 <varname>input</varname> return the signed edges produced by
@@ -2925,6 +2953,14 @@ This function is useful when loading multiple source datasets into one topology
 and keeping a source-to-edge mapping after later inserts split edges loaded
 from earlier sources.
 				</para>
+
+				<note><para>
+When <varname>tolerance</varname> is omitted or <literal>-1</literal>, the
+function uses the topology's <varname>precision</varname> if non-zero, or
+derives an automatic minimum floating-point tolerance when
+<varname>precision</varname> is <literal>0</literal>. Pass <literal>0</literal>
+to disable snapping.
+				</para></note>
 
 				<para>
 Before returning rows, <function>TopoGeo_AddLineStringDetails</function> checks
@@ -3016,6 +3052,14 @@ The input polygon SRID must match the SRID of the topology.
                 </para>
 
                 <note><para>
+When <varname>tolerance</varname> is omitted or <literal>-1</literal>, the
+function uses the topology's <varname>precision</varname> if non-zero, or
+derives an automatic minimum floating-point tolerance when
+<varname>precision</varname> is <literal>0</literal>. Pass <literal>0</literal>
+to disable snapping.
+                </para></note>
+
+                <note><para>
 Updating statistics about topologies being loaded via this function is
 up to caller, see <xref linkend="Topology_StatsManagement"/>.
                 </para></note>
@@ -3076,6 +3120,14 @@ Existing edges and faces may be split as a consequence of the load.
                 <para>
 The input geometry SRID must match the SRID of the topology.
                 </para>
+
+                <note><para>
+When <varname>tolerance</varname> is omitted or <literal>-1</literal>, the
+function uses the topology's <varname>precision</varname> if non-zero, or
+derives an automatic minimum floating-point tolerance when
+<varname>precision</varname> is <literal>0</literal>. Pass <literal>0</literal>
+to disable snapping.
+                </para></note>
 
                 <para>
 To load several geometries into a populated topology as one batch, call this
@@ -3164,6 +3216,12 @@ COMMIT;</programlisting>
                     (even at the boundaries) then an exception is thrown. If the point already exists as a node, an exception is thrown.</para>
                 <para>If <varname>aface</varname> is not null and the <varname>apoint</varname> is not within the face, then an exception is thrown.</para>
 
+                <note><para>
+This function uses exact SQL/MM semantics and ignores the topology's
+<varname>precision</varname>. Use <xref linkend="TopoGeo_AddPoint"/> to snap a
+point within tolerance to existing nodes or edges.
+                </para></note>
+
                 <!-- use this format if new function -->
                 <para role="availability" conformance="1.1">Availability: 1.1 </para>
 	<para>&sqlmm_compliant; SQL-MM: Topo-Net Routines:  X+1.3.1</para>
@@ -3211,8 +3269,17 @@ COMMIT;</programlisting>
                 <para>If the <varname>alinestring</varname> is not within the face of the face the <varname>anode</varname> and <varname>anothernode</varname> belong to, then an exception is thrown.</para>
                 <para>If the <varname>anode</varname> and <varname>anothernode</varname> are not the start and end points of the <varname>alinestring</varname> then an exception is thrown.</para>
 
+                <note><para>
+When the topology has a non-zero <varname>precision</varname>, start and end
+coordinates of <varname>alinestring</varname> within that tolerance of
+<varname>anode</varname> and <varname>anothernode</varname> are snapped onto the
+registered nodes without moving the nodes. Curve simplicity and edge/node
+crossing checks remain exact.
+                </para></note>
+
                 <!-- use this format if new function -->
                 <para role="availability" conformance="1.1">Availability: 1.1 </para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 support for snapping curve endpoints within the topology precision onto the registered start and end nodes.</para>
 	<para>&sqlmm_compliant; SQL-MM: Topo-Geo and Topo-Net 3: Routine Details:  X.3.4</para>
 			</refsection>
 
@@ -3267,8 +3334,17 @@ Updates all existing joined edges and relationships accordingly.
                     and endpoints of <varname>acurve</varname> then an error is thrown.</para>
                 <para>If the spatial reference system (srid) of the <varname>acurve</varname> geometry is not the same as the topology an exception is thrown.</para>
 
+                <note><para>
+When the topology has a non-zero <varname>precision</varname>, start and end
+coordinates of <varname>acurve</varname> within that tolerance of
+<varname>anode</varname> and <varname>anothernode</varname> are snapped onto the
+registered nodes without moving the nodes. Curve simplicity and edge/node
+crossing checks remain exact.
+                </para></note>
+
                 <!-- use this format if new function -->
                 <para role="availability" conformance="2.0">Availability: 2.0 </para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 support for snapping curve endpoints within the topology precision onto the registered start and end nodes.</para>
                 <para>&sqlmm_compliant; SQL-MM: Topo-Geo and Topo-Net 3: Routine Details:  X.3.12</para>
 			</refsection>
 
@@ -3332,8 +3408,18 @@ Updates all existing joined edges and relationships accordingly.
                     the <varname>acurve</varname> is not a <varname>LINESTRING</varname>, the <varname>anode</varname> and <varname>anothernode</varname> are not the start
                     and endpoints of <varname>acurve</varname> then an error is thrown.</para>
                 <para>If the spatial reference system (srid) of the <varname>acurve</varname> geometry is not the same as the topology an exception is thrown.</para>
+
+                <note><para>
+When the topology has a non-zero <varname>precision</varname>, start and end
+coordinates of <varname>acurve</varname> within that tolerance of
+<varname>anode</varname> and <varname>anothernode</varname> are snapped onto the
+registered nodes without moving the nodes. Curve simplicity and edge/node
+crossing checks remain exact.
+                </para></note>
+
                 <!-- use this format if new function -->
                 <para role="availability" conformance="2.0">Availability: 2.0 </para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 support for snapping curve endpoints within the topology precision onto the registered start and end nodes.</para>
                 <para>&sqlmm_compliant; SQL-MM: Topo-Geo and Topo-Net 3: Routine Details:  X.3.13</para>
 			</refsection>
 
@@ -3538,6 +3624,13 @@ an error is thrown. An isolated edge in the universal face may sweep over
 isolated nodes in that face. The new curve must still avoid those nodes.
 		</para>
 
+                <note><para>
+When the topology has a non-zero <varname>precision</varname>, start and end
+coordinates of <varname>acurve</varname> within that tolerance of the existing
+edge endpoints are snapped onto those endpoints without moving the nodes.
+Crossing, motion, and isomorphism checks remain exact.
+                </para></note>
+
                 <!-- use this format if new function -->
                 <para role="availability" conformance="1.1.0">Availability: 1.1.0</para>
 
@@ -3545,6 +3638,7 @@ isolated nodes in that face. The new curve must still avoid those nodes.
                 <para>
 	Enhanced: 2.0.0 adds topological consistency enforcement
 		</para>
+                <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 support for snapping curve endpoints within the topology precision onto the existing edge endpoints.</para>
 
                 <para>&sqlmm_compliant; SQL-MM: Topo-Geo and Topo-Net 3: Routine Details X.3.6</para>
 			</refsection>
@@ -3622,6 +3716,13 @@ Returns the identifier of the newly added node.
 				<xref linkend="toTopoGeom"/> with a tolerance. Snapping can move
 				the edge so that it collides with another edge, for example near
 				a node where two nearly parallel edges meet.</para>
+
+				<note><para>
+This function uses exact SQL/MM incidence semantics and ignores the topology's
+<varname>precision</varname> (unlike <xref linkend="ST_NewEdgesSplit"/>, which
+snaps nearby split points within non-zero <varname>precision</varname> onto the
+edge).
+				</para></note>
 
                 <!-- use this format if new function -->
                 <para role="availability" conformance="1.1">Availability: 1.1 </para>
@@ -3734,7 +3835,7 @@ Updates all existing joined edges and relationships accordingly.
 				starting node survives. The small dots on the merged edge mark the
 				vertices where nodes were removed. To keep the node at (0, 0), run
 				the last query with <literal>pg_temp.merge_ring(1)</literal>.</para>
-<programlisting language="sql" role="example-test">CREATE OR REPLACE FUNCTION pg_temp.merge_ring(signed_edge_id bigint)
+<programlisting language="sql" role="example-test requires-topology-1.0">CREATE OR REPLACE FUNCTION pg_temp.merge_ring(signed_edge_id bigint)
 RETURNS TABLE (signed_id bigint, edges geometry, nodes geometry,
                edge geometry, node geometry)
 LANGUAGE plpgsql AS $$
@@ -3856,6 +3957,10 @@ new location is in a different face (since 3.2.0) then an exception is thrown.
                 </para>
                 <para>If the spatial reference system (srid) of the point geometry is not the same as the topology an exception is thrown.</para>
 
+                <note><para>
+This function uses exact SQL/MM semantics and ignores the topology's
+<varname>precision</varname>.
+                </para></note>
 
                 <!-- use this format if new function -->
                 <para role="availability" conformance="2.0.0">Availability: 2.0.0 </para>
@@ -3919,6 +4024,13 @@ Updates all existing joined edges and relationships accordingly.
 				<xref linkend="toTopoGeom"/> with a tolerance. Snapping can move
 				the edge so that it collides with another edge, for example near
 				a node where two nearly parallel edges meet.</para>
+
+				<note><para>
+When the topology has a non-zero <varname>precision</varname>, a point within
+that tolerance of the edge is snapped onto the edge before splitting, without
+moving the edge. The sibling <xref linkend="ST_ModEdgeSplit"/> retains exact
+incidence semantics.
+				</para></note>
 
                 <!-- use this format if new function -->
                 <para role="availability" conformance="1.1">Availability: 1.1 </para>
@@ -4084,10 +4196,11 @@ LINESTRING(227578.91 893913.955,227591.9 893900.4)</screen>
 
 
             <note>
-              <para>If tolerance = 0, the function uses ST_Intersects otherwise uses ST_DWithin.</para>
+              <para>If tolerance = 0, the function uses ST_Intersects otherwise uses ST_DWithin. Pass <literal>-1</literal> to use the topology's <varname>precision</varname> if non-zero (or an automatic minimum floating-point tolerance when <varname>precision</varname> is <literal>0</literal>).</para>
             </note>
             <para>Performed by the GEOS module.</para>
             <para role="availability" conformance="2.0.0">Availability: 2.0.0</para>
+            <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 support for <literal>-1</literal> tolerance to use the topology precision.</para>
           </refsection>
 
 
@@ -4152,8 +4265,16 @@ If no face intersects the given query location, 0 is returned (universal face).
 If more than one face intersect the query location an exception is thrown.
         </para>
 
+        <note><para>
+Pass <literal>tol1 = -1</literal> to use the topology's <varname>precision</varname>
+if non-zero (or an automatic minimum floating-point tolerance when
+<varname>precision</varname> is <literal>0</literal>). Pass <literal>0</literal>
+for exact containment.
+        </para></note>
+
         <para role="availability" conformance="2.0.0">Availability: 2.0.0</para>
         <para role="enhanced" conformance="3.2.0">Enhanced: 3.2.0 more efficient implementation and clearer contract, stops working with invalid topologies.</para>
+        <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 support for <literal>-1</literal> tolerance to use the topology precision.</para>
 		</refsection>
 		<refsection>
 			<title>Examples</title>
@@ -4201,7 +4322,7 @@ FROM ST_GeomFromEWKT('POINT(227591.9 893900.4)') As geom;</programlisting>
 			<para>An exception is thrown if the point falls on a face boundary.</para>
 
 			<note>
-				<para>The function relies on a valid topology, using edge linking and face labeling.</para>
+				<para>The function relies on a valid topology, using edge linking and face labeling. It performs an exact containment check and ignores the topology's <varname>precision</varname>.</para>
 			</note>
 
 			<para role="availability" conformance="3.2.0">Availability: 3.2.0</para>
@@ -4241,10 +4362,11 @@ FROM ST_GeomFromEWKT('POINT(227591.9 893900.4)') As geom;</programlisting>
             <para>If <varname>apoint</varname> doesn't intersect a node, returns 0 (zero).</para>
             <para>If use tolerance &gt; 0 and there is more than one node near the point then an exception is thrown.</para>
             <note>
-              <para>If tolerance = 0, the function uses ST_Intersects otherwise uses ST_DWithin.</para>
+              <para>If tolerance = 0, the function uses ST_Intersects otherwise uses ST_DWithin. Pass <literal>-1</literal> to use the topology's <varname>precision</varname> if non-zero (or an automatic minimum floating-point tolerance when <varname>precision</varname> is <literal>0</literal>).</para>
             </note>
             <para>Performed by the GEOS module.</para>
             <para role="availability" conformance="2.0.0">Availability: 2.0.0</para>
+            <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 support for <literal>-1</literal> tolerance to use the topology precision.</para>
           </refsection>
 
 
@@ -4898,7 +5020,8 @@ FROM topology.FindVertexSegmentPairsBelowDistance('fvsp_example', 0.2);</program
 			<refsection>
 				<title>See Also</title>
 				<para>
-<xref linkend="ValidateTopologyPrecision"/>, <xref linkend="TopoGeo_AddPoint"/>
+<xref linkend="ValidateTopologyPrecision"/>, <xref linkend="TopoGeo_AddPoint"/>,
+<xref linkend="RepairTopology"/>
 				</para>
 			</refsection>
 		</refentry>
@@ -4999,6 +5122,7 @@ get the correct containing face computed.
                 <note><para>If the <varname>apoint</varname> geometry already exists as a node, the node is not added but the existing nodeid is returned.</para></note>
 
                 <warning><para><xref linkend="AddNode"/> is deprecated as of 3.8.0. Use <xref linkend="TopoGeo_AddPoint"/> or <xref linkend="ST_AddIsoNode"/> instead.</para></warning>
+                <note><para>This function uses exact geometry matching and ignores the topology's <varname>precision</varname>. Use <xref linkend="TopoGeo_AddPoint"/> for tolerance-based snapping.</para></note>
                 <!-- use this format if new function -->
                 <para role="availability" conformance="2.0.0">Availability: 2.0.0</para>
 			</refsection>
@@ -5021,7 +5145,7 @@ get the correct containing face computed.
 			<refnamediv>
 				<refname>AddEdge</refname>
 
-				<refpurpose>Deprecated: adds a linestring edge to the edge table and associated start and end points to the point nodes table of the specified topology schema using the specified linestring geometry and returns the edgeid of the new (or existing) edge. Use <function>TopoGeo_AddLineString</function> instead.</refpurpose>
+				<refpurpose>Deprecated: adds a LineString edge to the edge table and associated start and end points to the point nodes table of the specified topology schema using the specified LineString geometry and returns the edgeid of the new (or existing) edge. Use <function>TopoGeo_AddLineString</function> instead.</refpurpose>
 			</refnamediv>
 
 			<refsynopsisdiv>
@@ -5037,10 +5161,11 @@ get the correct containing face computed.
 			<refsection>
 					<title>Description</title>
 
-					<para>Adds an edge to the edge table and associated nodes to the nodes table of the specified <varname>toponame</varname> schema using the specified linestring geometry and returns the edgeid of the new or existing record.
+					<para>Adds an edge to the edge table and associated nodes to the nodes table of the specified <varname>toponame</varname> schema using the specified LineString geometry and returns the edgeid of the new or existing record.
 					The newly added edge has "universe" face on both sides and links to itself.</para>
-					<note><para>If the <varname>aline</varname> geometry crosses, overlaps, contains or is contained by an existing linestring edge, then an error is thrown and the edge is not added.</para></note>
+					<note><para>If the <varname>aline</varname> geometry crosses, overlaps, contains or is contained by an existing LineString edge, then an error is thrown and the edge is not added.</para></note>
 					<note><para>The geometry of <varname>aline</varname> must have the same <varname>srid</varname> as defined for the topology otherwise an invalid spatial reference sys error will be thrown.</para></note>
+					<note><para>This function uses exact geometry matching and ignores the topology's <varname>precision</varname>.</para></note>
 					<para>Performed by the GEOS module.</para>
 					<warning><para><xref linkend="AddEdge"/> is deprecated as of 3.5.0. Use <xref linkend="TopoGeo_AddLineString"/> instead.</para></warning>
 					<para role="availability" conformance="2.0.0">Availability: 2.0.0</para>
@@ -5125,6 +5250,7 @@ existing face record be updated. It is up to the caller to deal with that.
                 <note><para>The <varname>apolygon</varname> geometry must have the same <varname>srid</varname> as defined for the topology otherwise an invalid spatial reference sys error will be thrown.</para></note>
 
                 <warning><para><xref linkend="AddFace"/> is deprecated as of 3.8.0. Use <xref linkend="TopoGeo_AddPolygon"/> instead.</para></warning>
+                <note><para>This function uses exact geometry matching and ignores the topology's <varname>precision</varname>.</para></note>
                 <!-- use this format if new function -->
                 <para role="availability" conformance="2.0.0">Availability: 2.0.0</para>
 			</refsection>
@@ -5762,7 +5888,7 @@ SELECT ST_GetFaceGeometry('topo_boston_test', f.face_id)
 
 			<refsection>
 				<title>Examples</title>
-				<programlisting>SELECT topology.TopoElementArray_Agg(ARRAY[e, t] ORDER BY e, t) As tea
+				<programlisting role="requires-topology-1.0">SELECT topology.TopoElementArray_Agg(ARRAY[e, t] ORDER BY e, t) As tea
 FROM generate_series(1, 3) As e CROSS JOIN generate_series(1, 4) As t;</programlisting>
 <screen>{{1,1},{1,2},{1,3},{1,4},{2,1},{2,2},{2,3},{2,4},{3,1},{3,2},{3,3},{3,4}}</screen>
 			</refsection>
@@ -5840,7 +5966,7 @@ GROUP BY city;</programlisting>
 			<refsection>
 				<title>Examples</title>
 				<para>Construct a TopoElementArray from a single TopoElement.</para>
-				<programlisting>SELECT topology.TopoElementArray(ARRAY[101::bigint, 2]::topology.topoelement) AS tea;</programlisting>
+				<programlisting role="requires-topology-1.0">SELECT topology.TopoElementArray(ARRAY[101::bigint, 2]::topology.topoelement) AS tea;</programlisting>
 <screen>{{101,2}}</screen>
 				<para>Casting a TopoElement to TopoElementArray preserves one dimension.</para>
 				<programlisting>SELECT array_ndims(('{101,2}'::topology.TopoElement)::topology.TopoElementArray) AS dimensions;</programlisting>

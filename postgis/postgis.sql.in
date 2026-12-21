@@ -3377,6 +3377,20 @@ CREATE OR REPLACE FUNCTION ST_SRID(geom geometry)
 	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
 	_COST_DEFAULT;
 
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_SetSRID(box box3d, srid integer)
+	RETURNS box3d
+	AS 'MODULE_PATHNAME','BOX3D_set_srid'
+	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
+	_COST_LOW;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_SRID(box box3d)
+	RETURNS integer
+	AS 'MODULE_PATHNAME','BOX3D_get_srid'
+	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
+	_COST_LOW;
+
 CREATE OR REPLACE FUNCTION postgis_transform_geometry(geom geometry, text, text, int)
 	RETURNS geometry
 	AS 'MODULE_PATHNAME','transform_geom'
@@ -4418,6 +4432,22 @@ CREATE CAST (geometry AS text) WITH FUNCTION text(geometry) AS IMPLICIT;
 CREATE CAST (bytea AS geometry) WITH FUNCTION geometry(bytea) AS IMPLICIT;
 CREATE CAST (geometry AS bytea) WITH FUNCTION bytea(geometry) AS IMPLICIT;
 
+-- Disambiguate box2d calls when both geometry and box3d overloads exist
+-- (box2d casts implicitly to both; historically box2d resolved via geometry).
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_SetSRID(box box2d, srid integer)
+	RETURNS geometry
+	AS 'SELECT @extschema@.ST_SetSRID(@extschema@.geometry($1), $2)'
+	LANGUAGE 'sql' IMMUTABLE STRICT PARALLEL SAFE
+	_COST_LOW;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_SRID(box box2d)
+	RETURNS integer
+	AS 'SELECT @extschema@.ST_SRID(@extschema@.geometry($1))'
+	LANGUAGE 'sql' IMMUTABLE STRICT PARALLEL SAFE
+	_COST_LOW;
+
 ---------------------------------------------------------------
 -- Algorithms
 ---------------------------------------------------------------
@@ -5162,6 +5192,36 @@ CREATE AGGREGATE ST_3DExtent(geometry)(
 	combinefunc = ST_CombineBBox,
 	parallel = safe,
 	stype = box3d
+	);
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _postgis_box3d_extent_2d_transfn(box3d, geometry, boolean)
+	RETURNS box3d
+	AS 'MODULE_PATHNAME', 'BOX3D_extent_combine_2d'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE
+	_COST_LOW;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _postgis_box3d_extent_3d_transfn(box3d, geometry, boolean)
+	RETURNS box3d
+	AS 'MODULE_PATHNAME', 'BOX3D_extent_combine_3d'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE
+	_COST_LOW;
+
+-- Availability: 3.8.0
+CREATE AGGREGATE ST_Extent(geomfield geometry, keep_srid boolean) (
+	sfunc = _postgis_box3d_extent_2d_transfn,
+	stype = box3d,
+	combinefunc = ST_CombineBBox,
+	parallel = safe
+	);
+
+-- Availability: 3.8.0
+CREATE AGGREGATE ST_3DExtent(geomfield geometry, keep_srid boolean) (
+	sfunc = _postgis_box3d_extent_3d_transfn,
+	stype = box3d,
+	combinefunc = ST_CombineBBox,
+	parallel = safe
 	);
 
 -- Availability: 1.2.2

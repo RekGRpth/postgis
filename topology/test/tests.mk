@@ -147,6 +147,7 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/topogeo_addlinestring_single_split.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addlinestring.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addpoint_merge_edges.sql \
+	$(top_srcdir)/topology/test/regress/topogeo_addpoint_6121.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addpoint.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addpolygon.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_small_magnitudes.sql \
@@ -179,6 +180,7 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/verifylargeids.sql \
 	$(top_srcdir)/topology/test/regress/fix_topogeometry_columns.sql \
 	$(top_srcdir)/topology/test/regress/findvertexsegmentpairsbelowdistance.sql \
+	$(top_srcdir)/topology/test/regress/repairtopology_close_pairs.sql \
 	$(top_srcdir)/topology/test/regress/shp2pgsql_topology \
 	$(top_srcdir)/topology/test/regress/shp2pgsql_topology_prepare \
 	$(top_srcdir)/topology/test/regress/shp2pgsql_topology_append \

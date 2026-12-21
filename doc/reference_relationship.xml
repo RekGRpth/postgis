@@ -40,7 +40,7 @@
         Disjoint implies false for spatial intersection.</para>
 
       <note><para>&index_aware;</para></note>
-      <note><para>Because of floating robustness failures, geometries don't always intersect as you'd expect them to after geometric processing. For example the closest point on a linestring to a geometry may not lie on the linestring. For these kind of issues where a distance of a centimeter you want to just consider as intersecting, use <xref linkend="ST_3DDWithin"/>.</para></note>
+      <note><para>Because of floating robustness failures, geometries don't always intersect as you'd expect them to after geometric processing. For example the closest point on a LineString to a geometry may not lie on the LineString. For these kind of issues where a distance of a centimeter you want to just consider as intersecting, use <xref linkend="ST_3DDWithin"/>.</para></note>
 
       <para role="changed" conformance="3.0.0">Changed: 3.0.0 SFCGAL backend removed, GEOS backend supports TINs.</para>
       <para role="availability" conformance="2.0.0">Availability: 2.0.0</para>
@@ -146,7 +146,7 @@ FROM (SELECT 'POINT(0 0 2)'::geometry As pt, 'LINESTRING (0 0 1,0 2 3)'::geometr
 
     <para><function>ST_Contains</function> returns <varname>TRUE</varname> in the following situations:</para>
 
-    <para>A LineString contains a MultiPoint whose points lie in its interior or boundary.</para>
+    <para>A LineString (a) contains a MultiPoint (b) whose points lie in its interior or boundary.</para>
     <programlisting language="sql">SELECT ST_Contains(a, b)
 FROM (SELECT
   'LINESTRING (10 190,60 80,130 120,190 10)'::geometry AS a,
@@ -1358,7 +1358,7 @@ SELECT ST_Overlaps(a, b) AS overlaps, ST_Crosses(a, b) AS crosses,
 FROM (SELECT 'POINT (100 100)'::geometry As a,
              'LINESTRING (30 50,40 160,160 40,180 160)'::geometry  AS b) AS t</programlisting>
 <screen role="visual-primary visual-overlay text-primary">overlaps | crosses | intersects | b_contains_a
----------+----------------------+--------------
+---------+---------+------------+--------------
 f        | f       | t          | t</screen>
 <para>A LineString that partly covers a Polygon intersects and crosses,
 but does not overlap since it has different dimension.</para>

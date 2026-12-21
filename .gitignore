@@ -41,6 +41,7 @@ sfcgal/regress/tests.mk
 # should be either symlinks or generated
 # files, so we ignore them
 doc/html/images/*.png
+doc/.visual-examples-mode
 doc/html/images/visual-examples/
 doc/html/images/pdf-images/
 doc/pdf/
@@ -60,8 +61,11 @@ doc/postgis-nospecial.xml.in
 doc/*.xml.pot
 doc/po/*/*.xml
 doc/po/*/*.xml.in
+doc/po/*/postgis-manual.sanitized.po
+doc/po/*/postgis-manual.sanitized.po.tmp
 doc/po/*/html
 doc/po/*/postgis-html.xsl
+doc/po/*/postgis-epub.xsl
 doc/po/*/Makefile
 doc/po/*/xsl
 doc/po/*/*_comments.sql
@@ -202,6 +206,7 @@ regress/postgis_garden_result.txt
 regress/postgis_exampletest_result.txt
 regress/postgis_exampletest_environment.txt
 regress/raster_garden_result.txt
+regress/sfcgal_garden_result.txt
 regress/topology_garden_result.txt
 sfcgal/Makefile
 sfcgal/regress/Makefile

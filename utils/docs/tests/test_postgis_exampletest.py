@@ -10,6 +10,8 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -42,6 +44,51 @@ def xyz_vertices(points, ring=False):
         {"path": [1, index] if ring else [index], "point": point}
         for index, point in enumerate(points, 1)
     ]
+
+
+@unittest.skipUnless(shutil.which("perl"), "Perl is required")
+class VisualUninstallTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name) / "visual-examples"
+        self.directory.mkdir()
+        self.manifest = self.directory / "manifest.json"
+        self.xml = self.directory / "manifest.xml"
+        self.xml.touch()
+        self.figure = self.directory / "visual-st-envelope-01.svg"
+        self.figure.touch()
+        self.local = self.directory / "local.svg"
+        self.local.write_text("local asset", encoding="utf-8")
+        self.uninstaller = (
+            Path(__file__).resolve().parents[3]
+            / "doc" / "html" / "images" / "uninstall-visual-examples.pl"
+        )
+
+    def uninstall(self, entries):
+        self.manifest.write_text(json.dumps(entries), encoding="utf-8")
+        return subprocess.run(
+            ["perl", str(self.uninstaller), str(self.directory)],
+            capture_output=True, text=True,
+        )
+
+    def test_remove_only_installed_visual_assets(self):
+        named = self.directory / "RT_ST_Convolution_edges.svg"
+        named.touch()
+        result = self.uninstall([
+            {"id": self.figure.stem}, {"id": named.stem}, {"native_output": "0101"},
+        ])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.directory.iterdir()), [self.local])
+        self.assertEqual(self.local.read_text(encoding="utf-8"), "local asset")
+
+    def test_invalid_id_is_rejected_before_removal(self):
+        result = self.uninstall([{"id": self.figure.stem}, {"id": "../local"}])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Invalid figure ID", result.stderr)
+        self.assertEqual(set(self.directory.iterdir()), {
+            self.figure, self.local, self.manifest, self.xml,
+        })
 
 
 class ExampleTestParserTest(unittest.TestCase):
@@ -354,9 +401,79 @@ SELECT 'POINT(1 2)', $$LINESTRING(0 0,1 1)$$,
             example = ExampleTester(source.name).examples()[0]
         self.assertTrue(example["visual_overlay"])
 
+    def test_visual_geometry_columns_role_and_preferred_rules(self):
+        cases = (
+            ("visual-geometry-columns", False),
+            ("visual-primary text-primary visual-geometry-columns", False),
+            ("visual-primary visual-geometry-columns", True),
+        )
+        for role, expected_preferred in cases:
+            with self.subTest(role=role):
+                xml = f"""<book xmlns="http://docbook.org/ns/docbook">
+  <refentry xml:id="geom-cols">
+    <refsection>
+      <programlisting>SELECT ST_X('POINT(1 2)'::geometry) AS x;</programlisting>
+      <screen role="{role}">1</screen>
+    </refsection>
+  </refentry>
+</book>"""
+                with open_tmp_xml() as source:
+                    source.write(xml)
+                    source.flush()
+                    example = ExampleTester(source.name).examples()[0]
+                self.assertTrue(example["visual_geometry_columns"])
+                self.assertEqual("explicit", example["visual_kind"])
+                self.assertEqual(expected_preferred, example["visual_preferred"])
+
+    def test_run_one_example_strips_visual_geometry_columns_for_comparison(self):
+        xml = """<book xmlns="http://docbook.org/ns/docbook">
+  <refentry xml:id="geom-cols-run">
+    <refsection>
+      <programlisting>SELECT 'POINT(0 0)'::geometry AS input_pt, 'POINT(1 1)'::geometry AS result_pt, 42 AS area;</programlisting>
+      <screen role="visual-primary text-primary visual-geometry-columns">42</screen>
+    </refsection>
+  </refentry>
+</book>"""
+        with open_tmp_xml() as source:
+            source.write(xml)
+            source.flush()
+            tester = ExampleTester(source.name)
+            example = tester.examples()[0]
+        raw_rows = QueryRows(
+            [["010100000000000000000000000000000000000000", "0101000000000000000000F03F000000000000F03F", "42"]],
+            headers=["input_pt", "result_pt", "area"],
+            types=["geometry", "geometry", "integer"],
+        )
+        tester.run_psql_query = lambda database, query: raw_rows
+        tester.query_output_types = lambda database, query: ["geometry", "geometry", "integer"]
+        tester.prepare_visual_rows = lambda actual, types: actual
+        actual = tester.run_one_example("manual", example)
+        self.assertEqual(3, len(actual.headers))
+        tester.run_psql_query = lambda database, query: QueryRows(
+            [["010100000000000000000000000000000000000000", "0101000000000000000000F03F000000000000F03F", "99"]],
+            headers=["input_pt", "result_pt", "area"],
+            types=["geometry", "geometry", "integer"],
+        )
+        with self.assertRaisesRegex(RuntimeError, "Example test failed"):
+            tester.run_one_example("manual", example)
+
+    def test_documented_rows_keep_named_scalars_and_nonvisual_geometry(self):
+        rows = QueryRows(
+            [["input-geom", "visible-geom", "1"]],
+            headers=["input_area", "geom", "result_count"],
+            types=["geometry", "geometry", "integer"],
+        )
+        visible = ExampleTester.__new__(ExampleTester).documented_rows(
+            {"visual_geometry_columns": True}, rows
+        )
+        self.assertEqual([["visible-geom", "1"]], visible)
+        self.assertEqual(["geom", "result_count"], visible.headers)
+        self.assertEqual(["geometry", "integer"], visible.types)
+
     def test_visual_layout_roles_do_not_disable_self_contained_queries(self):
         for role, flag in (
             ("visual-overlay", "visual_overlay"),
+            ("visual-geometry-columns", "visual_geometry_columns"),
             ("visual-direction", "visual_direction"),
             ("visual-separate-output", "visual_separate_output"),
             ("visual-tessellation", "visual_tessellation"),
@@ -438,7 +555,7 @@ SELECT 'POINT(1 2)', $$LINESTRING(0 0,1 1)$$,
     def test_capability_roles_are_parsed_and_compared_generically(self):
         xml = """<book xmlns="http://docbook.org/ns/docbook">
   <refentry xml:id="capability"><refsection>
-    <programlisting role="requires-geos-3.15 requires-proj-9.2 requires-cgal-6.1 requires-protobuf-1.1.0 requires-raster-1.0.0">SELECT 1;</programlisting>
+    <programlisting role="requires-geos-3.15 requires-proj-9.2 requires-cgal-6.1 requires-protobuf-1.1.0 requires-raster-1.0.0 requires-topology-1.0">SELECT 1;</programlisting>
     <screen>1</screen>
   </refsection></refentry>
 </book>"""
@@ -448,7 +565,7 @@ SELECT 'POINT(1 2)', $$LINESTRING(0 0,1 1)$$,
             tester = ExampleTester(source.name)
             example = tester.examples()[0]
         self.assertEqual(
-            ["geos", "proj", "cgal", "protobuf", "raster"],
+            ["geos", "proj", "cgal", "protobuf", "raster", "topology"],
             [item["name"] for item in example["requirements"]],
         )
         self.assertTrue(tester.requirements_satisfied(
@@ -458,6 +575,7 @@ SELECT 'POINT(1 2)', $$LINESTRING(0 0,1 1)$$,
                 "cgal": (6, 1),
                 "protobuf": (1, 5, 2),
                 "raster": (1, 0, 0),
+                "topology": (3, 8, 0),
             }
         ))
         self.assertFalse(tester.requirements_satisfied(
@@ -467,8 +585,11 @@ SELECT 'POINT(1 2)', $$LINESTRING(0 0,1 1)$$,
                 "cgal": (6, 2),
                 "protobuf": (1, 5, 2),
                 "raster": (1, 0, 0),
+                "topology": (3, 8, 0),
             }
         ))
+        topology = [req for req in example["requirements"] if req["name"] == "topology"]
+        self.assertFalse(tester.requirements_satisfied(topology, {}))
         self.assertEqual(
             (6, 1, 0),
             tester.capability_version(
@@ -550,6 +671,17 @@ SELECT 'POINT(1 2)', $$LINESTRING(0 0,1 1)$$,
         }], requirements)
         self.assertFalse(tester.requirements_satisfied(requirements, {"geos": (3, 10, 7)}))
         self.assertTrue(tester.requirements_satisfied(requirements, {"geos": (3, 12, 0)}))
+
+    def test_cg_3d_predicates_require_sfcgal_2_1(self):
+        tester = ExampleTester.__new__(ExampleTester)
+        for name in ("CG_3DContains", "CG_3DWithin"):
+            with self.subTest(function=name):
+                requirements = tester.inferred_capability_requirements(f"SELECT {name}(a, b)")
+                self.assertFalse(tester.requirements_satisfied(requirements, {"sfcgal": (2, 0, 0)}))
+                self.assertTrue(tester.requirements_satisfied(requirements, {"sfcgal": (2, 1, 0)}))
+
+        requirements = tester.inferred_capability_requirements("SELECT CG_3DIntersects(a, b)")
+        self.assertTrue(tester.requirements_satisfied(requirements, {"sfcgal": (2, 0, 0)}))
 
     def test_cg_issimple_requires_sfcgal_2_3(self):
         tester = ExampleTester.__new__(ExampleTester)
@@ -786,6 +918,57 @@ class ExampleTestComparisonTest(unittest.TestCase):
         self.assertEqual("Output", prepared.visuals[0]["label"])
         self.assertEqual("image/png", prepared.visuals[0]["media_type"])
         self.assertEqual(base64.b64encode(raw).decode("ascii"), prepared.visuals[0]["data"])
+
+    @staticmethod
+    def _png_chunk(tag, payload):
+        return len(payload).to_bytes(4, "big") + tag + payload + b"\x00\x00\x00\x00"
+
+    @staticmethod
+    def _riff_chunk(tag, payload):
+        pad = b"\x00" if len(payload) & 1 else b""
+        return tag + len(payload).to_bytes(4, "little") + payload + pad
+
+    def test_animated_png_actl_bytea_and_svg_embedding(self):
+        ihdr = self._png_chunk(
+            b"IHDR",
+            (160).to_bytes(4, "big") + (120).to_bytes(4, "big") + b"\x08\x06\x00\x00\x00",
+        )
+        actl = self._png_chunk(b"acTL", (12).to_bytes(4, "big") + (0).to_bytes(4, "big"))
+        raw = b"\x89PNG\r\n\x1a\n" + ihdr + actl
+        actual = QueryRows([["\\x" + raw.hex()]], ["st_asapng"])
+        prepared = self.tester.prepare_visual_rows(actual, ["bytea"])
+        self.assertEqual([["Animated PNG image, 160 x 120 pixels"]], prepared)
+        self.assertEqual("Output", prepared.visuals[0]["label"])
+        self.assertEqual("image/png", prepared.visuals[0]["media_type"])
+        svg = self.tester.visual_image_svg("visual-st-asapng-wave", prepared.visuals)
+        encoded = base64.b64encode(raw).decode("ascii")
+        self.assertIn(f'href="data:image/png;base64,{encoded}"', svg)
+
+    def test_still_webp_vp8l_bytea_is_summarized_with_fallback_label(self):
+        bits = (160 - 1) | ((120 - 1) << 14)
+        vp8l = self._riff_chunk(b"VP8L", b"\x2f" + bits.to_bytes(4, "little"))
+        raw = b"RIFF" + (4 + len(vp8l)).to_bytes(4, "little") + b"WEBP" + vp8l
+        actual = QueryRows([["\\x" + raw.hex()]], ["st_aswebp"])
+        prepared = self.tester.prepare_visual_rows(actual, ["bytea"])
+        self.assertEqual([["WebP image, 160 x 120 pixels"]], prepared)
+        self.assertEqual(1, len(prepared.visuals))
+        self.assertEqual("Output", prepared.visuals[0]["label"])
+        self.assertEqual("image/webp", prepared.visuals[0]["media_type"])
+        self.assertEqual(base64.b64encode(raw).decode("ascii"), prepared.visuals[0]["data"])
+
+    def test_animated_webp_vp8x_anim_bytea_and_svg_embedding(self):
+        vp8x_payload = b"\x02\x00\x00\x00" + (180 - 1).to_bytes(3, "little") + (120 - 1).to_bytes(3, "little")
+        chunks = self._riff_chunk(b"VP8X", vp8x_payload) + self._riff_chunk(b"ANIM", b"\x00" * 6)
+        raw = b"RIFF" + (4 + len(chunks)).to_bytes(4, "little") + b"WEBP" + chunks
+        actual = QueryRows([["\\x" + raw.hex()]], ["animation"])
+        prepared = self.tester.prepare_visual_rows(actual, ["bytea"])
+        self.assertEqual([["Animated WebP image, 180 x 120 pixels"]], prepared)
+        self.assertEqual("animation", prepared.visuals[0]["label"])
+        self.assertEqual("image/webp", prepared.visuals[0]["media_type"])
+        svg = self.tester.visual_image_svg("st-aswebp-wave", prepared.visuals)
+        encoded = base64.b64encode(raw).decode("ascii")
+        self.assertIn(f'href="data:image/webp;base64,{encoded}"', svg)
+        self.assertIn('>animation</text>', svg)
 
     def test_non_image_bytea_remains_text_output(self):
         actual = QueryRows([["\\x0102"]], ["payload"])
@@ -1574,6 +1757,39 @@ class VisualExampleTest(unittest.TestCase):
         self.assertIsNotNone(match)
         return float(match.group(1))
 
+    def test_multi_input_relationships_use_distinct_hues(self):
+        svg = self.tester.visual_svg(
+            "visual-st-contains-01",
+            {
+                "bounds": [0, 0, 10, 10],
+                "frames": [{"id": "Code", "label": "Input", "bounds": [0, 0, 10, 10]}],
+                "parts": [
+                    {"ord": 1, "source": "Code", "label": "a", "frame": "Code", "type": "POLYGON", "svg": "M 0 0 L 10 0 10 -10 Z"},
+                    {"ord": 2, "source": "Code", "label": "b", "frame": "Code", "type": "POINT", "x": 2, "y": -3},
+                ],
+            },
+        )
+        self.assertIn('fill="#a62c2b"', svg)
+        self.assertIn('fill="#2878b8"', svg)
+
+    def test_labeled_multipart_inputs_keep_their_semantic_hue(self):
+        svg = self.tester.visual_svg(
+            "visual-st-symdifference-03",
+            {
+                "bounds": [0, 0, 10, 10],
+                "frames": [{"id": "Code", "label": "Input", "bounds": [0, 0, 10, 10]}],
+                "parts": [
+                    {"ord": 1, "source": "Code", "label": "old cover", "frame": "Code", "type": "POLYGON", "svg": "M 0 0 L 2 0 2 -2 Z"},
+                    {"ord": 1, "source": "Code", "label": "old cover", "frame": "Code", "type": "POLYGON", "svg": "M 3 0 L 5 0 5 -2 Z"},
+                    {"ord": 2, "source": "Code", "label": "new cover", "frame": "Code", "type": "POLYGON", "svg": "M 1 0 L 3 0 3 -2 Z"},
+                ],
+            },
+        )
+        self.assertGreaterEqual(svg.count('fill="#a62c2b"'), 2)
+        self.assertIn('fill="#2878b8"', svg)
+        self.assertIn('>old cover</text>', svg)
+        self.assertIn('>new cover</text>', svg)
+
     def test_svg_uses_postgis_fragments_and_stable_source_colors(self):
         svg = self.tester.visual_svg(
             "buffer-example",
@@ -1616,6 +1832,213 @@ class VisualExampleTest(unittest.TestCase):
             svg.index('data-postgis-geometry-id="buffer-example-output-1"'),
             svg.index('data-postgis-geometry-id="buffer-example-code-1"'),
         )
+
+    def test_overlay_inputs_are_translucent_and_code_labels_use_operand_names(self):
+        svg = self.tester.visual_svg(
+            "visual-st-intersection-test",
+            {
+                "bounds": [0, 0, 3, 3],
+                "frames": [
+                    {"id": "Code", "label": "parcels", "bounds": [0, 0, 3, 3]},
+                    {"id": "Output", "label": "Output", "bounds": [0, 0, 3, 3]},
+                ],
+                "parts": [
+                    {"ord": 1, "source": "Code", "label": "Code 1", "frame": "Code",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 0 0 L 2 0 2 2 0 2 Z"},
+                    {"ord": 2, "source": "Code", "label": "Code 2", "frame": "Code",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 1 1 L 3 1 3 3 1 3 Z"},
+                    {"ord": 3, "source": "Output", "label": "Output", "frame": "Output",
+                     "type": "POLYGON", "svg": "M 1 1 L 2 1 2 2 1 2 Z"},
+                ],
+            },
+        )
+        self.assertIn('fill-opacity="0.6"', svg)
+        self.assertIn('>Input</text>', svg)
+        self.assertIn('>A</text>', svg)
+        self.assertIn('>B</text>', svg)
+
+    def test_duplicate_generic_code_labels_fall_back_to_operand_names(self):
+        svg = self.tester.visual_svg(
+            "visual-st-intersection-duplicate-label-test",
+            {
+                "bounds": [0, 0, 3, 3],
+                "frames": [
+                    {"id": "Code", "label": "Input", "bounds": [0, 0, 3, 3]},
+                    {"id": "Output", "label": "Output", "bounds": [0, 0, 3, 3]},
+                ],
+                "parts": [
+                    {"ord": 1, "source": "Code", "label": "Envelope", "frame": "Code",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 0 0 L 2 0 2 2 0 2 Z"},
+                    {"ord": 2, "source": "Code", "label": "Envelope", "frame": "Code",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 1 1 L 3 1 3 3 1 3 Z"},
+                ],
+            },
+        )
+        self.assertIn('>A</text>', svg)
+        self.assertIn('>B</text>', svg)
+        self.assertNotIn('>Envelope</text>', svg)
+
+    def test_coordinate_style_keeps_generic_operand_labels_and_panel_title(self):
+        svg = self.tester.visual_svg(
+            "coordinate-style-test",
+            {
+                "bounds": [0, 0, 3, 3],
+                "frames": [
+                    {"id": "Code", "label": "parcels", "bounds": [0, 0, 3, 3]},
+                    {"id": "Output", "label": "Output", "bounds": [0, 0, 3, 3]},
+                ],
+                "parts": [
+                    {"ord": 1, "source": "Code", "label": "Code 1", "frame": "Code",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 0 0 L 2 0 2 2 0 2 Z"},
+                    {"ord": 2, "source": "Code", "label": "Code 2", "frame": "Code",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 1 1 L 3 1 3 3 1 3 Z"},
+                ],
+            },
+            coordinate_style=True,
+        )
+        self.assertIn('>parcels</text>', svg)
+        self.assertIn('>Code 1</text>', svg)
+        self.assertIn('>Code 2</text>', svg)
+        self.assertNotIn('>Input</text>', svg)
+        self.assertNotIn('class="area-outline"', svg)
+
+    def test_single_multipart_code_geometry_keeps_its_input_title(self):
+        svg = self.tester.visual_svg(
+            "visual-st-union-single-multipart-test",
+            {
+                "bounds": [0, 0, 3, 3],
+                "frames": [
+                    {"id": "Code", "label": "sample", "bounds": [0, 0, 3, 3]},
+                    {"id": "Output", "label": "Output", "bounds": [0, 0, 3, 3]},
+                ],
+                "parts": [
+                    {"ord": 1, "source": "Code", "label": "sample", "frame": "Code",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 0 0 L 1 0 1 1 0 1 Z"},
+                    {"ord": 1, "source": "Code", "label": "sample", "frame": "Code",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 0.5 0 L 2 0 2 1 0.5 1 Z"},
+                    {"ord": 2, "source": "Output", "label": "Output", "frame": "Output",
+                     "type": "POLYGON", "svg": "M 0 0 L 1 0 1 1 0 1 Z"},
+                ],
+            },
+        )
+        self.assertIn('>sample</text>', svg)
+        self.assertNotIn('>Input</text>', svg)
+        self.assertNotIn('<g class="legend-row"', svg)
+        self.assertEqual(2, svg.count('fill-opacity="0.6"'))
+        self.assertEqual(1, svg.count('fill-opacity="1"'))
+
+    def test_non_whitelisted_multipart_inputs_keep_input_panel_palette(self):
+        svg = self.tester.visual_svg(
+            "visual-st-difference-custom-labels-test",
+            {
+                "bounds": [0, 0, 5, 2],
+                "frames": [
+                    {"id": "Code", "label": "left", "bounds": [0, 0, 5, 2]},
+                    {"id": "Output", "label": "Output", "bounds": [0, 0, 5, 2]},
+                ],
+                "parts": [
+                    {"ord": 1, "source": "Code", "label": "left", "frame": "Code",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 0 0 L 2 0 2 2 0 2 Z"},
+                    {"ord": 1, "source": "Code", "label": "left", "frame": "Code",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 3 0 L 5 0 5 2 3 2 Z"},
+                    {"ord": 2, "source": "Code", "label": "right", "frame": "Code",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 1 0 L 4 0 4 2 1 2 Z"},
+                    {"ord": 3, "source": "Output", "label": "Output", "frame": "Output",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 0 0 L 1 0 1 2 0 2 Z"},
+                ],
+            },
+        )
+        self.assertGreaterEqual(svg.count('fill="#a62c2b" fill-opacity="0.6"'), 2)
+        self.assertIn('fill="#2878b8" fill-opacity="0.6"', svg)
+        self.assertNotIn('fill="#59a4d8"', svg)
+        self.assertIn('>left</text>', svg)
+        self.assertIn('>right</text>', svg)
+
+    def test_multi_input_code_frame_preserves_srid_suffix(self):
+        svg = self.tester.visual_svg(
+            "visual-st-difference-srid-test",
+            {
+                "bounds": [0, 0, 3, 3],
+                "frames": [
+                    {"id": "Code", "label": "parcels (SRID 2163)", "bounds": [0, 0, 3, 3]},
+                    {"id": "Output (SRID 2163)", "label": "Output (SRID 2163)", "bounds": [0, 0, 3, 3]},
+                ],
+                "parts": [
+                    {"ord": 1, "source": "Code", "label": "parcels", "frame": "Code",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 0 0 L 2 0 2 2 0 2 Z"},
+                    {"ord": 2, "source": "Code", "label": "cutters", "frame": "Code",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 1 1 L 3 1 3 3 1 3 Z"},
+                    {"ord": 3, "source": "Output", "label": "Output", "frame": "Output (SRID 2163)",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 0 0 L 1 0 1 2 0 2 Z"},
+                ],
+            },
+        )
+        self.assertIn('>Input (SRID 2163)</text>', svg)
+        self.assertIn('>Output (SRID 2163)</text>', svg)
+
+    def test_one_panel_overlay_uses_distinct_output_hue_and_legend_entry(self):
+        svg = self.tester.visual_svg(
+            "visual-st-intersection-04",
+            {
+                "bounds": [0, 0, 4, 2],
+                "frames": [{"id": "Overlay", "label": "Overlay", "bounds": [0, 0, 4, 2]}],
+                "parts": [
+                    {"ord": 1, "source": "Code", "label": "input a", "frame": "Overlay",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 0 0 L 2 0 2 -2 0 -2 Z"},
+                    {"ord": 2, "source": "Code", "label": "input b", "frame": "Overlay",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 2 0 L 4 0 4 -2 2 -2 Z"},
+                    {"ord": 3, "source": "Output", "label": "result intersection", "frame": "Overlay",
+                     "type": "LINESTRING", "dimension": "1", "svg": "M 2 0 L 2 -2", "closed": False},
+                ],
+            },
+        )
+        self.assertIn('fill="#a62c2b"', svg)
+        self.assertIn('fill="#2878b8"', svg)
+        self.assertIn('stroke="#ef8a47"', svg)
+        self.assertIn('>input a</text>', svg)
+        self.assertIn('>input b</text>', svg)
+        self.assertIn('>result intersection</text>', svg)
+
+    def test_one_panel_overlay_multipart_output_keeps_orange_hue_and_legend_match(self):
+        svg = self.tester.visual_svg(
+            "visual-st-polygonize-multipart-test",
+            {
+                "bounds": [0, 0, 5, 2],
+                "frames": [{"id": "Overlay", "label": "Overlay", "bounds": [0, 0, 5, 2]}],
+                "parts": [
+                    {"ord": 1, "source": "Code", "label": "boundaries", "frame": "Overlay",
+                     "type": "LINESTRING", "dimension": "1", "svg": "M 0 0 L 2 0", "closed": False},
+                    {"ord": 2, "source": "Code", "label": "cut", "frame": "Overlay",
+                     "type": "LINESTRING", "dimension": "1", "svg": "M 3 0 L 5 0", "closed": False},
+                    {"ord": 3, "source": "Output", "label": "result faces", "frame": "Overlay",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 0 0 L 2 0 2 -2 0 -2 Z"},
+                    {"ord": 3, "source": "Output", "label": "result faces", "frame": "Overlay",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 3 0 L 5 0 5 -2 3 -2 Z"},
+                ],
+            },
+        )
+        self.assertEqual(2, len(re.findall(r'class="area"[^>]*fill="#ef8a47"', svg)))
+        self.assertNotRegex(svg, r'class="area"[^>]*fill="#(?:a62c2b|d95f3d)"')
+        self.assertIn('<rect width="11" height="11" rx="2" fill="#ef8a47"/>', svg)
+        self.assertIn('>result faces</text>', svg)
+
+    def test_bare_code_label_mixed_with_named_input_falls_back_to_letter(self):
+        svg = self.tester.visual_svg(
+            "visual-st-removeirrelevantpointsforview-test",
+            {
+                "bounds": [0, 0, 4, 4],
+                "frames": [{"id": "Overlay", "label": "Overlay", "bounds": [0, 0, 4, 4]}],
+                "parts": [
+                    {"ord": 1, "source": "Code", "label": "Code", "frame": "Overlay",
+                     "type": "LINESTRING", "dimension": "1", "svg": "M 0 0 L 4 0", "closed": False},
+                    {"ord": 2, "source": "Code", "label": "Envelope", "frame": "Overlay",
+                     "type": "POLYGON", "dimension": "2", "svg": "M 1 -1 L 3 -1 3 -3 1 -3 Z"},
+                ],
+            },
+        )
+        self.assertIn('>A</text>', svg)
+        self.assertIn('>Envelope</text>', svg)
+        self.assertNotIn('>Code</text>', svg)
 
     def test_svg_matrix_3x3_keeps_context_separate_from_output_grid(self):
         frames = [
@@ -1788,7 +2211,7 @@ class VisualExampleTest(unittest.TestCase):
         self.tester.visual_payload = lambda database, layers: captured.extend(layers) or {
             "bounds": [0, 0, 1, 1],
             "frames": [
-                {"id": "Code", "bounds": [0, 0, 1, 1]},
+                {"id": "parcels", "bounds": [0, 0, 1, 1]},
                 {"id": "cleaned", "bounds": [0, 0, 1, 1]},
                 {"id": "invalid edges", "bounds": [0, 0, 1, 1]},
             ],
@@ -1799,20 +2222,23 @@ class VisualExampleTest(unittest.TestCase):
             } for layer in layers],
         }
         actual = QueryRows(
-            [["LINESTRING(0 0,1 1)", "LINESTRING(0 1,1 0)"]],
-            headers=["cleaned", "invalid_edges"],
+            [
+                ["POLYGON((0 0,1 0,1 1,0 0))", "LINESTRING(0 0,1 1)", "LINESTRING(0 1,1 0)"],
+            ],
+            headers=["input_parcels", "cleaned", "invalid_edges"],
         )
-        self.tester.render_visual_example("manual", {
-            "query": "SELECT 'POLYGON((0 0,1 0,1 1,0 0))'::geometry",
+        rendered = self.tester.render_visual_example("manual", {
+            "query": "SELECT 'POLYGON((0 0,1 0,1 1,0 0))'::geometry AS input_parcels",
             "visual_id": "separate-output", "label": "comparison:documented",
             "visual_refentry": "comparison", "visual_screen": 1,
             "visual_preferred": True, "visual_kind": "explicit",
             "visual_separate_output": True,
         }, actual)
         self.assertEqual(
-            ["Code", "cleaned", "invalid edges"],
+            ["parcels", "cleaned", "invalid edges"],
             [layer["requested_frame"] for layer in captured],
         )
+        self.assertIn(">parcels<", rendered["svg"])
 
     def test_overlay_visual_requests_one_shared_frame(self):
         captured = []
@@ -1847,7 +2273,8 @@ class VisualExampleTest(unittest.TestCase):
         self.assertNotIn("frame_bounds_geoms AS", queries[0])
         self.assertNotIn("ST_CurveToLine(ST_Force2D(geom))", queries[0])
         self.assertIn("ST_Extent(ST_Force2D(all_geometries.geom))", queries[0])
-        self.assertIn("ELSE ST_Extent(ST_Force2D(geom))", queries[0])
+        self.assertIn("ELSE ST_Extent(ST_SetSRID(ST_Force2D(geom), 0))", queries[0])
+        self.assertIn("'srid', ST_SRID(geom)", queries[0])
         self.assertIn("ELSE ST_AsSVG(ST_Force2D(render_geom), 0, 12)", queries[0])
         self.assertIn("WHEN ST_Dimension(render_geom) = 0 THEN NULL", queries[0])
         self.assertIn("'points'", queries[0])
@@ -1900,6 +2327,7 @@ class VisualExampleTest(unittest.TestCase):
         self.assertIn("'marker_scale', marker_scale", queries[0])
         self.assertIn("root_type IN ('LINESTRING', 'POLYGON', 'TRIANGLE')", queries[0])
         self.assertIn("AND total_points <= 128", queries[0])
+        self.assertIn("'label', CASE WHEN srid > 0 THEN frame || ' (SRID ' || srid || ')' ELSE frame END", queries[0])
         self.assertNotIn("AND ST_NPoints(geom) <= 64", queries[0])
         self.assertNotIn("ST_Scale", queries[0])
 
@@ -2040,7 +2468,9 @@ class VisualExampleTest(unittest.TestCase):
         )
         self.assertNotIn('<rect class="plot-background"', svg)
         self.assertNotIn('<line x1=', svg)
-        self.assertNotIn('class="legend-row"', svg)
+        self.assertEqual(svg.count('class="legend-row"'), 2)
+        self.assertIn('>Input</text>', svg)
+        self.assertIn('>Output 1</text>', svg)
         self.assertIn('fill-opacity="1"', svg)
 
     def test_z_surface_faces_are_projected_back_to_front_without_culling_fill(self):
@@ -3504,7 +3934,7 @@ class VisualExampleTest(unittest.TestCase):
             },
         )
         self.assertIn('class="frame-label"', svg)
-        self.assertIn('>Code (SRID 2249)</text>', svg)
+        self.assertIn('>Input (SRID 2249)</text>', svg)
         self.assertIn('>Output (SRID 4326)</text>', svg)
         self.assertIn('data-postgis-frame="Code"', svg)
         self.assertIn('data-postgis-frame="Output"', svg)
@@ -3556,7 +3986,7 @@ class VisualExampleTest(unittest.TestCase):
         self.assertIn('viewBox="0 0 900 380"', svg)
         self.assertEqual(3, svg.count('class="plot-background"'))
         self.assertEqual(3, svg.count('y="30" width="273.333333333" height="292"'))
-        self.assertIn('>Code</text>', svg)
+        self.assertIn('>Input</text>', svg)
         self.assertIn('>linework</text>', svg)
         self.assertIn('>structure</text>', svg)
 
@@ -3600,8 +4030,8 @@ class VisualExampleTest(unittest.TestCase):
                  "svg": "M 1 0 L 2 0 2 -1 Z"},
             ]},
         )
-        self.assertEqual(2, svg.count('stroke="#a62c2b" fill="#a62c2b"'))
-        self.assertNotIn('stroke="#d95f3d"', svg)
+        self.assertEqual(2, svg.count('fill="#a62c2b"'))
+        self.assertNotIn('fill="#d95f3d"', svg)
 
     def test_svg_draws_bounded_vertices_for_linear_geometries(self):
         svg = self.tester.visual_svg(
@@ -4123,7 +4553,8 @@ class VisualExampleTest(unittest.TestCase):
             "visual_preferred": True, "visual_kind": "geometry-output",
         }, actual)
         self.assertEqual(["input", "distance segment"], [layer["label"] for layer in visual["layers"]])
-        self.assertNotIn('class="legend-row"', visual["svg"])
+        self.assertIn('>input</text>', visual["svg"])
+        self.assertIn('>distance segment</text>', visual["svg"])
 
     def test_svg_distinguishes_parts_of_multipart_areas(self):
         svg = self.tester.visual_svg(
@@ -4135,8 +4566,10 @@ class VisualExampleTest(unittest.TestCase):
                  "svg": "M 1 0 L 2 0 2 -1 Z"},
             ]},
         )
-        self.assertIn('stroke="#a62c2b" fill="#a62c2b"', svg)
-        self.assertIn('stroke="#d95f3d" fill="#d95f3d"', svg)
+        self.assertIn('fill="#a62c2b"', svg)
+        self.assertIn('fill="#d95f3d"', svg)
+        self.assertIn('stroke="#5b1818"', svg)
+        self.assertIn('stroke="#773422"', svg)
 
     def test_svg_draws_lines_above_area_fills(self):
         svg = self.tester.visual_svg(
@@ -4152,6 +4585,46 @@ class VisualExampleTest(unittest.TestCase):
             svg.index('data-postgis-geometry-id="line-over-area-output-1"'),
             svg.index('data-postgis-geometry-id="line-over-area-code-1"'),
         )
+
+    def test_svg_draws_all_generic_area_outlines_after_fills_and_lines_last(self):
+        svg = self.tester.visual_svg(
+            "overlapping-areas",
+            {"bounds": [0, 0, 3, 2], "parts": [
+                {"ord": 1, "source": "Code", "label": "collection", "type": "POLYGON",
+                 "svg": "M 0 0 L 2 0 2 -2 0 -2 Z"},
+                {"ord": 1, "source": "Code", "label": "collection", "type": "POLYGON",
+                 "svg": "M 1 1 L 3 1 3 -1 1 -1 Z"},
+                {"ord": 1, "source": "Code", "label": "collection", "type": "LINESTRING",
+                 "svg": "M 1.5 0.5 L 2.5 -0.5", "closed": False},
+                {"ord": 1, "source": "Code", "label": "collection", "type": "POINT",
+                 "points": [[2, 0]]},
+            ]},
+        )
+        fills = [m.start() for m in re.finditer(r'class="area"', svg)]
+        outlines = [m.start() for m in re.finditer(r'class="area-outline"', svg)]
+        line = svg.index('class="line"')
+        point = svg.index('class="point"')
+        self.assertEqual(2, len(fills))
+        self.assertEqual(2, len(outlines))
+        self.assertLess(max(fills), min(outlines))
+        self.assertLess(max(outlines), line)
+        self.assertLess(line, point)
+        self.assertIn('stroke="none"', svg)
+        self.assertRegex(svg, r'class="area-outline"[^>]*stroke="#[0-9a-f]{6}"')
+
+    def test_svg_paints_points_in_a_mixed_layer_above_all_lines(self):
+        svg = self.tester.visual_svg(
+            "mixed-dimensions",
+            {"bounds": [0, 0, 2, 1], "parts": [
+                {"ord": 1, "source": "Code", "label": "collection", "type": "POINT",
+                 "points": [[1, 0]]},
+                {"ord": 1, "source": "Code", "label": "collection", "type": "LINESTRING",
+                 "svg": "M 0 0 L 2 0"},
+                {"ord": 2, "source": "Output", "label": "result", "type": "LINESTRING",
+                 "svg": "M 1 0 L 2 -1"},
+            ]},
+        )
+        self.assertLess(svg.rindex('class="line"'), svg.index('class="point"'))
 
     def test_svg_rejects_empty_non_point_paths(self):
         with self.assertRaisesRegex(RuntimeError, "empty SVG path"):

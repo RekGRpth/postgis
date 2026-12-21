@@ -51,11 +51,11 @@ DOCSUFFIX=-en
 html_builddir=$(abs_builddir)/html
 images_builddir=$(html_builddir)/images
 pdf_images_builddir=$(abs_builddir)/pdf/images
-VISUAL_EXAMPLES=@VISUAL_EXAMPLES@
+VISUAL_EXAMPLES ?= @VISUAL_EXAMPLES@
 visual_examples_mode=$(abs_builddir)/.visual-examples-mode
 ifeq ($(VISUAL_EXAMPLES),yes)
 visual_examples_manifest=$(images_builddir)/visual-examples/manifest.xml
-visual_examples_inputs=$(wildcard $(visual_examples_manifest) $(images_builddir)/visual-examples/*.svg)
+visual_examples_inputs=$(if $(wildcard $(visual_examples_manifest)),$(wildcard $(visual_examples_manifest) $(images_builddir)/visual-examples/*.svg))
 else
 visual_examples_manifest=
 visual_examples_inputs=
@@ -92,8 +92,7 @@ ifeq ($(XSLTPROCFLAGS),)
 	XSLTPROCFLAGS=--nonet
 endif
 
-XSLT_PATH= \
-	$(builddir):$(abs_srcdir)
+XSLT_PATH = $(abspath $(builddir)):$(abs_srcdir)
 
 XSLTPROC_PATH_OPT= \
 	--path "$(XSLT_PATH)"
@@ -144,21 +143,16 @@ XSLTPROC_CHUNKED_HTML_OPTS = \
 	--stringparam img.src.path ../ \
 	--stringparam html.stylesheet ../style.css?v=$(HTML_ASSET_VERSION) \
 	--stringparam postgis_version $(POSTGIS_MAJOR_VERSION).$(POSTGIS_MINOR_VERSION) \
-	--stringparam html.script "../postgis-ref-index.js?v=$(HTML_ASSET_VERSION) ../example-blocks.js?v=$(HTML_ASSET_VERSION)"
+	--stringparam html.script "../$(notdir $(HTML_REF_INDEX_JS))?v=$(HTML_ASSET_VERSION) ../example-blocks.js?v=$(HTML_ASSET_VERSION)"
 
 HTML_DOCBOOK_XSL=$(builddir)/postgis-html.xsl
 CHUNK_HTML_DOCBOOK_XSL=$(builddir)/postgis-chunk-html.xsl
 POSTGIS_HTML_BLOCK_LABELS_XSL=$(abs_srcdir)/xsl/postgis-html-block-labels.xsl
 POSTGIS_DBLATEX_BLOCK_LABELS_XSL=$(abs_srcdir)/xsl/postgis-dblatex-block-labels.xsl
 POSTGIS_BLOCK_LABELS_COMMON_XSL=$(abs_srcdir)/xsl/postgis-block-labels-common.xsl
-HTML_REF_INDEX_JSON=$(html_builddir)/postgis-ref-index.json
-HTML_REF_INDEX_JS=$(html_builddir)/postgis-ref-index.js
+HTML_REF_INDEX_JSON=$(html_builddir)/postgis-ref-index$(filter-out -en,$(DOCSUFFIX)).json
+HTML_REF_INDEX_JS=$(HTML_REF_INDEX_JSON:.json=.js)
 HTML_REF_INDEX=$(HTML_REF_INDEX_JSON) $(HTML_REF_INDEX_JS)
-ifeq ($(DOCSUFFIX),-en)
-HTML_REF_INDEX_DEPS=$(HTML_REF_INDEX)
-else
-HTML_REF_INDEX_DEPS=
-endif
 
 # DBLatex's dblatex script for PDF generation from DocBook
 DBLATEX=@DBLATEX@
@@ -233,6 +227,7 @@ XML_SOURCES = \
 	reference_raster.xml \
 	reference_relationship.xml \
 	reference_sfcgal.xml \
+	reference_sfcgal_legacy.xml \
 	reference_srs.xml \
 	reference_trajectory.xml \
 	reference_transformation.xml \
@@ -285,11 +280,13 @@ XML_SOURCE_POTS = $(XML_SOURCES:%.xml=%.xml.pot)
 
 XML_UNIFIED_POT = $(srcdir)/po/templates/postgis-manual.pot
 
+ifeq ($(LOCALIZED_MAKE),)
 PO_FILES = $(patsubst \
 	%, \
 	$(srcdir)/po/%/postgis-manual.po, \
 	$(translations) \
 )
+endif
 
 GENERATED_COMMENT_FILES = $(patsubst \
 	$(srcdir)/xsl/%.xsl, \
@@ -368,7 +365,6 @@ CHECK_UNIT_TARGET = check-docbook-qa-unit
 CHECK_HTML_BLOCK_LABELS_DEPS =
 
 ifneq ($(PYTHON3),)
-CHECK_UNIT_TARGET += check-po
 ifneq ($(XSLTPROC),)
 CHECK_UNIT_TARGET += check-gardentest-escaping
 endif
@@ -467,6 +463,21 @@ postgis-out-epub.xml: postgis-out.xml Makefile
 chunked-html: ## Generate multi-file html in html/postgis-en/
 
 chunked-html: $(html_builddir)/postgis$(DOCSUFFIX)/index.html
+
+# Out-of-tree pages reference the same runtime assets as installed pages.
+ifneq ($(realpath $(abs_srcdir)),$(realpath $(abs_builddir)))
+HTML_BUILD_ASSETS := $(addprefix $(html_builddir)/,$(notdir $(HTML_RUNTIME_ASSETS)))
+
+$(HTML_BUILD_ASSETS): $(html_builddir)/%: $(abs_srcdir)/html/%
+	@mkdir -p "$(dir $@)"
+	@temporary=$$(mktemp "$@.XXXXXX") || exit 1; \
+	trap 'rm -f "$$temporary"' EXIT; \
+	$(INSTALL_DATA) "$<" "$$temporary" && mv -f "$$temporary" "$@"
+
+$(html_builddir)/postgis$(DOCSUFFIX).html $(html_builddir)/postgis$(DOCSUFFIX)/index.html: | $(HTML_BUILD_ASSETS)
+localized-html-assets: $(HTML_BUILD_ASSETS)
+endif
+
 $(HTML_DOCBOOK_XSL) $(CHUNK_HTML_DOCBOOK_XSL): $(builddir)/%: $(abs_srcdir)/xsl/%.in $(POSTGIS_HTML_BLOCK_LABELS_XSL) $(POSTGIS_BLOCK_LABELS_COMMON_XSL) Makefile
 	$(PERL) -pe "s!\@\@XSLBASE\@\@!$(XSLBASE)!g; s!\@\@ABS_SRCDIR\@\@!$(abs_srcdir)!g;" $< > $@
 
@@ -497,11 +508,11 @@ else
 endif
 	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 
-$(html_builddir)/postgis$(DOCSUFFIX)/index.html: postgis-out.xml Makefile $(CHUNK_HTML_DOCBOOK_XSL) manual-pages.xsl.xml $(HTML_REF_INDEX_DEPS) $(HTML_RUNTIME_ASSETS) \
+$(html_builddir)/postgis$(DOCSUFFIX)/index.html: postgis-out.xml Makefile $(CHUNK_HTML_DOCBOOK_XSL) manual-pages.xsl.xml $(HTML_REF_INDEX) $(HTML_RUNTIME_ASSETS) \
 	$(visual_examples_mode)
 	$(XSLTPROC) $(XSLTPROC_COMMONOPTS) \
 		$(XSLTPROC_CHUNKED_HTML_OPTS) \
-		--stringparam postgis.visual.manifest "$(visual_examples_manifest)" \
+		--stringparam postgis.visual.manifest "$(wildcard $(visual_examples_manifest))" \
 		--stringparam postgis.visual.version "$(HTML_ASSET_VERSION)" \
 		$(XSLTPROCFLAGS) \
 		--output $(dir $@) \
@@ -529,33 +540,53 @@ review-html: html ## Compare this manual with REVIEW_HTML_BASE using synchronize
 	ln -s "$$baseline" "$(html_builddir)/review/base"
 	$(INSTALL_DATA) $(abs_srcdir)/postgis-review.html $(html_builddir)/review/index.html
 
-# Localized render targets share translated XML files in each language
-# directory.  Build and validate those files once before recursive render
-# targets can run in parallel.
+# Localized targets run per language so one failing locale does not block others
+# under `make -k`.
+localized_check_targets = $(addprefix check-localized-,$(translations))
 localized_html_targets = $(addprefix html-localized-,$(translations))
+localized_html_install_targets = $(addprefix html-install-localized-,$(translations))
 localized_chunked_install_targets = $(addprefix chunked-html-install-localized-,$(translations))
+localized_cheatsheet_install_targets = $(addprefix cheatsheet-install-localized-,$(translations))
 
-.PHONY: html-localized chunked-html-install-localized localized-html-ready localized-html-assets
+.PHONY: check-localized html-localized html-install-localized chunked-html-install-localized cheatsheet-install-localized localized-html-assets
+
+check-localized: $(localized_check_targets) ## Check structural correctness of localized (translated) XML documentation.
+	@:
+
+check-localized-%:
+	@echo "Checking XML for language $*..."
+	$(MAKE) -C po/$* local-check-xml
 
 html-localized: $(localized_html_targets) ## Generate a single-file html/postgis-<lang>.html for supported languages
+	@:
+
+html-install-localized: $(localized_html_install_targets) ## Install single-file html for supported languages
 	@:
 
 chunked-html-install-localized: $(localized_chunked_install_targets) ## Install multi-file html for supported languages
 	@:
 
-# Prepare the shared English assets once before the localized HTML fan-out.
-localized-html-assets: $(HTML_REF_INDEX) visual-examples
-
-localized-html-ready: check-localized localized-html-assets
+cheatsheet-install-localized: $(localized_cheatsheet_install_targets) ## Install cheat sheets for supported languages
 	@:
 
-html-localized-%: | localized-html-ready
+# Prepare shared visual examples once before the localized HTML fan-out.
+localized-html-assets: visual-examples
+
+html-localized-%: check-localized-% | localized-html-assets
 	@echo "Making html for language $*..."
 	$(MAKE) -C po/$* local-html visual_examples_prepared=yes
+
+html-install-localized-%: | localized-html-assets
+	@echo "Making html-install for language $*..."
+	$(MAKE) -C po/$* local-html-install visual_examples_prepared=yes
 
 chunked-html-install-localized-%: | localized-html-assets
 	@echo "Making chunked-html-install for language $*..."
 	$(MAKE) -C po/$* local-chunked-html-install visual_examples_prepared=yes
+
+cheatsheet-install-localized-%:
+	@echo "Making cheatsheet-install for language $*..."
+	$(MAKE) -C po/$* local-cheatsheet-install
 
 %-localized:
 	rule=$(patsubst %-localized,%,$@); \
@@ -564,12 +595,12 @@ chunked-html-install-localized-%: | localized-html-assets
     $(MAKE) -C po/$$lang local-$$rule || exit 1; \
   done
 
-$(html_builddir)/postgis$(DOCSUFFIX).html: postgis-out.xml Makefile $(HTML_DOCBOOK_XSL) $(HTML_REF_INDEX_DEPS) $(HTML_RUNTIME_ASSETS) \
+$(html_builddir)/postgis$(DOCSUFFIX).html: postgis-out.xml Makefile $(HTML_DOCBOOK_XSL) $(HTML_REF_INDEX) $(HTML_RUNTIME_ASSETS) \
 	$(visual_examples_mode)
 	$(XSLTPROC) $(XSLTPROC_COMMONOPTS) \
 		--stringparam html.stylesheet style.css?v=$(HTML_ASSET_VERSION) \
-		--stringparam html.script "postgis-ref-index.js?v=$(HTML_ASSET_VERSION) example-blocks.js?v=$(HTML_ASSET_VERSION)" \
-		--stringparam postgis.visual.manifest "$(visual_examples_manifest)" \
+		--stringparam html.script "$(notdir $(HTML_REF_INDEX_JS))?v=$(HTML_ASSET_VERSION) example-blocks.js?v=$(HTML_ASSET_VERSION)" \
+		--stringparam postgis.visual.manifest "$(wildcard $(visual_examples_manifest))" \
 		--stringparam postgis.visual.version "$(HTML_ASSET_VERSION)" \
 		--output $(html_builddir)/postgis$(DOCSUFFIX).html \
 		$(HTML_DOCBOOK_XSL) \
@@ -598,7 +629,7 @@ else
 		 -P figure.warning="images/warning" \
 		 -P figure.caution="images/caution" \
 		 -P latex.output.revhistory=0 \
-		 -P postgis.visual.manifest="$(visual_examples_manifest)" \
+		 -P postgis.visual.manifest="$(wildcard $(visual_examples_manifest))" \
 		 --texinputs "$(srcdir):$(abs_srcdir)" \
 		 -s "texstyle" \
 		 $(DBLATEX_EXTRA_OPTIONS) \
@@ -616,12 +647,12 @@ postgis-${POSTGIS_MAJOR_VERSION}.${POSTGIS_MINOR_VERSION}.${POSTGIS_MICRO_VERSIO
 ifeq ($(DBTOEPUB),)
 	@echo
 	@echo "configure was unable to find the 'dbtoepub' utility program."
-	@echo "To create pdf files, install dbtoepub and then re-run configure."
+	@echo "To create EPUB files, install dbtoepub and then re-run configure."
 	@echo
 	@false
 else
-	ln -fs html/images .; # work around https://trac.osgeo.org/postgis/ticket/5422
-	$(DBTOEPUB) -c "$(abs_srcdir)/html/style.css" \
+	ln -fs "$(images_builddir)" .; # work around https://trac.osgeo.org/postgis/ticket/5422
+	$(DBTOEPUB) $(DBTOEPUB_EXTRA_OPTIONS) -c "$(abs_srcdir)/html/style.css" \
 	 -o postgis-${POSTGIS_MAJOR_VERSION}.${POSTGIS_MINOR_VERSION}.${POSTGIS_MICRO_VERSION}$(DOCSUFFIX).epub \
 		$<
 endif
@@ -637,12 +668,6 @@ epub: postgis-${POSTGIS_MAJOR_VERSION}.${POSTGIS_MINOR_VERSION}.${POSTGIS_MICRO_
 epub-localized: check-localized ## Generate a postgis-<version>-<lang>.epub for supported languages
 
 pdf: postgis-${POSTGIS_MAJOR_VERSION}.${POSTGIS_MINOR_VERSION}.${POSTGIS_MICRO_VERSION}$(DOCSUFFIX).pdf ## Generate postgis-<version>-en.pdf
-
-chunked-html html pdf:
-	@if ! test -s "$(visual_examples_manifest)"; then \
-		echo "Examples were not executed. Example figures and the output representation selector are unavailable." \
-		     "Configure with --with-visual-examples (requires a running PostgreSQL server) to include them."; \
-	fi
 
 pdf-localized: check-localized ## Generate a postgis-<version>-<lang>.pdf for supported languages
 
@@ -682,6 +707,7 @@ visual-examples:
 	$(MAKE) -C "$(abs_builddir)" visual-examples DOCSUFFIX=-en
 endif
 else
+# Start our own server so a documentation build never uses the caller's database.
 # Restored caches may have newer timestamps than the inputs they were built from.
 visual_examples_runner=$(abs_top_srcdir)/utils/docs/postgis_exampletest.py
 visual-examples: postgis-out.xml
@@ -692,10 +718,14 @@ visual-examples: postgis-out.xml
 	          --visual-config '@VISUAL_EXAMPLES_CONFIG@' "$<"); then \
 		$(RM) "$$manifest"; \
 	fi
-	@if ! test -s '$(visual_examples_manifest)'; then \
-		echo "Generating visual examples..."; \
-		$(MAKE) -C "$(abs_top_builddir)" doc-visual-examples || exit 1; \
-	fi
+	@case "$${MAKEFLAGS%% *}" in -*) ;; *[nqt]*) exit 0;; esac; \
+	if test -s '$(visual_examples_manifest)'; then exit 0; fi; \
+	if ! command -v "$(PYTHON3)" >/dev/null 2>&1; then \
+		echo "Visual examples require Python 3." >&2; exit 1; \
+	fi; \
+	exec "$(PYTHON3)" "$(abs_top_srcdir)/utils/docs/run_visual_examples.py" \
+		"@PGSQL_BINDIR@" "$(abs_top_builddir)" "$(visual_examples_manifest)" \
+		-- $(MAKE) -C "$(abs_top_builddir)" doc-visual-examples
 endif
 endif
 
@@ -706,8 +736,11 @@ html-clean:
 	rm -f manual-pages.xsl.xml manual-pages.xsl.xml.tmp
 	rm -f $(html_builddir)/postgis$(DOCSUFFIX).html
 	rm -rf $(html_builddir)/postgis$(DOCSUFFIX)/
-	rm -rf $(html_builddir)/review/
 	rm -f $(HTML_REF_INDEX)
+ifeq ($(LOCALIZED_MAKE),)
+	rm -rf $(html_builddir)/review/
+	$(if $(HTML_BUILD_ASSETS),$(RM) $(HTML_BUILD_ASSETS))
+endif
 
 pdf-clean:
 	rm -f postgis*$(DOCSUFFIX).pdf
@@ -797,37 +830,60 @@ man-uninstall:
 	rm -f $(DESTDIR)$(mandir)/man1/postgis.1
 	rm -f $(DESTDIR)$(mandir)/man1/postgis_restore.1
 
-html-install: $(html_builddir)/postgis$(DOCSUFFIX).html
+html-install: $(html_builddir)/postgis$(DOCSUFFIX).html html-ref-index-install
 	mkdir -p $(DESTDIR)$(htmldir)
 	$(INSTALL_DATA) $(html_builddir)/postgis$(DOCSUFFIX).html $(DESTDIR)$(htmldir)/
 
 html-uninstall:
 	rm -f $(DESTDIR)$(htmldir)/postgis$(DOCSUFFIX).html
+	$(remove_unused_html_index)
 
-chunked-html-install: chunked-html
+chunked-html-install: chunked-html html-ref-index-install
 	mkdir -p $(DESTDIR)$(htmldir)
 	cp -R $(html_builddir)/postgis$(DOCSUFFIX) $(DESTDIR)$(htmldir)/
 
 chunked-html-uninstall:
 	rm -rf $(DESTDIR)$(htmldir)/postgis$(DOCSUFFIX)/
+	$(remove_unused_html_index)
 
-html-assets-install: images-install $(HTML_REF_INDEX)
+.PHONY: html-ref-index-install
+html-ref-index-install: $(HTML_REF_INDEX)
+	mkdir -p $(DESTDIR)$(htmldir)
+	$(INSTALL_DATA) $(HTML_REF_INDEX) $(DESTDIR)$(htmldir)/
+
+installed_html_index = $(addprefix $(DESTDIR)$(htmldir)/,$(notdir $(HTML_REF_INDEX)))
+# postgis_release_docs.sh renames postgis-<language> directories.
+released_html_languages = en $(patsubst pt_BR,br,$(patsubst it_IT,it,$(translations)))
+released_html_page = "$(DESTDIR)$(htmldir)/$(1)/index.html"
+remove_unused_html_index = test -f "$(DESTDIR)$(htmldir)/postgis$(DOCSUFFIX).html" || \
+                           test -f "$(DESTDIR)$(htmldir)/postgis$(DOCSUFFIX)/index.html" || \
+                           test -f $(call released_html_page,$(patsubst -%,%,$(DOCSUFFIX))) || \
+                           rm -f $(installed_html_index)
+
+html-assets-install: images-install html-ref-index-install
 	$(INSTALL_DATA) $(abs_srcdir)/html/style.css $(DESTDIR)$(htmldir)/
 	$(INSTALL_DATA) $(abs_srcdir)/html/example-blocks.js $(DESTDIR)$(htmldir)/
-	$(INSTALL_DATA) $(HTML_REF_INDEX_JSON) $(DESTDIR)$(htmldir)/
-	$(INSTALL_DATA) $(HTML_REF_INDEX_JS) $(DESTDIR)$(htmldir)/
 
-html-assets-uninstall: images-uninstall
-	rm -f $(DESTDIR)$(htmldir)/style.css
-	rm -f $(DESTDIR)$(htmldir)/example-blocks.js
-	rm -f $(DESTDIR)$(htmldir)/postgis-ref-index.json
-	rm -f $(DESTDIR)$(htmldir)/postgis-ref-index.js
+# Make executes recipes containing $(MAKE) during a dry run. Leave removals to the submake.
+html-assets-uninstall:
+	@set -- "$(DESTDIR)$(htmldir)"/postgis-*.html "$(DESTDIR)$(htmldir)"/postgis-*/index.html; \
+	for manual do if test -f "$$manual"; then exit 0; fi; done; \
+	for lang in $(released_html_languages); do \
+	  if test -f $(call released_html_page,$$lang); then exit 0; fi; \
+	done; \
+	$(MAKE) remove-html-assets
+
+.PHONY: remove-html-assets
+remove-html-assets: images-uninstall
+	rm -f "$(DESTDIR)$(htmldir)/style.css" "$(DESTDIR)$(htmldir)/example-blocks.js"
+	$(remove_unused_html_index)
 
 docs-install: html-install html-assets-install
 	mkdir -p $(DESTDIR)$(PGSQL_DOCDIR)/postgis
-	$(INSTALL_DATA) ../README.postgis $(DESTDIR)$(PGSQL_DOCDIR)/postgis/README.postgis
+	$(INSTALL_DATA) "$(abs_top_srcdir)/README.postgis" $(DESTDIR)$(PGSQL_DOCDIR)/postgis/README.postgis
 
-docs-uninstall: html-uninstall html-assets-uninstall
+docs-uninstall: html-uninstall
+	$(MAKE) html-assets-uninstall
 	rm -f $(DESTDIR)$(PGSQL_DOCDIR)/postgis/README.postgis
 
 install: comments-install man-install ## Install sql comments and man pages
@@ -860,29 +916,25 @@ else
 endif
 
 check: check-unit ## Check structural correctness of XML documentation and generated HTML block labels
-check-localized: ## Check structural correctness of localized (translated) XML documentation.
-	for lang in $(translations); do \
-		echo "Checking XML for language $$lang..."; \
-		$(MAKE) -C po/$$lang local-check-xml || exit 1; \
-	done
 
 check-regress:
 
 check-unit: $(CHECK_UNIT_TARGET)
 
-check-docbook-qa-unit: $(abs_top_srcdir)/utils/docs/docbook_qa.py $(abs_top_srcdir)/utils/docs/tests/test_docbook_qa.py $(abs_top_srcdir)/utils/docs/xml_tree.py
+check-docbook-qa-unit: $(abs_top_srcdir)/utils/docs/docbook_qa.py $(abs_top_srcdir)/utils/docs/tests/test_docbook_qa.py $(abs_top_srcdir)/utils/docs/xml_tree.py $(abs_top_srcdir)/utils/docs/check_po_xml.py $(abs_top_srcdir)/utils/docs/tests/test_check_po_xml.py
 ifeq ($(PYTHON3),)
 	@echo "Skipping $@: python3 is not available."
 else
 	$(PYTHON3) $(abs_top_srcdir)/utils/docs/tests/test_docbook_qa.py
 	$(PYTHON3) $(abs_top_srcdir)/utils/docs/tests/test_manual_navigation.py
+	$(PYTHON3) $(abs_top_srcdir)/utils/docs/tests/test_check_po_xml.py
 endif
 
 check-po: $(abs_top_srcdir)/utils/docs/check_po_xml.py $(abs_top_srcdir)/doc/postgis.xml ## Validate XML fragments and entities in translation .po files
 ifeq ($(PYTHON3),)
 	@echo "Skipping $@: python3 is not available."
 else
-	$(PYTHON3) $(abs_top_srcdir)/utils/docs/check_po_xml.py
+	$(PYTHON3) $(abs_top_srcdir)/utils/docs/check_po_xml.py --doc-dir "$(abs_srcdir)"
 endif
 
 check-gardentest-escaping: $(abs_top_srcdir)/utils/test_gardentest_escaping.py $(srcdir)/xsl/test_gardentest_escaping.xsl $(srcdir)/xsl/postgis_gardentest.sql.xsl
@@ -896,8 +948,8 @@ else ifeq ($(XSLTPROC),)
 else ifeq ($(XSLBASE),)
 	@echo "Skipping $@: DocBook XSL stylesheets are not available."
 else
-	@if test "$(VISUAL_EXAMPLES)" != yes; then \
-		echo "Skipping $@: configure was run without --with-visual-examples."; \
+	@if test "$(VISUAL_EXAMPLES)" = no; then \
+		echo "Skipping $@: visual examples are disabled."; \
 	elif ! test -s "$(visual_examples_manifest)"; then \
 		echo "Skipping $@: visual examples are missing. Run 'make -C regress visual-examples' first."; \
 	else \

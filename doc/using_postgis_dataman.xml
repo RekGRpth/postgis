@@ -866,10 +866,20 @@ FROM data;</programlisting>
 					or to follow an arc longer than 180 degrees, add intermediate
 					vertices so that each edge spans less than 180 degrees.</para>
 					<para>Intermediate vertices fix the route of a line, not the interior
-					of a polygon: a <type>geography</type> polygon covering more than a
-					hemisphere is not modelled correctly (area and containment may
-					describe the smaller complement instead, or disagree), so split it
-					into smaller polygons.</para>
+					of a single polygon. A single <type>geography</type> polygon can span more
+					than 180 degrees of longitude and works up to one hemisphere in either
+					clockwise or counter-clockwise ring order when its geocentric bounding box
+					leaves an outside point on the sphere, provided each edge spans less than
+					180 degrees; when its bounding box covers the whole globe, PostGIS falls back
+					to counter-clockwise exterior ring order (per GeoJSON convention). Single
+					polygons larger than one hemisphere cannot reliably select the larger
+					complement because PostGIS <type>geography</type> polygons do not represent
+					the inverted complement. For larger regions, store smaller polygons as
+					separate rows and combine results (for example with <code>EXISTS</code>,
+					<code>MIN</code>, or <code>SUM</code>): adjacent polygons sharing an edge
+					cannot form a valid <varname>MULTIPOLYGON</varname>, and while a
+					<varname>GEOMETRYCOLLECTION</varname> can hold them, predicates such as
+					<xref linkend="ST_Covers"/> evaluate collection members individually.</para>
 					<para>For example, the first line below crosses the antimeridian. The second
 					follows the equator through Greenwich.</para>
 					<programlisting language="sql">SELECT ST_Covers('LINESTRING(-150 0,150 0)'::geography,
@@ -1008,7 +1018,7 @@ input_(g) not simple | MULTILINESTRING((30 190,60 60,170 10),(100 190,180 150,80
 	Simplicity is primarily used as a basis for defining geometric validity.
     It is also a requirement for some kinds of spatial data models
     (for example, linear networks often disallow lines that cross).
-    Multipoint and linear geometry can be made simple using <xref linkend="ST_UnaryUnion"/>.
+    MultiPoint and linear geometry can be made simple using <xref linkend="ST_UnaryUnion"/>.
     </para>
     </section>
 
@@ -1105,12 +1115,12 @@ FROM cases
 WHERE NOT ST_IsValid(geom)
   AND ST_IsValidReason(geom) LIKE reason_pattern
 ORDER BY label;</programlisting>
-<screen xml:id="visual-invalid-polygons" role="visual-primary visual-output-only visual-row-panels text-primary geometry-as-text">          label          | geom
--------------------------+----------------------------------------------------------------------------------------------------------------------------------------
+<screen xml:id="visual-invalid-polygons" role="visual-primary visual-output-only visual-row-panels text-primary geometry-as-text">          label            | geom
+---------------------------+----------------------------------------------------------------------------------------------------------------------------------------
  (j) disconnected interior | POLYGON((10 140,90 190,130 170,190 60,160 10,50 20,10 140),(130 170,10 140,50 120,110 110,130 170))
- (k) crossing rings       | POLYGON((10 140,90 190,130 170,190 60,160 10,50 20,10 140),(90 189,10 139,80 110,110 130,90 189))
- (l) cut line             | POLYGON((10 100,60 140,60 190,60 140,130 170,190 60,160 10,50 20,10 100))
- (m) hole outside shell   | POLYGON((10 40,10 100,130 130,190 80,140 20,50 10,10 40),(81 143,103 143,112 162,107 175,89 183,71 169,81 143))</screen>
+ (k) crossing rings        | POLYGON((10 140,90 190,130 170,190 60,160 10,50 20,10 140),(90 189,10 139,80 110,110 130,90 189))
+ (l) cut line              | POLYGON((10 100,60 140,60 190,60 140,130 170,190 60,160 10,50 20,10 100))
+ (m) hole outside shell    | POLYGON((10 40,10 100,130 130,190 80,140 20,50 10,10 40),(81 143,103 143,112 162,107 175,89 183,71 169,81 143))</screen>
 
 	  <para>A <varname>MULTIPOLYGON</varname> is <emphasis>valid</emphasis> if:
 	  </para>
@@ -2010,8 +2020,8 @@ AVERYLONGCOLUMNNAME DBFFIELD2</literallayout>
       <listitem>
         <para>
           Generate simple geometries instead of MULTI geometries.  Will only succeed if
-          all the geometries are actually single (I.E. a MULTIPOLYGON with a single shell, or
-          or a MULTIPOINT with a single vertex).
+          all the geometries are actually single (I.E. a MultiPolygon with a single shell, or
+          or a MultiPoint with a single vertex).
         </para>
       </listitem>
     </varlistentry>
@@ -2195,7 +2205,7 @@ for %%F in ("C:\data\shapefiles\*.shp") do (
       5 | LINESTRING(190131 224148,190871 228134) | Phil Tce
       6 | LINESTRING(198231 263418,198213 268322) | Dave Cres
       7 | LINESTRING(218421 284121,224123 241231) | Chris Way
-(6 rows)</screen>
+(7 rows)</screen>
 
 	  <para>There will be times when some kind of restriction is
 	  necessary to cut down the number of records returned. In the case of
@@ -2446,6 +2456,18 @@ ogr2ogr -f PostgreSQL PG:"dbname=mydb" input.gpkg roads \
 ogr2ogr -f GPKG roads.gpkg PG:"dbname=mydb" public.roads
 ogr2ogr -f GPKG m_roads.gpkg PG:"dbname=mydb" \
     -sql "SELECT * FROM public.roads WHERE name LIKE 'M%'" -nln m_roads
+]]></programlisting>
+
+	  <para>To load CityGML 3D models (including <varname>PolyhedralSurface Z</varname>
+	  solids and feature attributes), use <command>ogr2ogr</command> with the
+	  <link xlink:href="https://gdal.org/en/stable/drivers/vector/gml.html">GDAL GML driver</link>,
+	  or prefix the input with <code>GMLAS:</code> to use the
+	  <link xlink:href="https://gdal.org/en/stable/drivers/vector/gmlas.html">GDAL GMLAS driver</link>
+	  for schema-driven relational tables:</para>
+
+	  <programlisting language="bash"><![CDATA[
+ogr2ogr -f PostgreSQL PG:"dbname=mydb" citymodel.gml -lco SCHEMA=public
+ogr2ogr -f PostgreSQL PG:"dbname=mydb" GMLAS:citymodel.gml -lco SCHEMA=public
 ]]></programlisting>
 
 	  <para>To read a GeoPackage from SQL without loading it, see

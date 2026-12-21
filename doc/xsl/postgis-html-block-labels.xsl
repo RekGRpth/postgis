@@ -18,6 +18,17 @@
 <xsl:param name="postgis.visual.manifest" select="''"/>
 <xsl:param name="postgis.visual.version" select="''"/>
 
+<!-- A chapter may have no language attribute of its own. Let browsers
+     and screen readers use the language of the book on every page. -->
+<xsl:template name="root.attributes">
+  <xsl:call-template name="language.attribute">
+    <xsl:with-param name="node" select="/*"/>
+  </xsl:call-template>
+  <xsl:call-template name="xml.language.attribute">
+    <xsl:with-param name="node" select="/*"/>
+  </xsl:call-template>
+</xsl:template>
+
 <!-- DocBook emits an empty <div class="titlepage"/> before each function.
      In text/html the slash does not close the div. The next function and
      its output controls then become descendants of the previous one. -->
@@ -377,13 +388,26 @@
     </xsl:if>
   </div>
   <xsl:if test="string($visual.id) != ''">
+    <xsl:variable name="figure.label">
+      <xsl:call-template name="postgis-localized-block-label">
+        <xsl:with-param name="kind" select="'figure'"/>
+      </xsl:call-template>
+    </xsl:variable>
     <div class="postgis-geometry-figure" data-postgis-built-geometry="true">
+      <xsl:attribute name="data-postgis-show-figure-label">
+        <xsl:call-template name="postgis-localized-block-label">
+          <xsl:with-param name="kind" select="'show-figure'"/>
+        </xsl:call-template>
+      </xsl:attribute>
+      <xsl:attribute name="data-postgis-hide-figure-label">
+        <xsl:call-template name="postgis-localized-block-label">
+          <xsl:with-param name="kind" select="'hide-figure'"/>
+        </xsl:call-template>
+      </xsl:attribute>
       <xsl:attribute name="data-postgis-visual-id"><xsl:value-of select="$visual.id"/></xsl:attribute>
       <div class="postgis-example-header">
         <div class="postgis-example-label">
-          <xsl:call-template name="postgis-localized-block-label">
-            <xsl:with-param name="kind" select="'figure'"/>
-          </xsl:call-template>
+          <xsl:value-of select="$figure.label"/>
         </div>
       </div>
       <xsl:variable name="visual.src">
@@ -411,7 +435,11 @@
         <img class="postgis-geometry-figure-fallback">
           <xsl:attribute name="src"><xsl:value-of select="$visual.src"/></xsl:attribute>
           <xsl:attribute name="alt">
-            <xsl:text>Geometry figure for </xsl:text><xsl:value-of select="$visual.id"/>
+            <xsl:value-of select="$figure.label"/>
+            <xsl:if test="$refentry.id != ''">
+              <xsl:text> · </xsl:text><xsl:value-of select="$refentry.id"/>
+            </xsl:if>
+            <xsl:text> · </xsl:text><xsl:value-of select="$screen.ordinal"/>
           </xsl:attribute>
         </img>
       </object>

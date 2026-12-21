@@ -344,6 +344,14 @@ async function main() {
   const fallback = { textContent: 'Generated label', getAttribute: () => 'pt-BR' };
   geometry.localizeLanguageLabels([fallback]);
   assert.strictEqual(fallback.textContent, 'Generated label');
+  // A browser without Belarusian locale data would otherwise return 'Belarusian'.
+  sandbox.Intl = { DisplayNames: class {
+    static supportedLocalesOf() { return []; }
+    of() { return 'Belarusian'; }
+  } };
+  const be = { textContent: 'беларуская', getAttribute: () => 'be' };
+  geometry.localizeLanguageLabels([be]);
+  assert.strictEqual(be.textContent, 'беларуская');
   delete sandbox.Intl;
   const target = 'https://postgis.net/docs/manual-3.8/br/ST_Buffer.html';
   assert.strictEqual(geometry.languagePath('/docs/ST_Buffer.html', 'en', target), './br/ST_Buffer.html');
@@ -432,6 +440,37 @@ async function main() {
   geometry.setOutputTextCollapsed(localizedOutputBlock, outputButton, true);
   assert.strictEqual(outputButton.textContent, 'Показать текст');
   assert.strictEqual(outputButton.attributes['aria-label'], 'Показать текстовый вывод');
+
+  const figure = {
+    classList: {
+      contains(name) { return outputState.has(name); },
+      toggle: outputBlock.classList.toggle
+    },
+    getAttribute(name) {
+      return {
+        'data-postgis-show-figure-label': 'Паказаць малюнак',
+        'data-postgis-hide-figure-label': 'Схаваць малюнак'
+      }[name];
+    }
+  };
+  const figureButton = {
+    closest(selector) {
+      if (selector === '.postgis-geometry-toggle') return this;
+      if (selector === '.postgis-geometry-figure') return figure;
+    },
+    attributes: {},
+    setAttribute: outputButton.setAttribute
+  };
+  for (const [label, expanded] of [['Паказаць малюнак', 'false'], ['Схаваць малюнак', 'true']]) {
+    listeners.click({ target: figureButton });
+    assert.strictEqual(figureButton.textContent, label);
+    assert.strictEqual(figureButton.attributes.title, label);
+    assert.strictEqual(figureButton.attributes['aria-label'], label);
+    assert.strictEqual(figureButton.attributes['aria-expanded'], expanded);
+  }
+  delete figure.getAttribute;
+  listeners.click({ target: figureButton });
+  assert.strictEqual(figureButton.textContent, 'Show figure');
 
   const readableOutput = makePre('POINT(1 2)');
   const nativeOutput = makePre('0101000000000000000000F03F0000000000000040');
@@ -657,6 +696,16 @@ async function main() {
   assert.strictEqual(geometry.currentFunctionName(refIndex), null);
   assert.match(geometry.highlightSql('ST_Buffer(g, 1)', refIndex),
     /<a\b[^>]*href="ST_Buffer\.html"[^>]*>ST_Buffer<\/a>/);
+  const comparisons = geometry.normalizeRefIndex({
+    operators: { '=': [
+      { id: 'ST_Geometry_EQ', href: 'ST_Geometry_EQ.html', label: '=' },
+      { id: 'RT_Raster_EQ', href: 'RT_Raster_EQ.html', label: '=' }
+    ] }
+  });
+  assert.doesNotMatch(geometry.highlightSql('WHERE edge_id = 3', comparisons), /<a\b/);
+  sandbox.window.location.pathname = '/manual/RT_Raster_EQ.html';
+  assert.match(geometry.highlightSql('rast1 = rast2', comparisons), /href="RT_Raster_EQ.html"/);
+  sandbox.window.location.pathname = '';
   assert.match(geometry.highlightSql('VACUUM ANALYZE table_name;', refIndex),
     /<span class="postgis-sql-keyword">VACUUM<\/span> <span class="postgis-sql-keyword">ANALYZE<\/span>/);
   const doBlock = geometry.highlightSql(

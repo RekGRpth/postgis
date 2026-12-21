@@ -23,6 +23,11 @@
     if (!scriptElement || !scriptElement.src) {
       return null;
     }
+    var indexScript = scriptElement.previousElementSibling;
+    var indexUrl = indexScript && indexScript.src;
+    if (indexUrl && /\/postgis-ref-index(?:-[a-zA-Z_]+)?\.js(?:\?|$)/.test(indexUrl)) {
+      return indexUrl.replace(/\.js(\?|$)/, '.json$1');
+    }
     return new URL('postgis-ref-index.json', scriptElement.src).toString();
   }
 
@@ -187,6 +192,9 @@
         return entries[i];
       }
     }
+    // A comparison such as WHERE edge_id = 3 says nothing about geometry
+    // or raster equality. Only link "=" on its own operator page.
+    if (token === '=') return null;
     for (i = 0; i < entries.length; i += 1) {
       if (entries[i].id && document.getElementById(entries[i].id)) {
         return entries[i];
@@ -1447,10 +1455,7 @@
       var toggle = document.createElement('button');
       toggle.type = 'button';
       toggle.className = 'postgis-geometry-toggle';
-      toggle.textContent = 'Hide figure';
-      toggle.setAttribute('aria-label', 'Hide figure');
-      toggle.setAttribute('title', 'Hide figure');
-      toggle.setAttribute('aria-expanded', 'true');
+      setFigureCollapsed(figure, toggle, false);
       if (!object.id) object.id = visualId + '-figure';
       toggle.setAttribute('aria-controls', object.id);
       figure.querySelector('.postgis-example-header').appendChild(toggle);
@@ -1462,16 +1467,19 @@
     }
   }
 
+  function setFigureCollapsed(figure, button, collapsed) {
+    figure.classList.toggle('postgis-geometry-collapsed', collapsed);
+    setButtonState(button, collapsed
+      ? blockLabel(figure, 'data-postgis-show-figure-label', 'Show figure')
+      : blockLabel(figure, 'data-postgis-hide-figure-label', 'Hide figure'));
+    button.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  }
+
   function handleFigureToggle(event) {
     var button = event.target.closest && event.target.closest('.postgis-geometry-toggle');
     if (!button) return false;
     var figure = button.closest('.postgis-geometry-figure');
-    var collapsed = !figure.classList.contains('postgis-geometry-collapsed');
-    figure.classList.toggle('postgis-geometry-collapsed', collapsed);
-    button.textContent = collapsed ? 'Show figure' : 'Hide figure';
-    button.setAttribute('aria-label', collapsed ? 'Show figure' : 'Hide figure');
-    button.setAttribute('title', collapsed ? 'Show figure' : 'Hide figure');
-    button.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    setFigureCollapsed(figure, button, !figure.classList.contains('postgis-geometry-collapsed'));
     return true;
   }
 
@@ -1621,6 +1629,8 @@
     elements.forEach(function (element) {
       var tag = element.getAttribute('lang');
       try {
+        // Some browsers fall back to the UI locale even with fallback: 'none'.
+        if (!Intl.DisplayNames.supportedLocalesOf([tag]).length) return;
         var name = new Intl.DisplayNames([tag], { type: 'language', fallback: 'none' }).of(tag);
         if (name) element.textContent = name;
       } catch (error) {

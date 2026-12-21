@@ -262,6 +262,8 @@ extern void rtdealloc(void *mem);
  * Wrappers used for reporting errors and info.
  **/
 void rterror(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void rterror_func(const char *func, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+#define rterror(...) rterror_func(__func__, __VA_ARGS__)
 void rtinfo(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void rtwarn(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
@@ -2296,6 +2298,36 @@ bool rt_band_convolve(rt_band src,
 		      uint16_t kheight,
 		      bool separable,
 		      bool normalize);
+
+/**
+ * Convolve a band by accumulating weighted neighbor differences around each
+ * pixel: out = (add_center ? center : 0) + scale * sum k(dy,dx) * (nbr - center),
+ * substituting the center value for out-of-bounds or NODATA neighbors.
+ *
+ * @return true on success, false on overflow, NODATA exhaustion, error, or interrupt
+ */
+bool rt_band_convolve_centered(rt_band src,
+			       rt_band dst,
+			       const double *kernel,
+			       uint16_t kwidth,
+			       uint16_t kheight,
+			       double scale,
+			       bool add_center,
+			       bool *overflowed,
+			       bool *nodata_exhausted);
+
+/**
+ * Detect edges on a band using Sobel gradient magnitude or Canny hysteresis.
+ *
+ * @return true on success, false on overflow, 1BB+NODATA, error, or interrupt
+ */
+bool rt_band_edge_detect(rt_band src,
+			 rt_band dst,
+			 bool canny,
+			 double low_threshold,
+			 double high_threshold,
+			 bool *overflowed,
+			 bool *nodata_1bb);
 
 #if POSTGIS_GEOS_VERSION >= 31400
 /**
