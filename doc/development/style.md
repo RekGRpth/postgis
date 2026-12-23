@@ -119,6 +119,22 @@ and reformatted code, including code produced by formatting tools or AI
 assistants. Both forms remain acceptable in contributions; review does not
 ask contributors to rewrite one into the other.
 
+Math constants, interrupts, and C file organization:
+
+- Use standard `<math.h>` constants (`M_PI`, `M_PI_2`, `M_PI_4`, `M_SQRT1_2`)
+  and `deg2rad`/`rad2deg` (`lwgeodetic.h`); do not add local `#ifndef M_PI*`
+  fallbacks or hardcoded decimal literals, and prefer `!isfinite(x)` over
+  `isnan(x) || isinf(x)`.
+- Call `LW_ON_INTERRUPT(...)` inside loops whose runtime can scale with large
+  geometries or rasters.
+- Do not use `goto` (including `goto cleanup`) in PostGIS C code. Split
+  resource-owning scopes into small `static` helpers with explicit structured
+  returns instead; this is enforced in static analysis and CI via
+  `utils/check_cppcheck.sh`.
+- Place new self-contained engines or algorithms in dedicated `.c` files rather
+  than appending unrelated subsystems to large multi-purpose files, and keep
+  file-move refactors separate from feature changes.
+
 Macros should be ALL_UPPERCASE.
 Enumerations should be ALL_UPPERCASE.
 
@@ -177,3 +193,9 @@ For ./postgis:
   the SQL ST_Distance(geometry) maps to the C function
   ST_Distance(PG_FUNCTION_ARG)
 - C utility functions should be prefixed with pgis_ (lower case)
+
+For SQL functions and aggregates:
+
+- Follow the aggregate-first naming rules in
+  [API Compatibility](release/api.md#sql-aggregates-and-naming); avoid `*Agg`
+  suffixes for new SQL functions.

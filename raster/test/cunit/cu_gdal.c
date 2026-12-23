@@ -39,7 +39,7 @@ test_gdal_drivers(void)
 	rt_gdaldriver drv = NULL;
 
 	drv = (rt_gdaldriver)rt_raster_gdal_drivers(&size, 1);
-	CU_ASSERT(drv != NULL);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(drv);
 
 	for (i = 0; i < size; i++)
 	{
@@ -78,7 +78,7 @@ test_gdal_rasterize(void)
 	wkb = (unsigned char *)rtalloc(sizeof(unsigned char) * wkb_len);
 	for (i = 0; i < wkb_len; i++)
 	{
-		int b = 0;
+		unsigned int b = 0;
 		sscanf(pos, "%2x", &b);
 		wkb[i] = (unsigned char)b;
 		pos += 2;
@@ -307,6 +307,25 @@ test_gdal_polygonize(void)
 	CU_ASSERT_DOUBLE_EQUAL(total_val, 1.8 + 0.0 + 2.8 + 0.0, FLT_EPSILON);
 	CU_ASSERT_DOUBLE_EQUAL(total_area, 81, FLT_EPSILON);
 	rtdealloc(gv);
+	cu_free_raster(rt);
+
+	/* All-NODATA pixels with cached isnodata flag unset must return empty non-NULL set (nPols == 0). */
+	rt = rt_raster_new(2, 2);
+	rt_raster_set_scale(rt, 1, -1);
+	{
+		rt_band band = cu_add_band(rt, PT_8BUI, 1, 0.0);
+		CU_ASSERT_PTR_NOT_NULL_FATAL(band);
+		for (int x = 0; x < 2; x++)
+			for (int y = 0; y < 2; y++)
+				rt_band_set_pixel(band, x, y, 0.0, NULL);
+		rt_band_set_isnodata_flag(band, 0);
+	}
+	nPols = -1;
+	gv = rt_raster_gdal_polygonize(rt, 0, TRUE, &nPols);
+	CU_ASSERT_PTR_NOT_NULL(gv);
+	CU_ASSERT_EQUAL(nPols, 0);
+	if (gv)
+		rtdealloc(gv);
 	cu_free_raster(rt);
 }
 
@@ -1448,6 +1467,181 @@ test_gdal_warp_rasterio_fastpath(void)
 		cu_free_raster(src);
 	}
 
+	/* PT_16BF border pixel copied manually when grid starts just before source extent */
+	{
+		rt_raster src = rt_raster_new(3, 3);
+		rt_raster grid = rt_raster_new(3, 3);
+		rt_band b;
+		rt_raster out;
+		double v = 0.0;
+		bool nd = false;
+
+		CU_ASSERT_FATAL(src != NULL && grid != NULL);
+		rt_raster_set_offsets(src, 0.0, 3.0);
+		rt_raster_set_scale(src, 1.0, -1.0);
+		b = cu_add_band(src, PT_16BF, 1, -99.0);
+		CU_ASSERT_FATAL(b != NULL);
+		for (int y = 0; y < 3; y++)
+			for (int x = 0; x < 3; x++)
+				CU_ASSERT_TRUE(rt_band_set_pixel(b, x, y, 1.5 + x + y * 3, NULL));
+
+		rt_raster_set_offsets(grid, -0.3, 3.0);
+		rt_raster_set_scale(grid, 1.0, -1.0);
+
+		out = rt_raster_gdal_warp_to_grid(src, grid, NULL, NULL, GRA_NearestNeighbour, 0.125);
+		CU_ASSERT_FATAL(out != NULL);
+		CU_ASSERT_TRUE(rt_band_get_pixel(rt_raster_get_band(out, 0), 0, 0, &v, &nd));
+		CU_ASSERT_FALSE(nd);
+		CU_ASSERT_DOUBLE_EQUAL(v, 1.5, 1e-3);
+		CU_ASSERT_TRUE(rt_band_get_pixel(rt_raster_get_band(out, 0), 2, 2, &v, &nd));
+		CU_ASSERT_FALSE(nd);
+		CU_ASSERT_DOUBLE_EQUAL(v, 9.5, 1e-3);
+
+		cu_free_raster(out);
+		rt_raster_destroy(grid);
+		cu_free_raster(src);
+	}
+
+	/*
+	 * PT_16BF extreme nodata markers (+INF, -INF, subnormal 2^-24) must stay exact
+	 * across RasterIO fastpath (!full_cover) and skewed WarpedVRT readback on
+	 * single-band and mixed-band (with no-nodata band) rasters.
+	 */
+	{
+		const double markers[] = {INFINITY, -INFINITY, pow(2.0, -24)};
+		rt_raster fast_grid = rt_raster_new(5, 5);
+		rt_raster vrt_grid = rt_raster_new(5, 5);
+		CU_ASSERT_FATAL(fast_grid != NULL && vrt_grid != NULL);
+		rt_raster_set_offsets(fast_grid, -1.0, 4.0);
+		rt_raster_set_scale(fast_grid, 1.0, -1.0);
+		rt_raster_set_offsets(vrt_grid, -1.0, 4.0);
+		rt_raster_set_scale(vrt_grid, 1.0, -1.0);
+		rt_raster_set_skews(vrt_grid, 0.01, 0.0); /* skew forces WarpedVRT instead of RasterIO */
+
+		for (int mixed = 0; mixed < 2; mixed++)
+		{
+			for (size_t m = 0; m < sizeof(markers) / sizeof(markers[0]); m++)
+			{
+				double nodata = markers[m];
+				rt_raster src = rt_raster_new(3, 3);
+				int bidx;
+				rt_band sb;
+
+				CU_ASSERT_FATAL(src != NULL);
+				rt_raster_set_offsets(src, 0.0, 3.0);
+				rt_raster_set_scale(src, 1.0, -1.0);
+				bidx = rt_raster_generate_nodata_band(src, PT_16BF, nodata, 0);
+				CU_ASSERT_FATAL(bidx == 0);
+				sb = rt_raster_get_band(src, 0);
+				CU_ASSERT_FATAL(sb != NULL);
+				CU_ASSERT_TRUE(rt_band_set_pixel(sb, 1, 1, 1.5, NULL));
+
+				if (mixed)
+				{
+					rt_band sb1 = cu_add_band(src, PT_16BF, 0, 0.0);
+					CU_ASSERT_FATAL(sb1 != NULL);
+					CU_ASSERT_TRUE(rt_band_set_pixel(sb1, 1, 1, 2.5, NULL));
+				}
+
+				for (int use_vrt = 0; use_vrt < 2; use_vrt++)
+				{
+					rt_raster grid = use_vrt ? vrt_grid : fast_grid;
+					rt_raster out = rt_raster_gdal_warp_to_grid(
+					    src, grid, NULL, NULL, GRA_NearestNeighbour, 0.125);
+					rt_band ob;
+					double got_nd = 0.0, v = 0.0;
+					bool isnd = false;
+					GDALDriverH drv = NULL;
+					int destroy_drv = 0;
+					GDALDatasetH ds;
+					GDALRasterBandH gb, mb;
+					uint8_t mask[25] = {0};
+
+					CU_ASSERT_FATAL(out != NULL);
+					ob = rt_raster_get_band(out, 0);
+					CU_ASSERT_FATAL(ob != NULL);
+					CU_ASSERT_TRUE(rt_band_get_hasnodata_flag(ob) != FALSE);
+					CU_ASSERT_TRUE(rt_band_get_nodata(ob, &got_nd));
+					if (isinf(nodata))
+					{
+						CU_ASSERT_TRUE(isinf(got_nd));
+						CU_ASSERT_EQUAL(signbit(got_nd) ? 1 : 0, signbit(nodata) ? 1 : 0);
+					}
+					else
+					{
+						CU_ASSERT_DOUBLE_EQUAL(got_nd, nodata, 0.0);
+					}
+
+					CU_ASSERT_TRUE(rt_band_get_pixel(ob, 0, 0, &v, &isnd));
+					CU_ASSERT_TRUE(isnd);
+					CU_ASSERT_TRUE(rt_band_get_pixel(ob, 1, 1, &v, &isnd));
+					CU_ASSERT_TRUE(isnd);
+					CU_ASSERT_TRUE(rt_band_get_pixel(ob, 2, 2, &v, &isnd));
+					CU_ASSERT_FALSE(isnd);
+					CU_ASSERT_DOUBLE_EQUAL(v, 1.5, 1e-3);
+
+					ds = rt_raster_to_gdal_mem(out, NULL, NULL, NULL, 0, &drv, &destroy_drv);
+					CU_ASSERT_FATAL(ds != NULL);
+					gb = GDALGetRasterBand(ds, 1);
+					CU_ASSERT_FATAL(gb != NULL);
+					mb = GDALGetMaskBand(gb);
+					CU_ASSERT_FATAL(mb != NULL);
+					CU_ASSERT_EQUAL(
+					    GDALRasterIO(mb, GF_Read, 0, 0, 5, 5, mask, 5, 5, GDT_Byte, 0, 0), CE_None);
+					CU_ASSERT_EQUAL(mask[0 * 5 + 0], 0);
+					CU_ASSERT_EQUAL(mask[1 * 5 + 1], 0);
+					CU_ASSERT_EQUAL(mask[2 * 5 + 2], 255);
+
+					if (mixed)
+					{
+						rt_band ob1 = rt_raster_get_band(out, 1);
+						CU_ASSERT_FATAL(ob1 != NULL);
+						CU_ASSERT_FALSE(rt_band_get_hasnodata_flag(ob1) != FALSE);
+						CU_ASSERT_TRUE(rt_band_get_pixel(ob1, 0, 0, &v, &isnd));
+						CU_ASSERT_FALSE(isnd);
+						CU_ASSERT_DOUBLE_EQUAL(v, 0.0, 1e-6);
+						CU_ASSERT_TRUE(rt_band_get_pixel(ob1, 2, 2, &v, &isnd));
+						CU_ASSERT_FALSE(isnd);
+						CU_ASSERT_DOUBLE_EQUAL(v, 2.5, 1e-3);
+					}
+
+					GDALClose(ds);
+					if (destroy_drv && drv)
+						GDALDestroyDriver(drv);
+					cu_free_raster(out);
+				}
+
+				cu_free_raster(src);
+			}
+		}
+
+		rt_raster_destroy(fast_grid);
+		rt_raster_destroy(vrt_grid);
+	}
+
+	/* Failing offline band reads inside rt_raster_to_gdal_mem must not publish MEM driver ownership. */
+	{
+		static const rt_pixtype off_pts[] = {PT_8BUI, PT_16BF};
+		for (size_t i = 0; i < sizeof(off_pts) / sizeof(off_pts[0]); i++)
+		{
+			rt_raster r = rt_raster_new(2, 2);
+			rt_band b = rt_band_new_offline(2, 2, off_pts[i], 0, 0.0, 0, "/nonexistent_cu_offline.tif");
+			GDALDriverH drv = (GDALDriverH)(uintptr_t)0x1;
+			int destroy_drv = 99;
+			GDALDatasetH ds;
+
+			CU_ASSERT_FATAL(r != NULL && b != NULL);
+			CU_ASSERT_EQUAL(rt_raster_add_band(r, b, 0), 0);
+
+			ds = rt_raster_to_gdal_mem(r, NULL, NULL, NULL, 0, &drv, &destroy_drv);
+			CU_ASSERT_PTR_NULL(ds);
+			CU_ASSERT_PTR_NULL(drv);
+			CU_ASSERT_EQUAL(destroy_drv, 0);
+
+			cu_free_raster(r);
+		}
+	}
+
 	/* 64BF Average (and RMS on GDAL >= 3.3) with nodata and NaN */
 	{
 		rt_raster src = rt_raster_new(4, 4);
@@ -1549,6 +1743,491 @@ static void test_gdal_local_path_exists(void) {
 	CU_ASSERT(!rt_util_gdal_local_path_exists("PGX:host=x"));
 }
 
+static lwvarlena_t *
+cu_wkt_to_wkb(const char *wkt)
+{
+	LWGEOM *geom = lwgeom_from_wkt(wkt, LW_PARSER_CHECK_NONE);
+	lwvarlena_t *wkb;
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(geom);
+	wkb = lwgeom_to_wkb_varlena(geom, WKB_SFSQL);
+	lwgeom_free(geom);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(wkb);
+	return wkb;
+}
+
+static void
+test_raster_burn_geom(void)
+{
+	/* 1. Multi-band burn + NULL element (nodata vs no-nodata) + keep_nodata */
+	{
+		rt_raster rast = rt_raster_new(4, 4);
+		rt_band b0, b1, b2;
+		lwvarlena_t *wkb;
+		double vals[3] = {100.0, 0.0, 200.0};
+		bool isnull[3] = {false, true, false};
+		double v = 0.0;
+		bool nd = false;
+
+		CU_ASSERT_PTR_NOT_NULL_FATAL(rast);
+		rt_raster_set_offsets(rast, 0.0, 0.0);
+		rt_raster_set_scale(rast, 1.0, -1.0);
+		b0 = cu_add_band(rast, PT_8BUI, 1, 0.0);
+		b1 = cu_add_band(rast, PT_8BUI, 1, 255.0);
+		b2 = cu_add_band(rast, PT_8BUI, 0, 0.0);
+		CU_ASSERT_PTR_NOT_NULL_FATAL(b0 && b1 && b2);
+
+		/* Pre-fill b0 with 10, b1 with 20, b2 with 30, except (1,1) in b0 is NODATA (0). */
+		for (int y = 0; y < 4; y++)
+		{
+			for (int x = 0; x < 4; x++)
+			{
+				CU_ASSERT_TRUE(rt_band_set_pixel(b0, x, y, (x == 1 && y == 1) ? 0.0 : 10.0, NULL));
+				CU_ASSERT_TRUE(rt_band_set_pixel(b1, x, y, 20.0, NULL));
+				CU_ASSERT_TRUE(rt_band_set_pixel(b2, x, y, 30.0, NULL));
+			}
+		}
+
+		/* Burn first 2 bands with keep_nodata=true over [1..3] x [-3..-1] (pixels 1..2, 1..2) */
+		wkb = cu_wkt_to_wkb("POLYGON((1 -1, 3 -1, 3 -3, 1 -3, 1 -1))");
+		CU_ASSERT_TRUE(rt_raster_burn_geom(rast,
+						   (const unsigned char *)wkb->data,
+						   LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+						   2,
+						   vals,
+						   isnull,
+						   true,
+						   false));
+		lwfree(wkb);
+
+		/* (1,1) in b0 was NODATA so keep_nodata kept it; (2,1) became 100 */
+		CU_ASSERT_TRUE(rt_band_get_pixel(b0, 1, 1, &v, &nd));
+		CU_ASSERT_TRUE(nd);
+		CU_ASSERT_TRUE(rt_band_get_pixel(b0, 2, 1, &v, &nd));
+		CU_ASSERT_FALSE(nd);
+		CU_ASSERT_DOUBLE_EQUAL(v, 100.0, 1e-9);
+
+		/* b1 received NULL -> band NODATA (255) at (1,1) and (2,1) */
+		CU_ASSERT_TRUE(rt_band_get_pixel(b1, 1, 1, &v, &nd));
+		CU_ASSERT_TRUE(nd);
+		CU_ASSERT_TRUE(rt_band_get_pixel(b1, 0, 0, &v, &nd));
+		CU_ASSERT_FALSE(nd);
+		CU_ASSERT_DOUBLE_EQUAL(v, 20.0, 1e-9);
+
+		/* b2 was untouched since nvals == 2 */
+		CU_ASSERT_TRUE(rt_band_get_pixel(b2, 1, 1, &v, &nd));
+		CU_ASSERT_DOUBLE_EQUAL(v, 30.0, 1e-9);
+
+		/* NULL on band 2 (no nodata defined) skips band 2 without failing */
+		{
+			double vals3[3] = {50.0, 60.0, 0.0};
+			bool isnull3[3] = {false, false, true};
+			wkb = cu_wkt_to_wkb("POLYGON((0 0, 1 0, 1 -1, 0 -1, 0 0))");
+			CU_ASSERT_TRUE(rt_raster_burn_geom(rast,
+							   (const unsigned char *)wkb->data,
+							   LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+							   3,
+							   vals3,
+							   isnull3,
+							   false,
+							   false));
+			lwfree(wkb);
+			CU_ASSERT_TRUE(rt_band_get_pixel(b0, 0, 0, &v, &nd));
+			CU_ASSERT_DOUBLE_EQUAL(v, 50.0, 1e-9);
+			CU_ASSERT_TRUE(rt_band_get_pixel(b2, 0, 0, &v, &nd));
+			CU_ASSERT_DOUBLE_EQUAL(v, 30.0, 1e-9);
+		}
+
+		/* Error on nvals > numBands */
+		cu_error_msg_reset();
+		{
+			double vals4[4] = {1, 2, 3, 4};
+			bool isnull4[4] = {false, false, false, false};
+			wkb = cu_wkt_to_wkb("POINT(0.5 -0.5)");
+			CU_ASSERT_FALSE(rt_raster_burn_geom(rast,
+							    (const unsigned char *)wkb->data,
+							    LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+							    4,
+							    vals4,
+							    isnull4,
+							    false,
+							    false));
+			lwfree(wkb);
+		}
+
+		cu_free_raster(rast);
+	}
+
+	/* 2. Out-of-extent clipping & disjoint & empty geom */
+	{
+		rt_raster rast = rt_raster_new(3, 3);
+		rt_band b0;
+		lwvarlena_t *wkb;
+		double vals[1] = {77.0};
+		bool isnull[1] = {false};
+		double v = 0.0;
+
+		CU_ASSERT_PTR_NOT_NULL_FATAL(rast);
+		rt_raster_set_offsets(rast, 0.0, 0.0);
+		rt_raster_set_scale(rast, 1.0, -1.0);
+		b0 = cu_add_band(rast, PT_8BUI, 1, 0.0);
+		CU_ASSERT_PTR_NOT_NULL_FATAL(b0);
+		for (int y = 0; y < 3; y++)
+			for (int x = 0; x < 3; x++)
+				CU_ASSERT_TRUE(rt_band_set_pixel(b0, x, y, 5.0, NULL));
+
+		/* Partially overlapping extending far outside (-5..1.5, -1.5..5) -> only (0,0) and (1,0), (0,1), (1,1)
+		 */
+		wkb = cu_wkt_to_wkb("POLYGON((-5 5, 2 5, 2 -2, -5 -2, -5 5))");
+		CU_ASSERT_TRUE(rt_raster_burn_geom(rast,
+						   (const unsigned char *)wkb->data,
+						   LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+						   1,
+						   vals,
+						   isnull,
+						   false,
+						   false));
+		lwfree(wkb);
+
+		CU_ASSERT_TRUE(rt_band_get_pixel(b0, 0, 0, &v, NULL));
+		CU_ASSERT_DOUBLE_EQUAL(v, 77.0, 1e-9);
+		CU_ASSERT_TRUE(rt_band_get_pixel(b0, 2, 2, &v, NULL));
+		CU_ASSERT_DOUBLE_EQUAL(v, 5.0, 1e-9);
+
+		/* Far outside geometry -> no-op */
+		wkb = cu_wkt_to_wkb("POINT(1000000000 1000000000)");
+		CU_ASSERT_TRUE(rt_raster_burn_geom(rast,
+						   (const unsigned char *)wkb->data,
+						   LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+						   1,
+						   vals,
+						   isnull,
+						   false,
+						   false));
+		lwfree(wkb);
+
+		/* Empty geometry -> no-op */
+		wkb = cu_wkt_to_wkb("POLYGON EMPTY");
+		CU_ASSERT_TRUE(rt_raster_burn_geom(rast,
+						   (const unsigned char *)wkb->data,
+						   LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+						   1,
+						   vals,
+						   isnull,
+						   false,
+						   false));
+		lwfree(wkb);
+
+		cu_free_raster(rast);
+	}
+
+	/* 3. touched=false vs touched=true on a thin polygon sliver */
+	{
+		rt_raster rast = rt_raster_new(3, 3);
+		rt_band b0;
+		lwvarlena_t *wkb;
+		double vals[1] = {42.0};
+		bool isnull[1] = {false};
+		double v = 0.0;
+
+		CU_ASSERT_PTR_NOT_NULL_FATAL(rast);
+		rt_raster_set_offsets(rast, 0.0, 0.0);
+		rt_raster_set_scale(rast, 1.0, -1.0);
+		b0 = cu_add_band(rast, PT_8BUI, 1, 0.0);
+		CU_ASSERT_PTR_NOT_NULL_FATAL(b0);
+		for (int y = 0; y < 3; y++)
+			for (int x = 0; x < 3; x++)
+				CU_ASSERT_TRUE(rt_band_set_pixel(b0, x, y, 1.0, NULL));
+
+		/* Thin box inside corner of (0,0) not covering pixel center (0.5, -0.5) */
+		wkb = cu_wkt_to_wkb("POLYGON((0.05 -0.05, 0.25 -0.05, 0.25 -0.25, 0.05 -0.25, 0.05 -0.05))");
+		CU_ASSERT_TRUE(rt_raster_burn_geom(rast,
+						   (const unsigned char *)wkb->data,
+						   LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+						   1,
+						   vals,
+						   isnull,
+						   false,
+						   false));
+		CU_ASSERT_TRUE(rt_band_get_pixel(b0, 0, 0, &v, NULL));
+		CU_ASSERT_DOUBLE_EQUAL(v, 1.0, 1e-9);
+
+		CU_ASSERT_TRUE(rt_raster_burn_geom(rast,
+						   (const unsigned char *)wkb->data,
+						   LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+						   1,
+						   vals,
+						   isnull,
+						   false,
+						   true));
+		lwfree(wkb);
+		CU_ASSERT_TRUE(rt_band_get_pixel(b0, 0, 0, &v, NULL));
+		CU_ASSERT_DOUBLE_EQUAL(v, 42.0, 1e-9);
+
+		cu_free_raster(rast);
+	}
+
+	/* 4. Rotated/skewed raster */
+	{
+		rt_raster rast = rt_raster_new(4, 4);
+		rt_band b0;
+		lwvarlena_t *wkb;
+		double vals[1] = {88.0};
+		bool isnull[1] = {false};
+		double xw = 0.0, yw = 0.0, v = 0.0;
+
+		CU_ASSERT_PTR_NOT_NULL_FATAL(rast);
+		rt_raster_set_offsets(rast, 10.0, 20.0);
+		rt_raster_set_scale(rast, 0.8, -0.8);
+		rt_raster_set_skews(rast, 0.6, 0.6);
+		b0 = cu_add_band(rast, PT_8BUI, 1, 0.0);
+		CU_ASSERT_PTR_NOT_NULL_FATAL(b0);
+		for (int y = 0; y < 4; y++)
+			for (int x = 0; x < 4; x++)
+				CU_ASSERT_TRUE(rt_band_set_pixel(b0, x, y, 1.0, NULL));
+
+		/* Point at center of cell (2, 1) */
+		CU_ASSERT_TRUE(rt_raster_cell_to_geopoint(rast, 2.5, 1.5, &xw, &yw, NULL));
+		char wkt[128];
+		snprintf(wkt, sizeof(wkt), "POINT(%.12f %.12f)", xw, yw);
+		wkb = cu_wkt_to_wkb(wkt);
+		CU_ASSERT_TRUE(rt_raster_burn_geom(rast,
+						   (const unsigned char *)wkb->data,
+						   LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+						   1,
+						   vals,
+						   isnull,
+						   false,
+						   false));
+		lwfree(wkb);
+
+		CU_ASSERT_TRUE(rt_band_get_pixel(b0, 2, 1, &v, NULL));
+		CU_ASSERT_DOUBLE_EQUAL(v, 88.0, 1e-9);
+		CU_ASSERT_TRUE(rt_band_get_pixel(b0, 0, 0, &v, NULL));
+		CU_ASSERT_DOUBLE_EQUAL(v, 1.0, 1e-9);
+
+		cu_free_raster(rast);
+	}
+}
+
+static void
+test_raster_burn_geom_blend(void)
+{
+	/* 1. Opacity blending on 8BUI and 64BF + keep_nodata / NODATA overwrite */
+	{
+		rt_raster rast = rt_raster_new(3, 3);
+		rt_band b0, b1;
+		lwvarlena_t *wkb;
+		double vals[2] = {200.0, 100.0};
+		bool isnull[2] = {false, false};
+		double v = 0.0;
+		bool nd = false;
+
+		CU_ASSERT_PTR_NOT_NULL_FATAL(rast);
+		rt_raster_set_offsets(rast, 0.0, 0.0);
+		rt_raster_set_scale(rast, 1.0, -1.0);
+		b0 = cu_add_band(rast, PT_8BUI, 1, 0.0);
+		b1 = cu_add_band(rast, PT_64BF, 1, -9999.0);
+		CU_ASSERT_PTR_NOT_NULL_FATAL(b0 && b1);
+
+		for (int y = 0; y < 3; y++)
+		{
+			for (int x = 0; x < 3; x++)
+			{
+				CU_ASSERT_TRUE(rt_band_set_pixel(b0, x, y, (x == 1 && y == 1) ? 0.0 : 20.0, NULL));
+				CU_ASSERT_TRUE(rt_band_set_pixel(b1, x, y, (x == 2 && y == 1) ? -9999.0 : 10.0, NULL));
+			}
+		}
+
+		/* Burn [1,3] x [-2,-1] (pixels (1,1) and (2,1)) with opacity=0.25, keep_nodata=false */
+		wkb = cu_wkt_to_wkb("POLYGON((1 -1, 3 -1, 3 -2, 1 -2, 1 -1))");
+		CU_ASSERT_TRUE(rt_raster_burn_geom_blend(rast,
+							 (const unsigned char *)wkb->data,
+							 LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+							 2,
+							 vals,
+							 isnull,
+							 false,
+							 false,
+							 0.25,
+							 false));
+		lwfree(wkb);
+
+		/* (1,1) on b0 was NODATA -> overwritten directly with 200 (not blended with 0) */
+		CU_ASSERT_TRUE(rt_band_get_pixel(b0, 1, 1, &v, &nd));
+		CU_ASSERT_FALSE(nd);
+		CU_ASSERT_DOUBLE_EQUAL(v, 200.0, 1e-9);
+		/* (2,1) on b0 was 20 -> 20*0.75 + 200*0.25 = 65 */
+		CU_ASSERT_TRUE(rt_band_get_pixel(b0, 2, 1, &v, &nd));
+		CU_ASSERT_FALSE(nd);
+		CU_ASSERT_DOUBLE_EQUAL(v, 65.0, 1e-9);
+		/* (1,1) on b1 was 10 -> 10*0.75 + 100*0.25 = 32.5 */
+		CU_ASSERT_TRUE(rt_band_get_pixel(b1, 1, 1, &v, &nd));
+		CU_ASSERT_FALSE(nd);
+		CU_ASSERT_DOUBLE_EQUAL(v, 32.5, 1e-9);
+		/* (2,1) on b1 was NODATA (-9999) -> overwritten directly with 100 */
+		CU_ASSERT_TRUE(rt_band_get_pixel(b1, 2, 1, &v, &nd));
+		CU_ASSERT_FALSE(nd);
+		CU_ASSERT_DOUBLE_EQUAL(v, 100.0, 1e-9);
+
+		/* keep_nodata=true preserves NODATA on (0,0) when reset to NODATA */
+		CU_ASSERT_TRUE(rt_band_set_pixel(b0, 0, 0, 0.0, NULL));
+		wkb = cu_wkt_to_wkb("POLYGON((0 0, 1 0, 1 -1, 0 -1, 0 0))");
+		CU_ASSERT_TRUE(rt_raster_burn_geom_blend(rast,
+							 (const unsigned char *)wkb->data,
+							 LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+							 1,
+							 vals,
+							 isnull,
+							 true,
+							 false,
+							 0.5,
+							 false));
+		lwfree(wkb);
+		CU_ASSERT_TRUE(rt_band_get_pixel(b0, 0, 0, &v, &nd));
+		CU_ASSERT_TRUE(nd);
+
+		cu_free_raster(rast);
+	}
+
+	/* 2. Antialias 4x4 subpixel coverage (0.25 and 0.5 coverage) */
+	{
+		rt_raster rast = rt_raster_new(2, 2);
+		rt_band b0;
+		lwvarlena_t *wkb;
+		double vals[1] = {200.0};
+		bool isnull[1] = {false};
+		double v = 0.0;
+
+		CU_ASSERT_PTR_NOT_NULL_FATAL(rast);
+		rt_raster_set_offsets(rast, 0.0, 0.0);
+		rt_raster_set_scale(rast, 1.0, -1.0);
+		b0 = cu_add_band(rast, PT_8BUI, 1, 0.0);
+		CU_ASSERT_PTR_NOT_NULL_FATAL(b0);
+		for (int y = 0; y < 2; y++)
+			for (int x = 0; x < 2; x++)
+				CU_ASSERT_TRUE(rt_band_set_pixel(b0, x, y, 40.0, NULL));
+
+		/* Left half of (0,0) [0..0.5, -1..0] -> 8/16 = 0.5 coverage -> 40*0.5 + 200*0.5 = 120 */
+		wkb = cu_wkt_to_wkb("POLYGON((0 0, 0.5 0, 0.5 -1, 0 -1, 0 0))");
+		CU_ASSERT_TRUE(rt_raster_burn_geom_blend(rast,
+							 (const unsigned char *)wkb->data,
+							 LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+							 1,
+							 vals,
+							 isnull,
+							 false,
+							 false,
+							 1.0,
+							 true));
+		lwfree(wkb);
+		CU_ASSERT_TRUE(rt_band_get_pixel(b0, 0, 0, &v, NULL));
+		CU_ASSERT_DOUBLE_EQUAL(v, 120.0, 1e-9);
+		CU_ASSERT_TRUE(rt_band_get_pixel(b0, 1, 0, &v, NULL));
+		CU_ASSERT_DOUBLE_EQUAL(v, 40.0, 1e-9);
+
+		/* Top-left quarter of (1,0) [1..1.5, -0.5..0] -> 4/16 = 0.25 coverage -> 40*0.75 + 200*0.25 = 80 */
+		wkb = cu_wkt_to_wkb("POLYGON((1 0, 1.5 0, 1.5 -0.5, 1 -0.5, 1 0))");
+		CU_ASSERT_TRUE(rt_raster_burn_geom_blend(rast,
+							 (const unsigned char *)wkb->data,
+							 LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+							 1,
+							 vals,
+							 isnull,
+							 false,
+							 false,
+							 1.0,
+							 true));
+		lwfree(wkb);
+		CU_ASSERT_TRUE(rt_band_get_pixel(b0, 1, 0, &v, NULL));
+		CU_ASSERT_DOUBLE_EQUAL(v, 80.0, 1e-9);
+
+		cu_free_raster(rast);
+	}
+
+	/* 3. Disjoint geometry, zero opacity, and invalid opacity errors */
+	{
+		rt_raster rast = rt_raster_new(2, 2);
+		rt_band b0;
+		lwvarlena_t *wkb;
+		double vals[1] = {99.0};
+		bool isnull[1] = {false};
+		double v = 0.0;
+
+		CU_ASSERT_PTR_NOT_NULL_FATAL(rast);
+		rt_raster_set_offsets(rast, 0.0, 0.0);
+		rt_raster_set_scale(rast, 1.0, -1.0);
+		b0 = cu_add_band(rast, PT_8BUI, 1, 0.0);
+		CU_ASSERT_PTR_NOT_NULL_FATAL(b0);
+		for (int y = 0; y < 2; y++)
+			for (int x = 0; x < 2; x++)
+				CU_ASSERT_TRUE(rt_band_set_pixel(b0, x, y, 10.0, NULL));
+
+		wkb = cu_wkt_to_wkb("POINT(1000000000 1000000000)");
+		CU_ASSERT_TRUE(rt_raster_burn_geom_blend(rast,
+							 (const unsigned char *)wkb->data,
+							 LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+							 1,
+							 vals,
+							 isnull,
+							 false,
+							 false,
+							 0.5,
+							 true));
+		lwfree(wkb);
+
+		wkb = cu_wkt_to_wkb("POLYGON((0 0, 2 0, 2 -2, 0 -2, 0 0))");
+		CU_ASSERT_TRUE(rt_raster_burn_geom_blend(rast,
+							 (const unsigned char *)wkb->data,
+							 LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+							 1,
+							 vals,
+							 isnull,
+							 false,
+							 false,
+							 0.0,
+							 true));
+		CU_ASSERT_TRUE(rt_band_get_pixel(b0, 0, 0, &v, NULL));
+		CU_ASSERT_DOUBLE_EQUAL(v, 10.0, 1e-9);
+
+		cu_error_msg_reset();
+		CU_ASSERT_FALSE(rt_raster_burn_geom_blend(rast,
+							  (const unsigned char *)wkb->data,
+							  LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+							  1,
+							  vals,
+							  isnull,
+							  false,
+							  false,
+							  -0.1,
+							  false));
+		cu_error_msg_reset();
+		CU_ASSERT_FALSE(rt_raster_burn_geom_blend(rast,
+							  (const unsigned char *)wkb->data,
+							  LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+							  1,
+							  vals,
+							  isnull,
+							  false,
+							  false,
+							  1.5,
+							  false));
+		cu_error_msg_reset();
+		CU_ASSERT_FALSE(rt_raster_burn_geom_blend(rast,
+							  (const unsigned char *)wkb->data,
+							  LWSIZE_GET(wkb->size) - LWVARHDRSZ,
+							  1,
+							  vals,
+							  isnull,
+							  false,
+							  false,
+							  NAN,
+							  false));
+		lwfree(wkb);
+		cu_free_raster(rast);
+	}
+}
+
 void gdal_suite_setup(void);
 void
 gdal_suite_setup(void)
@@ -1576,4 +2255,6 @@ gdal_suite_setup(void)
 	PG_ADD_TEST(suite, test_gdal_resample_alg_names);
 	PG_ADD_TEST(suite, test_gdal_warp_rasterio_fastpath);
 	PG_ADD_TEST(suite, test_gdal_warp_rasterio_interrupt);
+	PG_ADD_TEST(suite, test_raster_burn_geom);
+	PG_ADD_TEST(suite, test_raster_burn_geom_blend);
 }

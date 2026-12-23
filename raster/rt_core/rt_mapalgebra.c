@@ -528,6 +528,10 @@ struct _rti_iterator_arg_t {
 	bool previous_window_interior;
 
 	uint8_t *dynamic_nodata_pixels;
+	double *single_values;
+	bool *single_nodatas;
+	double **single_value_rows;
+	bool **single_nodata_rows;
 	rt_iterator_arg arg;
 };
 
@@ -563,6 +567,10 @@ _rti_iterator_arg_init()
 	_param->empty.values = NULL;
 	_param->empty.nodata = NULL;
 	_param->dynamic_nodata_pixels = NULL;
+	_param->single_values = NULL;
+	_param->single_nodatas = NULL;
+	_param->single_value_rows = NULL;
+	_param->single_nodata_rows = NULL;
 
 	_param->cells = NULL;
 	_param->ncell = 0;
@@ -635,6 +643,14 @@ _rti_iterator_arg_destroy(_rti_iterator_arg _param)
 
 	if (_param->dynamic_nodata_pixels)
 		rtdealloc(_param->dynamic_nodata_pixels);
+	if (_param->single_values)
+		rtdealloc(_param->single_values);
+	if (_param->single_nodatas)
+		rtdealloc(_param->single_nodatas);
+	if (_param->single_value_rows)
+		rtdealloc(_param->single_value_rows);
+	if (_param->single_nodata_rows)
+		rtdealloc(_param->single_nodata_rows);
 
 	if (_param->arg != NULL)
 	{
@@ -1389,6 +1405,470 @@ _rti_read_mask_window(_rti_iterator_arg param, rt_mask mask, int x, int y)
 	return true;
 }
 
+static bool
+_rti_prepare_grid(const char *caller,
+		  rt_iterator itrset,
+		  uint16_t itrcount,
+		  rt_extenttype extenttype,
+		  rt_raster customextent,
+		  uint16_t distancex,
+		  uint16_t distancey,
+		  rt_mask mask,
+		  _rti_iterator_arg *param_out,
+		  rt_raster *rtnrast_out,
+		  size_t *output_pixel_count_out)
+{
+	_rti_iterator_arg _param = NULL;
+	rt_raster rtnrast = NULL;
+	rt_raster rast = NULL;
+	int allnull = 0;
+	int allempty = 0;
+	bool aligned = false;
+	double offset[4] = {0.};
+	int i = 0;
+	bool success;
+	int _width = 0;
+	int _height = 0;
+	size_t output_pixel_count = 0;
+
+	*param_out = NULL;
+	*rtnrast_out = NULL;
+	*output_pixel_count_out = 0;
+
+	/* check that custom extent is provided if extenttype = ET_CUSTOM */
+	if (extenttype == ET_CUSTOM && rt_raster_is_empty(customextent))
+	{
+		rterror_func(caller, "Custom extent cannot be empty if extent type is ET_CUSTOM");
+		return false;
+	}
+
+	/* initialize _param */
+	if ((_param = _rti_iterator_arg_init()) == NULL)
+	{
+		rterror_func(caller, "Could not initialize internal variables");
+		return false;
+	}
+
+	/* fill _param */
+	if (!_rti_iterator_arg_populate(_param, itrset, itrcount, distancex, distancey, mask, &allnull, &allempty))
+	{
+		rterror_func(caller, "Could not populate for internal variables");
+		_rti_iterator_arg_destroy(_param);
+		return false;
+	}
+
+	/* shortcut if all null, return NULL */
+	if (allnull == itrcount)
+	{
+		RASTER_DEBUG(3, "all rasters are NULL, returning NULL");
+
+		_rti_iterator_arg_destroy(_param);
+
+		return true;
+	}
+	/* shortcut if all empty, return empty raster */
+	else if (allempty == itrcount)
+	{
+		RASTER_DEBUG(3, "all rasters are empty, returning empty raster");
+
+		_rti_iterator_arg_destroy(_param);
+
+		rtnrast = rt_raster_new(0, 0);
+		if (rtnrast == NULL)
+		{
+			rterror_func(caller, "Could not create empty raster");
+			return false;
+		}
+		rt_raster_set_scale(rtnrast, 0, 0);
+
+		*rtnrast_out = rtnrast;
+		return true;
+	}
+
+	/* check that all rasters are aligned */
+	RASTER_DEBUG(3, "checking alignment of all rasters");
+	rast = NULL;
+
+	/* find raster to use as reference */
+	/* use custom if provided */
+	if (extenttype == ET_CUSTOM)
+	{
+		RASTER_DEBUG(4, "using custom extent as reference raster");
+		rast = customextent;
+	}
+	/* use first valid one in _param->raster */
+	else
+	{
+		for (i = 0; i < itrcount; i++)
+		{
+			if (!_param->isempty[i])
+			{
+				RASTER_DEBUGF(4, "using raster at index %d as reference raster", i);
+				rast = _param->raster[i];
+				break;
+			}
+		}
+	}
+
+	/* no rasters found, SHOULD NEVER BE HERE! */
+	if (rast == NULL)
+	{
+		rterror_func(caller, "Could not find reference raster to use for alignment tests");
+
+		_rti_iterator_arg_destroy(_param);
+
+		return false;
+	}
+
+	do
+	{
+		aligned = true;
+
+		/* check custom first if set. also skip if rasters are the same */
+		if (extenttype == ET_CUSTOM && rast != customextent)
+		{
+			aligned = rt_raster_same_alignment(rast, customextent, NULL);
+			RASTER_DEBUGF(5, "custom extent alignment: %d", aligned);
+			if (!aligned)
+				break;
+		}
+
+		for (i = 0; i < itrcount; i++)
+		{
+			/* skip NULL rasters and if rasters are the same */
+			if (_param->isempty[i] || rast == _param->raster[i])
+				continue;
+
+			aligned = rt_raster_same_alignment(rast, _param->raster[i], NULL);
+			RASTER_DEBUGF(5, "raster at index %d alignment: %d", i, aligned);
+
+			/* abort checking since a raster isn't aligned */
+			if (!aligned)
+				break;
+		}
+	} while (0);
+
+	/* not aligned, error */
+	if (!aligned)
+	{
+		rterror_func(
+		    caller,
+		    "The set of rasters provided (custom extent included, if appropriate) do not have the same alignment");
+
+		_rti_iterator_arg_destroy(_param);
+
+		return false;
+	}
+
+	/* use extenttype to build output raster (no bands though) */
+	i = -1;
+	switch (extenttype)
+	{
+	case ET_INTERSECTION:
+	case ET_UNION:
+		/* make copy of first "real" raster */
+		rtnrast = rtalloc(sizeof(struct rt_raster_t));
+		if (rtnrast == NULL)
+		{
+			rterror_func(caller, "Could not allocate memory for output raster");
+
+			_rti_iterator_arg_destroy(_param);
+
+			return false;
+		}
+
+		for (i = 0; i < itrcount; i++)
+		{
+			if (!_param->isempty[i])
+			{
+				memcpy(rtnrast, _param->raster[i], sizeof(struct rt_raster_t));
+				break;
+			}
+		}
+		rtnrast->numBands = 0;
+		rtnrast->bands = NULL;
+
+		/* get extent of output raster */
+		rast = NULL;
+		for (i = i + 1; i < itrcount; i++)
+		{
+			if (_param->isempty[i])
+				continue;
+
+			success = rt_raster_from_two_rasters(rtnrast, _param->raster[i], extenttype, &rast, NULL);
+			rtdealloc(rtnrast);
+
+			if (!rast || !success)
+			{
+				rterror_func(caller,
+					     "Could not compute %s extent of rasters",
+					     extenttype == ET_UNION ? "union" : "intersection");
+
+				_rti_iterator_arg_destroy(_param);
+
+				return false;
+			}
+			else if (rt_raster_is_empty(rast))
+			{
+				rtinfo("rt_raster_iterator: Computed raster for %s extent is empty",
+				       extenttype == ET_UNION ? "union" : "intersection");
+
+				_rti_iterator_arg_destroy(_param);
+
+				*rtnrast_out = rast;
+				return true;
+			}
+
+			rtnrast = rast;
+			rast = NULL;
+		}
+
+		break;
+	/*
+		first, second and last have similar checks
+		and continue into custom
+	*/
+	case ET_FIRST:
+		i = 0;
+		/* FALLTHROUGH */
+	case ET_SECOND:
+		if (i < 0)
+		{
+			if (itrcount < 2)
+				i = 0;
+			else
+				i = 1;
+		}
+		/* FALLTHROUGH */
+	case ET_LAST:
+		if (i < 0)
+			i = itrcount - 1;
+
+		/* input raster is null, return NULL */
+		if (_param->raster[i] == NULL)
+		{
+			RASTER_DEBUGF(3,
+				      "returning NULL as %s raster is NULL and extent type is ET_%s",
+				      (i == 0 ? "first" : (i == 1 ? "second" : "last")),
+				      (i == 0 ? "FIRST" : (i == 1 ? "SECOND" : "LAST")));
+
+			_rti_iterator_arg_destroy(_param);
+
+			return true;
+		}
+		/* input raster is empty, return empty raster */
+		else if (_param->isempty[i])
+		{
+			RASTER_DEBUGF(3,
+				      "returning empty raster as %s raster is empty and extent type is ET_%s",
+				      (i == 0 ? "first" : (i == 1 ? "second" : "last")),
+				      (i == 0 ? "FIRST" : (i == 1 ? "SECOND" : "LAST")));
+
+			_rti_iterator_arg_destroy(_param);
+
+			rtnrast = rt_raster_new(0, 0);
+			if (rtnrast == NULL)
+			{
+				rterror_func(caller, "Could not create empty raster");
+				return false;
+			}
+			rt_raster_set_scale(rtnrast, 0, 0);
+
+			*rtnrast_out = rtnrast;
+			return true;
+		}
+		/* FALLTHROUGH */
+	/* copy the custom extent raster */
+	case ET_CUSTOM:
+		rtnrast = rtalloc(sizeof(struct rt_raster_t));
+		if (rtnrast == NULL)
+		{
+			rterror_func(caller, "Could not allocate memory for output raster");
+
+			_rti_iterator_arg_destroy(_param);
+
+			return false;
+		}
+
+		switch (extenttype)
+		{
+		case ET_CUSTOM:
+			memcpy(rtnrast, customextent, sizeof(struct rt_raster_t));
+			break;
+		/* first, second, last */
+		default:
+			memcpy(rtnrast, _param->raster[i], sizeof(struct rt_raster_t));
+			break;
+		}
+		rtnrast->numBands = 0;
+		rtnrast->bands = NULL;
+		break;
+	}
+
+	_width = rt_raster_get_width(rtnrast);
+	_height = rt_raster_get_height(rtnrast);
+	if (!rt_util_size_mul(_width, _height, &output_pixel_count))
+	{
+		_rti_iterator_arg_destroy(_param);
+		rt_raster_destroy(rtnrast);
+		rterror_func(caller, "Invalid output raster dimensions");
+		return false;
+	}
+
+	/* fill _param->offset */
+	for (i = 0; i < itrcount; i++)
+	{
+		if (_param->isempty[i])
+			continue;
+
+		success = rt_raster_from_two_rasters(rtnrast, _param->raster[i], ET_FIRST, &rast, offset);
+		rtdealloc(rast);
+		if (!success)
+		{
+			rterror_func(caller, "Could not compute raster offsets");
+
+			_rti_iterator_arg_destroy(_param);
+			rt_raster_destroy(rtnrast);
+
+			return false;
+		}
+
+		_param->offset[i][0] = offset[2];
+		_param->offset[i][1] = offset[3];
+		RASTER_DEBUGF(4, "rast %d offset: %f %f", i, offset[2], offset[3]);
+	}
+
+	*param_out = _param;
+	*rtnrast_out = rtnrast;
+	*output_pixel_count_out = output_pixel_count;
+	return true;
+}
+
+bool
+rt_raster_grid_init(rt_iterator itrset,
+		    uint16_t itrcount,
+		    rt_extenttype extenttype,
+		    rt_raster customextent,
+		    const char *caller,
+		    rt_raster_grid *rtngrid)
+{
+	_rti_iterator_arg _param = NULL;
+	rt_raster rtnrast = NULL;
+	size_t output_pixel_count = 0;
+	rt_raster_grid grid = NULL;
+
+	assert(itrset != NULL && itrcount > 0);
+	assert(rtngrid != NULL);
+
+	*rtngrid = NULL;
+
+	if (!_rti_prepare_grid(caller ? caller : "rt_raster_grid_init",
+			       itrset,
+			       itrcount,
+			       extenttype,
+			       customextent,
+			       0,
+			       0,
+			       NULL,
+			       &_param,
+			       &rtnrast,
+			       &output_pixel_count))
+		return false;
+
+	if (!_param)
+	{
+		if (rtnrast)
+			rt_raster_destroy(rtnrast);
+		return true;
+	}
+
+	grid = rtalloc(sizeof(struct rt_raster_grid_t));
+	if (!grid)
+	{
+		_rti_iterator_arg_destroy(_param);
+		rt_raster_destroy(rtnrast);
+		rterror("Could not allocate memory for rt_raster_grid");
+		return false;
+	}
+
+	grid->count = itrcount;
+	grid->width = rt_raster_get_width(rtnrast);
+	grid->height = rt_raster_get_height(rtnrast);
+	grid->extent = rtnrast;
+	grid->bands = rtalloc(sizeof(rt_band) * itrcount);
+	grid->band_width = rtalloc(sizeof(int) * itrcount);
+	grid->band_height = rtalloc(sizeof(int) * itrcount);
+	grid->hasnodata = rtalloc(sizeof(bool) * itrcount);
+	grid->offset_x = rtalloc(sizeof(int64_t) * itrcount);
+	grid->offset_y = rtalloc(sizeof(int64_t) * itrcount);
+	if (!grid->bands || !grid->band_width || !grid->band_height || !grid->hasnodata || !grid->offset_x ||
+	    !grid->offset_y)
+	{
+		_rti_iterator_arg_destroy(_param);
+		rt_raster_grid_destroy(grid);
+		rterror("Could not allocate memory for rt_raster_grid arrays");
+		return false;
+	}
+
+	for (uint32_t i = 0; i < itrcount; i++)
+	{
+		if (_param->isempty[i] || _param->band.rtband[i] == NULL || _param->band.isnodata[i])
+		{
+			grid->bands[i] = NULL;
+			grid->band_width[i] = 0;
+			grid->band_height[i] = 0;
+			grid->hasnodata[i] = true;
+			grid->offset_x[i] = 0;
+			grid->offset_y[i] = 0;
+		}
+		else
+		{
+			double ox = _param->offset[i][0];
+			double oy = _param->offset[i][1];
+			if (!isfinite(ox) || ox < (double)INT64_MIN || ox >= -(double)INT64_MIN || !isfinite(oy) ||
+			    oy < (double)INT64_MIN || oy >= -(double)INT64_MIN)
+			{
+				_rti_iterator_arg_destroy(_param);
+				rt_raster_grid_destroy(grid);
+				rterror("Raster offset out of range");
+				return false;
+			}
+			grid->bands[i] = _param->band.rtband[i];
+			grid->band_width[i] = _param->width[i];
+			grid->band_height[i] = _param->height[i];
+			grid->hasnodata[i] = _param->band.hasnodata[i];
+			grid->offset_x[i] = (int64_t)ox;
+			grid->offset_y[i] = (int64_t)oy;
+		}
+	}
+
+	_rti_iterator_arg_destroy(_param);
+	*rtngrid = grid;
+	return true;
+}
+
+void
+rt_raster_grid_destroy(rt_raster_grid grid)
+{
+	if (!grid)
+		return;
+	if (grid->extent)
+		rt_raster_destroy(grid->extent);
+	if (grid->bands)
+		rtdealloc(grid->bands);
+	if (grid->band_width)
+		rtdealloc(grid->band_width);
+	if (grid->band_height)
+		rtdealloc(grid->band_height);
+	if (grid->hasnodata)
+		rtdealloc(grid->hasnodata);
+	if (grid->offset_x)
+		rtdealloc(grid->offset_x);
+	if (grid->offset_y)
+		rtdealloc(grid->offset_y);
+	rtdealloc(grid);
+}
+
 /**
  * n-raster iterator.
  * The raster returned should be freed by the caller
@@ -1449,14 +1929,7 @@ rt_raster_iterator(rt_iterator itrset,
 	/* output raster's band */
 	rt_band rtnband = NULL;
 
-	/* working raster */
-	rt_raster rast = NULL;
-
 	_rti_iterator_arg _param = NULL;
-	int allnull = 0;
-	int allempty = 0;
-	bool aligned = false;
-	double offset[4] = {0.};
 	rt_pixel npixels;
 
 	int i = 0;
@@ -1479,12 +1952,7 @@ rt_raster_iterator(rt_iterator itrset,
 	bool burned_minval_for_nodata = false;
 	size_t output_pixel_count;
 	size_t dynamic_nodata_count = 0;
-	/* The expression overloads accept at most two input rasters. */
-	double single_values[2];
-	bool single_nodatas[2];
-	double *single_value_rows[2] = {&single_values[0], &single_values[1]};
-	bool *single_nodata_rows[2] = {&single_nodatas[0], &single_nodatas[1]};
-	bool single_pixel_path = itrcount <= 2 && distancex == 0 && distancey == 0 && !mask;
+	bool single_pixel_path = distancex == 0 && distancey == 0 && !mask;
 	bool mask_window;
 
 	RASTER_DEBUG(3, "Starting...");
@@ -1510,13 +1978,6 @@ rt_raster_iterator(rt_iterator itrset,
 		return false;
 	}
 
-	/* check that custom extent is provided if extenttype = ET_CUSTOM */
-	if (extenttype == ET_CUSTOM && rt_raster_is_empty(customextent))
-	{
-		rterror("Custom extent cannot be empty if extent type is ET_CUSTOM");
-		return false;
-	}
-
 	/* check that pixtype != PT_END */
 	if (pixtype == PT_END)
 	{
@@ -1524,271 +1985,27 @@ rt_raster_iterator(rt_iterator itrset,
 		return false;
 	}
 
-	/* initialize _param */
-	if ((_param = _rti_iterator_arg_init()) == NULL)
-	{
-		rterror("Could not initialize internal variables");
+	if (!_rti_prepare_grid("rt_raster_iterator",
+			       itrset,
+			       itrcount,
+			       extenttype,
+			       customextent,
+			       distancex,
+			       distancey,
+			       mask,
+			       &_param,
+			       &rtnrast,
+			       &output_pixel_count))
 		return false;
-	}
 
-	/* fill _param */
-	if (!_rti_iterator_arg_populate(_param, itrset, itrcount, distancex, distancey, mask, &allnull, &allempty))
+	if (!_param)
 	{
-		rterror("Could not populate for internal variables");
-		_rti_iterator_arg_destroy(_param);
-		return false;
-	}
-
-	/* shortcut if all null, return NULL */
-	if (allnull == itrcount)
-	{
-		RASTER_DEBUG(3, "all rasters are NULL, returning NULL");
-
-		_rti_iterator_arg_destroy(_param);
-
-		return true;
-	}
-	/* shortcut if all empty, return empty raster */
-	else if (allempty == itrcount)
-	{
-		RASTER_DEBUG(3, "all rasters are empty, returning empty raster");
-
-		_rti_iterator_arg_destroy(_param);
-
-		rtnrast = rt_raster_new(0, 0);
-		if (rtnrast == NULL)
-		{
-			rterror("Could not create empty raster");
-			return false;
-		}
-		rt_raster_set_scale(rtnrast, 0, 0);
-
 		*rtnraster = rtnrast;
 		return true;
 	}
 
-	/* check that all rasters are aligned */
-	RASTER_DEBUG(3, "checking alignment of all rasters");
-	rast = NULL;
-
-	/* find raster to use as reference */
-	/* use custom if provided */
-	if (extenttype == ET_CUSTOM)
-	{
-		RASTER_DEBUG(4, "using custom extent as reference raster");
-		rast = customextent;
-	}
-	/* use first valid one in _param->raster */
-	else
-	{
-		for (i = 0; i < itrcount; i++)
-		{
-			if (!_param->isempty[i])
-			{
-				RASTER_DEBUGF(4, "using raster at index %d as reference raster", i);
-				rast = _param->raster[i];
-				break;
-			}
-		}
-	}
-
-	/* no rasters found, SHOULD NEVER BE HERE! */
-	if (rast == NULL)
-	{
-		rterror("Could not find reference raster to use for alignment tests");
-
-		_rti_iterator_arg_destroy(_param);
-
-		return false;
-	}
-
-	do
-	{
-		aligned = true;
-
-		/* check custom first if set. also skip if rasters are the same */
-		if (extenttype == ET_CUSTOM && rast != customextent)
-		{
-			aligned = rt_raster_same_alignment(rast, customextent, NULL);
-			RASTER_DEBUGF(5, "custom extent alignment: %d", aligned);
-			if (!aligned)
-				break;
-		}
-
-		for (i = 0; i < itrcount; i++)
-		{
-			/* skip NULL rasters and if rasters are the same */
-			if (_param->isempty[i] || rast == _param->raster[i])
-				continue;
-
-			aligned = rt_raster_same_alignment(rast, _param->raster[i], NULL);
-			RASTER_DEBUGF(5, "raster at index %d alignment: %d", i, aligned);
-
-			/* abort checking since a raster isn't aligned */
-			if (!aligned)
-				break;
-		}
-	} while (0);
-
-	/* not aligned, error */
-	if (!aligned)
-	{
-		rterror(
-		    "The set of rasters provided (custom extent included, if appropriate) do not have the same alignment");
-
-		_rti_iterator_arg_destroy(_param);
-
-		return false;
-	}
-
-	/* use extenttype to build output raster (no bands though) */
-	i = -1;
-	switch (extenttype)
-	{
-	case ET_INTERSECTION:
-	case ET_UNION:
-		/* make copy of first "real" raster */
-		rtnrast = rtalloc(sizeof(struct rt_raster_t));
-		if (rtnrast == NULL)
-		{
-			rterror("Could not allocate memory for output raster");
-
-			_rti_iterator_arg_destroy(_param);
-
-			return false;
-		}
-
-		for (i = 0; i < itrcount; i++)
-		{
-			if (!_param->isempty[i])
-			{
-				memcpy(rtnrast, _param->raster[i], sizeof(struct rt_raster_t));
-				break;
-			}
-		}
-		rtnrast->numBands = 0;
-		rtnrast->bands = NULL;
-
-		/* get extent of output raster */
-		rast = NULL;
-		for (i = i + 1; i < itrcount; i++)
-		{
-			if (_param->isempty[i])
-				continue;
-
-			success = rt_raster_from_two_rasters(rtnrast, _param->raster[i], extenttype, &rast, NULL);
-			rtdealloc(rtnrast);
-
-			if (!rast || !success)
-			{
-				rterror("Could not compute %s extent of rasters",
-					extenttype == ET_UNION ? "union" : "intersection");
-
-				_rti_iterator_arg_destroy(_param);
-
-				return false;
-			}
-			else if (rt_raster_is_empty(rast))
-			{
-				rtinfo("rt_raster_iterator: Computed raster for %s extent is empty",
-				       extenttype == ET_UNION ? "union" : "intersection");
-
-				_rti_iterator_arg_destroy(_param);
-
-				*rtnraster = rast;
-				return true;
-			}
-
-			rtnrast = rast;
-			rast = NULL;
-		}
-
-		break;
-	/*
-		first, second and last have similar checks
-		and continue into custom
-	*/
-	case ET_FIRST:
-		i = 0;
-		/* FALLTHROUGH */
-	case ET_SECOND:
-		if (i < 0)
-		{
-			if (itrcount < 2)
-				i = 0;
-			else
-				i = 1;
-		}
-		/* FALLTHROUGH */
-	case ET_LAST:
-		if (i < 0)
-			i = itrcount - 1;
-
-		/* input raster is null, return NULL */
-		if (_param->raster[i] == NULL)
-		{
-			RASTER_DEBUGF(3,
-				      "returning NULL as %s raster is NULL and extent type is ET_%s",
-				      (i == 0 ? "first" : (i == 1 ? "second" : "last")),
-				      (i == 0 ? "FIRST" : (i == 1 ? "SECOND" : "LAST")));
-
-			_rti_iterator_arg_destroy(_param);
-
-			return true;
-		}
-		/* input raster is empty, return empty raster */
-		else if (_param->isempty[i])
-		{
-			RASTER_DEBUGF(3,
-				      "returning empty raster as %s raster is empty and extent type is ET_%s",
-				      (i == 0 ? "first" : (i == 1 ? "second" : "last")),
-				      (i == 0 ? "FIRST" : (i == 1 ? "SECOND" : "LAST")));
-
-			_rti_iterator_arg_destroy(_param);
-
-			rtnrast = rt_raster_new(0, 0);
-			if (rtnrast == NULL)
-			{
-				rterror("Could not create empty raster");
-				return false;
-			}
-			rt_raster_set_scale(rtnrast, 0, 0);
-
-			*rtnraster = rtnrast;
-			return true;
-		}
-		/* FALLTHROUGH */
-	/* copy the custom extent raster */
-	case ET_CUSTOM:
-		rtnrast = rtalloc(sizeof(struct rt_raster_t));
-		if (rtnrast == NULL)
-		{
-			rterror("Could not allocate memory for output raster");
-
-			_rti_iterator_arg_destroy(_param);
-
-			return false;
-		}
-
-		switch (extenttype)
-		{
-		case ET_CUSTOM:
-			memcpy(rtnrast, customextent, sizeof(struct rt_raster_t));
-			break;
-		/* first, second, last */
-		default:
-			memcpy(rtnrast, _param->raster[i], sizeof(struct rt_raster_t));
-			break;
-		}
-		rtnrast->numBands = 0;
-		rtnrast->bands = NULL;
-		break;
-	}
-
 	_width = rt_raster_get_width(rtnrast);
 	_height = rt_raster_get_height(rtnrast);
-	if (!rt_util_size_mul(_width, _height, &output_pixel_count))
-		return _rti_iterator_fail(_param, NULL, rtnrast, "Invalid output raster dimensions");
 
 	RASTER_DEBUGF(
 	    4,
@@ -1870,28 +2087,21 @@ rt_raster_iterator(rt_iterator itrset,
 		return false;
 	}
 
-	/* fill _param->offset */
-	for (i = 0; i < itrcount; i++)
+	if (single_pixel_path)
 	{
-		if (_param->isempty[i])
-			continue;
-
-		success = rt_raster_from_two_rasters(rtnrast, _param->raster[i], ET_FIRST, &rast, offset);
-		rtdealloc(rast);
-		if (!success)
+		_param->single_values = rtalloc(sizeof(double) * itrcount);
+		_param->single_nodatas = rtalloc(sizeof(bool) * itrcount);
+		_param->single_value_rows = rtalloc(sizeof(double *) * itrcount);
+		_param->single_nodata_rows = rtalloc(sizeof(bool *) * itrcount);
+		if (!_param->single_values || !_param->single_nodatas || !_param->single_value_rows ||
+		    !_param->single_nodata_rows)
+			return _rti_iterator_fail(
+			    _param, rtnband, rtnrast, "Could not allocate single-pixel row buffers");
+		for (uint32_t k = 0; k < itrcount; k++)
 		{
-			rterror("Could not compute raster offsets");
-
-			_rti_iterator_arg_destroy(_param);
-			rt_band_destroy(rtnband);
-			rt_raster_destroy(rtnrast);
-
-			return false;
+			_param->single_value_rows[k] = &_param->single_values[k];
+			_param->single_nodata_rows[k] = &_param->single_nodatas[k];
 		}
-
-		_param->offset[i][0] = offset[2];
-		_param->offset[i][1] = offset[3];
-		RASTER_DEBUGF(4, "rast %d offset: %f %f", i, offset[2], offset[3]);
 	}
 
 	/* loop over each pixel (POI) of output raster */
@@ -2023,10 +2233,10 @@ rt_raster_iterator(rt_iterator itrset,
 				/* A 1x1 callback window needs no pixel record or conversion. */
 				if (single_pixel_path)
 				{
-					single_values[i] = pixel_nodata ? 0 : value;
-					single_nodatas[i] = pixel_nodata;
-					_param->arg->values[i] = &single_value_rows[i];
-					_param->arg->nodata[i] = &single_nodata_rows[i];
+					_param->single_values[i] = pixel_nodata ? 0 : value;
+					_param->single_nodatas[i] = pixel_nodata;
+					_param->arg->values[i] = &_param->single_value_rows[i];
+					_param->arg->nodata[i] = &_param->single_nodata_rows[i];
 					continue;
 				}
 
@@ -2263,7 +2473,6 @@ _rti_colormap_arg_destroy(_rti_colormap_arg arg)
 		rtdealloc(arg->pos);
 
 	rtdealloc(arg);
-	arg = NULL;
 }
 
 /**
@@ -2756,15 +2965,47 @@ _rt_convolve_1d(const double *in_val,
 	return true;
 }
 
-static bool
-_rt_band_read_samples(rt_band src,
-		      double **vals_out,
-		      uint8_t **valid_out,
-		      bool *any_missing_out,
-		      bool *all_nodata_out,
-		      bool *all_finite_out,
-		      double *bmin_out,
-		      double *bmax_out)
+static inline void
+_rt_band_accum_sample(double v,
+		      bool missing,
+		      double *val_out,
+		      uint8_t *valid_out,
+		      bool *any_missing,
+		      bool *any_valid,
+		      bool *all_finite,
+		      double *bmin,
+		      double *bmax)
+{
+	if (missing)
+	{
+		*val_out = 0.0;
+		*valid_out = 0;
+		*any_missing = true;
+		return;
+	}
+	*val_out = v;
+	*valid_out = 1;
+	*any_valid = true;
+	if (!isfinite(v))
+		*all_finite = false;
+	else
+	{
+		if (v < *bmin)
+			*bmin = v;
+		if (v > *bmax)
+			*bmax = v;
+	}
+}
+
+bool
+rt_band_read_samples(rt_band src,
+		     double **vals_out,
+		     uint8_t **valid_out,
+		     bool *any_missing_out,
+		     bool *all_nodata_out,
+		     bool *all_finite_out,
+		     double *bmin_out,
+		     double *bmax_out)
 {
 	uint16_t width = rt_band_get_width(src);
 	uint16_t height = rt_band_get_height(src);
@@ -2799,35 +3040,74 @@ _rt_band_read_samples(rt_band src,
 		return false;
 	}
 
-	for (uint16_t y = 0; y < height; y++)
+	if (!rt_band_is_offline(src) && rt_band_get_data(src) != NULL &&
+	    (rt_band_get_pixtype(src) == PT_8BUI || rt_band_get_pixtype(src) == PT_16BSI ||
+	     rt_band_get_pixtype(src) == PT_16BUI || rt_band_get_pixtype(src) == PT_32BSI ||
+	     rt_band_get_pixtype(src) == PT_32BF || rt_band_get_pixtype(src) == PT_64BF))
 	{
-		LW_ON_INTERRUPT(rtdealloc(vals); rtdealloc(valid); return false);
-		for (uint16_t x = 0; x < width; x++)
+		rt_pixtype pt = rt_band_get_pixtype(src);
+		const uint8_t *data = rt_band_get_data(src);
+		bool hasnodata = rt_band_get_hasnodata_flag(src) != 0;
+		double nd = 0.0;
+
+		if (hasnodata)
+			rt_band_get_nodata(src, &nd);
+
+		for (size_t idx = 0; idx < ncells; idx++)
 		{
 			double v = 0.0;
-			bool missing = false;
-			size_t idx = (size_t)y * width + x;
+			bool missing;
 
-			if (!rt_band_get_pixel(src, x, y, &v, &missing))
+			if ((idx & 65535U) == 0)
+				LW_ON_INTERRUPT(rtdealloc(vals); rtdealloc(valid); return false);
+
+			switch (pt)
 			{
-				rtdealloc(vals);
-				rtdealloc(valid);
-				return false;
+			case PT_8BUI:
+				v = data[idx];
+				break;
+			case PT_16BSI:
+				v = ((const int16_t *)data)[idx];
+				break;
+			case PT_16BUI:
+				v = ((const uint16_t *)data)[idx];
+				break;
+			case PT_32BSI:
+				v = ((const int32_t *)data)[idx];
+				break;
+			case PT_32BF:
+				v = ((const float *)data)[idx];
+				break;
+			case PT_64BF:
+				v = ((const double *)data)[idx];
+				break;
+			default:
+				break;
 			}
-			vals[idx] = missing ? 0.0 : v;
-			valid[idx] = missing ? 0 : 1;
-			if (missing)
+			missing = hasnodata && (isnan(nd) ? isnan(v) : (v == nd));
+			_rt_band_accum_sample(
+			    v, missing, &vals[idx], &valid[idx], &any_missing, &any_valid, &all_finite, &bmin, &bmax);
+		}
+	}
+	else
+	{
+		for (uint16_t y = 0; y < height; y++)
+		{
+			LW_ON_INTERRUPT(rtdealloc(vals); rtdealloc(valid); return false);
+			for (uint16_t x = 0; x < width; x++)
 			{
-				any_missing = true;
-				continue;
-			}
-			any_valid = true;
-			if (!isfinite(v))
-				all_finite = false;
-			else
-			{
-				bmin = v < bmin ? v : bmin;
-				bmax = v > bmax ? v : bmax;
+				double v = 0.0;
+				bool missing = false;
+				size_t idx = (size_t)y * width + x;
+
+				if (!rt_band_get_pixel(src, x, y, &v, &missing))
+				{
+					rtdealloc(vals);
+					rtdealloc(valid);
+					return false;
+				}
+				_rt_band_accum_sample(
+				    v, missing, &vals[idx], &valid[idx], &any_missing, &any_valid, &all_finite, &bmin, &bmax);
 			}
 		}
 	}
@@ -2951,127 +3231,185 @@ _rt_convolve_2d_centered(const double *vals,
 	return true;
 }
 
-static bool
-_rt_band_write_masked(rt_band dst,
-		      const double *vals,
-		      const uint8_t *valid,
-		      bool any_missing,
-		      bool all_nodata,
-		      bool *nodata_exhausted)
+bool
+rt_band_write_masked(rt_band dst,
+		     const double *vals,
+		     const uint8_t *valid,
+		     bool any_missing,
+		     bool all_nodata,
+		     bool *nodata_exhausted)
 {
 	uint16_t width = rt_band_get_width(dst);
 	uint16_t height = rt_band_get_height(dst);
-	double marker = rt_pixtype_get_min_value(rt_band_get_pixtype(dst));
+	size_t ncells = (size_t)width * height;
+	rt_pixtype dst_pt = rt_band_get_pixtype(dst);
+	int dst_hasnodata = rt_band_get_hasnodata_flag(dst);
+	void *dst_data = !rt_band_is_offline(dst) ? rt_band_get_data(dst) : NULL;
+	double marker = 0.0;
+
+	if (dst_hasnodata)
+		rt_band_get_nodata(dst, &marker);
+	else
+		marker = rt_pixtype_get_min_value(dst_pt);
 
 	if (nodata_exhausted)
 		*nodata_exhausted = false;
 	if (all_nodata)
 	{
-		if (!rt_band_set_nodata(dst, marker, NULL))
+		if (!dst_hasnodata && !rt_band_set_nodata(dst, marker, NULL))
 			return false;
 		rt_band_init_value(dst, marker);
 		rt_band_set_isnodata_flag(dst, 1);
 		return true;
 	}
 
-	for (uint16_t y = 0; y < height; y++)
+	if (!any_missing && dst_data && (dst_pt == PT_32BF || dst_pt == PT_64BF))
 	{
-		LW_ON_INTERRUPT(return false);
-		for (uint16_t x = 0; x < width; x++)
+		if (dst_pt == PT_64BF)
+			memcpy(dst_data, vals, ncells * sizeof(double));
+		else
 		{
-			size_t idx = (size_t)y * width + x;
+			float *fp = (float *)dst_data;
+			for (size_t i = 0; i < ncells; i++)
+				fp[i] = (float)vals[i];
+		}
+		rt_band_set_isnodata_flag(dst, 0);
+		return true;
+	}
 
-			if (valid[idx] && !rt_band_set_pixel(dst, x, y, vals[idx], NULL))
-				return false;
+	if (dst_data && (dst_pt == PT_32BF || dst_pt == PT_64BF))
+	{
+		if (dst_pt == PT_32BF)
+		{
+			float *fp = (float *)dst_data;
+			for (size_t i = 0; i < ncells; i++)
+				if (valid[i])
+					fp[i] = (float)vals[i];
+		}
+		else
+		{
+			double *dp = (double *)dst_data;
+			for (size_t i = 0; i < ncells; i++)
+				if (valid[i])
+					dp[i] = vals[i];
+		}
+		rt_band_set_isnodata_flag(dst, 0);
+	}
+	else
+	{
+		for (uint16_t y = 0; y < height; y++)
+		{
+			LW_ON_INTERRUPT(return false);
+			for (uint16_t x = 0; x < width; x++)
+			{
+				size_t idx = (size_t)y * width + x;
+
+				if (valid[idx] && !rt_band_set_pixel(dst, x, y, vals[idx], NULL))
+					return false;
+			}
 		}
 	}
 	if (!any_missing)
 		return true;
 
-	if (!rt_band_find_masked_nodata(dst, valid, &marker))
+	if (!dst_hasnodata)
 	{
-		if (nodata_exhausted)
-			*nodata_exhausted = true;
-		return false;
-	}
-	if (!rt_band_set_nodata(dst, marker, NULL))
-		return false;
-	for (uint16_t y = 0; y < height; y++)
-	{
-		LW_ON_INTERRUPT(return false);
-		for (uint16_t x = 0; x < width; x++)
+		if (!rt_band_find_masked_nodata(dst, valid, &marker))
 		{
-			size_t idx = (size_t)y * width + x;
+			if (nodata_exhausted)
+				*nodata_exhausted = true;
+			return false;
+		}
+		if (!rt_band_set_nodata(dst, marker, NULL))
+			return false;
+	}
+	if (dst_data && (dst_pt == PT_32BF || dst_pt == PT_64BF))
+	{
+		if (dst_pt == PT_32BF)
+		{
+			float *fp = (float *)dst_data;
+			float mf = (float)marker;
+			for (size_t i = 0; i < ncells; i++)
+				if (!valid[i])
+					fp[i] = mf;
+		}
+		else
+		{
+			double *dp = (double *)dst_data;
+			for (size_t i = 0; i < ncells; i++)
+				if (!valid[i])
+					dp[i] = marker;
+		}
+	}
+	else
+	{
+		for (uint16_t y = 0; y < height; y++)
+		{
+			LW_ON_INTERRUPT(return false);
+			for (uint16_t x = 0; x < width; x++)
+			{
+				size_t idx = (size_t)y * width + x;
 
-			if (!valid[idx] && !rt_band_set_pixel(dst, x, y, marker, NULL))
-				return false;
+				if (!valid[idx] && !rt_band_set_pixel(dst, x, y, marker, NULL))
+					return false;
+			}
 		}
 	}
 	return true;
 }
 
-bool
-rt_band_convolve(rt_band src,
-		 rt_band dst,
-		 const double *kx,
-		 const double *ky,
-		 const bool *knull,
-		 uint16_t kwidth,
-		 uint16_t kheight,
-		 bool separable,
-		 bool normalize)
+struct rt_convolve_bufs {
+	double *vals;
+	double *weights;
+	double *tmp_val;
+	double *tmp_w;
+	uint8_t *valid;
+};
+
+static void
+rt_convolve_bufs_free(struct rt_convolve_bufs *b)
 {
-	uint16_t width, height;
-	size_t dbytes;
-	double *vals = NULL, *weights = NULL, *tmp_val = NULL, *tmp_w = NULL;
-	uint8_t *valid = NULL;
+	if (b->valid)
+		rtdealloc(b->valid);
+	if (b->tmp_w)
+		rtdealloc(b->tmp_w);
+	if (b->tmp_val)
+		rtdealloc(b->tmp_val);
+	if (b->weights)
+		rtdealloc(b->weights);
+	if (b->vals)
+		rtdealloc(b->vals);
+}
+
+static bool
+_rt_band_convolve_work(struct rt_convolve_bufs *b,
+		       rt_band src,
+		       rt_band dst,
+		       const double *kx,
+		       const double *ky,
+		       const bool *knull,
+		       uint16_t kwidth,
+		       uint16_t kheight,
+		       uint16_t width,
+		       uint16_t height,
+		       bool separable,
+		       bool normalize)
+{
+	size_t dbytes = (size_t)width * height * sizeof(double);
+	int dst_hasnodata = rt_band_get_hasnodata_flag(dst);
+	double dst_nodata = dst_hasnodata ? 0.0 : rt_band_get_min_value(dst);
 	double bmin = INFINITY, bmax = -INFINITY;
-	int dst_hasnodata;
-	double dst_nodata;
-	bool any_missing = false, all_nodata = false, all_finite = true, clamp_minmax = false, all_missing = true,
-	     ok = false;
-	bool run_x, run_y;
+	bool any_missing = false, all_nodata = false, all_finite = true;
+	bool clamp_minmax = false, all_missing = true;
+	bool run_x = separable && (kwidth > 1 || kx[0] != 1.0);
+	bool run_y = separable && (kheight > 1 || ky[0] != 1.0);
+	double *vals, *weights, *tmp_val = NULL, *tmp_w = NULL;
 
-	if (!src || !dst || !kx || (separable && !ky) || rt_band_get_width(src) != rt_band_get_width(dst) ||
-	    rt_band_get_height(src) != rt_band_get_height(dst) || kwidth == 0 || (kwidth & 1U) == 0 || kheight == 0 ||
-	    (kheight & 1U) == 0)
-	{
-		rterror("Invalid band or kernel dimensions");
+	if (!rt_band_read_samples(src, &b->vals, &b->valid, &any_missing, &all_nodata, &all_finite, &bmin, &bmax))
 		return false;
-	}
 
-	width = rt_band_get_width(src);
-	height = rt_band_get_height(src);
-	if (width == 0 || height == 0)
-		return true;
-
-	run_x = separable && (kwidth > 1 || kx[0] != 1.0);
-	run_y = separable && (kheight > 1 || ky[0] != 1.0);
-
-	dst_hasnodata = rt_band_get_hasnodata_flag(dst);
-	dst_nodata = dst_hasnodata ? 0.0 : rt_band_get_min_value(dst);
 	if (dst_hasnodata)
 		rt_band_get_nodata(dst, &dst_nodata);
-
-	if (!_rt_band_read_samples(src, &vals, &valid, &any_missing, &all_nodata, &all_finite, &bmin, &bmax))
-		return false;
-	dbytes = (size_t)width * height * sizeof(double);
-	if (valid)
-	{
-		if (normalize)
-		{
-			weights = rtalloc(dbytes);
-			if (!weights)
-			{
-				rterror("Out of memory reading band samples");
-				goto cleanup;
-			}
-			for (size_t i = 0, n = (size_t)width * height; i < n; i++)
-				weights[i] = valid[i] ? 1.0 : 0.0;
-		}
-		rtdealloc(valid);
-		valid = NULL;
-	}
 
 	if (all_nodata)
 	{
@@ -3080,36 +3418,51 @@ rt_band_convolve(rt_band src,
 			if (!dst_hasnodata)
 			{
 				rterror_func("RASTER_nMapAlgebra", "Callback returned NULL but output raster has no NODATA value");
-				goto cleanup;
+				return false;
 			}
 			rt_band_init_value(dst, dst_nodata);
 			rt_band_set_isnodata_flag(dst, 1);
+			return true;
 		}
-		else
+		for (uint16_t y = 0; y < height; y++)
 		{
-			for (uint16_t y = 0; y < height; y++)
-			{
-				LW_ON_INTERRUPT(goto cleanup);
-				for (uint16_t x = 0; x < width; x++)
-					if (!rt_band_set_pixel(dst, x, y, 0.0, NULL))
-						goto cleanup;
-			}
+			LW_ON_INTERRUPT(return false);
+			for (uint16_t x = 0; x < width; x++)
+				if (!rt_band_set_pixel(dst, x, y, 0.0, NULL))
+					return false;
 		}
-		ok = true;
-		goto cleanup;
+		return true;
 	}
+
+	if (normalize)
+	{
+		b->weights = rtalloc(dbytes);
+		if (!b->weights)
+		{
+			rterror_func("rt_band_convolve", "Out of memory reading band samples");
+			return false;
+		}
+		for (size_t i = 0, n = (size_t)width * height; i < n; i++)
+			b->weights[i] = b->valid[i] ? 1.0 : 0.0;
+	}
+	rtdealloc(b->valid);
+	b->valid = NULL;
 
 	if (!separable || run_x || run_y)
 	{
-		tmp_val = rtalloc(dbytes);
+		b->tmp_val = rtalloc(dbytes);
 		if (normalize)
-			tmp_w = rtalloc(dbytes);
-		if (!tmp_val || (normalize && !tmp_w))
+			b->tmp_w = rtalloc(dbytes);
+		if (!b->tmp_val || (normalize && !b->tmp_w))
 		{
-			rterror("Out of memory allocating convolution buffer");
-			goto cleanup;
+			rterror_func("rt_band_convolve", "Out of memory allocating convolution buffer");
+			return false;
 		}
+		tmp_val = b->tmp_val;
+		tmp_w = b->tmp_w;
 	}
+	vals = b->vals;
+	weights = b->weights;
 
 	if (separable)
 	{
@@ -3118,7 +3471,7 @@ rt_band_convolve(rt_band src,
 		if (run_x)
 		{
 			if (!_rt_convolve_1d(vals, weights, tmp_val, tmp_w, width, height, kx, kwidth, true))
-				goto cleanup;
+				return false;
 			sw = vals;
 			vals = tmp_val;
 			tmp_val = sw;
@@ -3129,7 +3482,7 @@ rt_band_convolve(rt_band src,
 		if (run_y)
 		{
 			if (!_rt_convolve_1d(vals, weights, tmp_val, tmp_w, width, height, ky, kheight, false))
-				goto cleanup;
+				return false;
 			sw = vals;
 			vals = tmp_val;
 			tmp_val = sw;
@@ -3149,7 +3502,7 @@ rt_band_convolve(rt_band src,
 			int32_t sy0 = (int32_t)y > ry ? (int32_t)y - ry : 0;
 			int32_t sy1 = (int32_t)y + ry < height ? (int32_t)y + ry : (int32_t)height - 1;
 
-			LW_ON_INTERRUPT(goto cleanup);
+			LW_ON_INTERRUPT(return false);
 			for (uint16_t x = 0; x < width; x++)
 			{
 				int32_t sx0 = (int32_t)x > rx ? (int32_t)x - rx : 0;
@@ -3157,7 +3510,7 @@ rt_band_convolve(rt_band src,
 				double vsum = 0.0, wsum = 0.0;
 
 				if ((x & 1023U) == 0)
-					LW_ON_INTERRUPT(goto cleanup);
+					LW_ON_INTERRUPT(return false);
 				for (int32_t sy = sy0; sy <= sy1; sy++)
 				{
 					size_t krow = (size_t)(sy - (int32_t)y + ry) * kwidth;
@@ -3186,6 +3539,10 @@ rt_band_convolve(rt_band src,
 		weights = tmp_w;
 		tmp_w = sw;
 	}
+	b->vals = vals;
+	b->tmp_val = tmp_val;
+	b->weights = weights;
+	b->tmp_w = tmp_w;
 
 	if (normalize && all_finite)
 	{
@@ -3202,7 +3559,7 @@ rt_band_convolve(rt_band src,
 		rt_band_init_value(dst, dst_nodata);
 	for (uint16_t y = 0; y < height; y++)
 	{
-		LW_ON_INTERRUPT(goto cleanup);
+		LW_ON_INTERRUPT(return false);
 		for (uint16_t x = 0; x < width; x++)
 		{
 			size_t idx = (size_t)y * width + x;
@@ -3211,7 +3568,7 @@ rt_band_convolve(rt_band src,
 			if (!normalize)
 			{
 				if (!rt_band_set_pixel(dst, x, y, _rt_convolve_zero(vals[idx]), NULL))
-					goto cleanup;
+					return false;
 				continue;
 			}
 			if (!(weights[idx] > 0.0))
@@ -3219,7 +3576,7 @@ rt_band_convolve(rt_band src,
 				if (!dst_hasnodata)
 				{
 					rterror_func("RASTER_nMapAlgebra", "Callback returned NULL but output raster has no NODATA value");
-					goto cleanup;
+					return false;
 				}
 				continue;
 			}
@@ -3229,25 +3586,46 @@ rt_band_convolve(rt_band src,
 			if (clamp_minmax && !isnan(out))
 				out = out < bmin ? bmin : (out > bmax ? bmax : out);
 			if (!rt_band_set_pixel(dst, x, y, _rt_convolve_zero(out), NULL))
-				goto cleanup;
+				return false;
 			all_missing = false;
 		}
 	}
 	if (normalize && all_missing && dst_hasnodata)
 		rt_band_set_isnodata_flag(dst, 1);
-	ok = true;
+	return true;
+}
 
-cleanup:
-	if (valid)
-		rtdealloc(valid);
-	if (tmp_w)
-		rtdealloc(tmp_w);
-	if (tmp_val)
-		rtdealloc(tmp_val);
-	if (weights)
-		rtdealloc(weights);
-	if (vals)
-		rtdealloc(vals);
+bool
+rt_band_convolve(rt_band src,
+		 rt_band dst,
+		 const double *kx,
+		 const double *ky,
+		 const bool *knull,
+		 uint16_t kwidth,
+		 uint16_t kheight,
+		 bool separable,
+		 bool normalize)
+{
+	struct rt_convolve_bufs bufs = {0};
+	uint16_t width, height;
+	bool ok;
+
+	if (!src || !dst || !kx || (separable && !ky) || rt_band_get_width(src) != rt_band_get_width(dst) ||
+	    rt_band_get_height(src) != rt_band_get_height(dst) || kwidth == 0 || (kwidth & 1U) == 0 || kheight == 0 ||
+	    (kheight & 1U) == 0)
+	{
+		rterror("Invalid band or kernel dimensions");
+		return false;
+	}
+
+	width = rt_band_get_width(src);
+	height = rt_band_get_height(src);
+	if (width == 0 || height == 0)
+		return true;
+
+	ok = _rt_band_convolve_work(
+	    &bufs, src, dst, kx, ky, knull, kwidth, kheight, width, height, separable, normalize);
+	rt_convolve_bufs_free(&bufs);
 	return ok;
 }
 
@@ -3283,18 +3661,18 @@ rt_band_convolve_centered(rt_band src,
 	height = rt_band_get_height(src);
 	if (width == 0 || height == 0)
 		return true;
-	if (!_rt_band_read_samples(src, &vals, &valid, &any_missing, &all_nodata, NULL, NULL, NULL))
+	if (!rt_band_read_samples(src, &vals, &valid, &any_missing, &all_nodata, NULL, NULL, NULL))
 		return false;
 
 	if (all_nodata)
-		return _rt_band_write_masked(dst, NULL, NULL, any_missing, true, nodata_exhausted);
+		return rt_band_write_masked(dst, NULL, NULL, any_missing, true, nodata_exhausted);
 
 	out_vals = rtalloc((size_t)width * height * sizeof(double));
 	if (!out_vals)
 		rterror("Out of memory allocating output buffer");
 	else if (_rt_convolve_2d_centered(
 		     vals, valid, width, height, kernel, kwidth, kheight, scale, add_center, false, out_vals, overflowed))
-		ok = _rt_band_write_masked(dst, out_vals, valid, any_missing, false, nodata_exhausted);
+		ok = rt_band_write_masked(dst, out_vals, valid, any_missing, false, nodata_exhausted);
 
 	if (out_vals)
 		rtdealloc(out_vals);
@@ -3388,46 +3766,66 @@ _rt_canny_hysteresis(uint8_t *cls, uint16_t width, uint16_t height)
 	return true;
 }
 
-bool
-rt_band_edge_detect(rt_band src,
-		    rt_band dst,
-		    bool canny,
-		    double low_threshold,
-		    double high_threshold,
-		    bool *overflowed,
-		    bool *nodata_1bb)
+struct rt_edge_detect_bufs {
+	double *vals;
+	double *smoothed;
+	double *gx;
+	double *gy;
+	double *mag;
+	uint8_t *valid;
+	uint8_t *dir;
+	uint8_t *cls;
+};
+
+static void
+rt_edge_detect_bufs_free(struct rt_edge_detect_bufs *b)
+{
+	if (b->cls)
+		rtdealloc(b->cls);
+	if (b->dir)
+		rtdealloc(b->dir);
+	if (b->mag)
+		rtdealloc(b->mag);
+	if (b->smoothed)
+		rtdealloc(b->smoothed);
+	if (b->gy)
+		rtdealloc(b->gy);
+	if (b->gx)
+		rtdealloc(b->gx);
+	if (b->vals)
+		rtdealloc(b->vals);
+	if (b->valid)
+		rtdealloc(b->valid);
+}
+
+static bool
+_rt_band_edge_detect_work(struct rt_edge_detect_bufs *b,
+			  rt_band src,
+			  rt_band dst,
+			  uint16_t width,
+			  uint16_t height,
+			  bool canny,
+			  double low_threshold,
+			  double high_threshold,
+			  bool *overflowed,
+			  bool *nodata_1bb)
 {
 	static const double gauss_diff[9] = {1, 2, 1, 2, 0, 2, 1, 2, 1};
 	static const double sobel_x[9] = {-1, 0, 1, -2, 0, 2, -1, 0, 1};
 	static const double sobel_y[9] = {-1, -2, -1, 0, 0, 0, 1, 2, 1};
 	static const int8_t dir_dx[4] = {1, 1, 0, -1};
 	static const int8_t dir_dy[4] = {0, 1, 1, 1};
-	uint16_t width, height;
-	size_t ncells;
-	double *vals = NULL, *smoothed = NULL, *gx = NULL, *gy = NULL, *mag = NULL;
+	size_t ncells = (size_t)width * height;
+	double *vals, *gx, *gy, *smoothed = NULL, *mag = NULL;
+	uint8_t *valid, *dir = NULL, *cls = NULL;
 	const double *grad_src;
-	uint8_t *valid = NULL, *dir = NULL, *cls = NULL;
-	bool any_missing = false, all_nodata = false, ok = false;
 	double mag_limit = INFINITY;
+	bool any_missing = false, all_nodata = false;
 
-	if (overflowed)
-		*overflowed = false;
-	if (nodata_1bb)
-		*nodata_1bb = false;
-	if (!src || !dst || rt_band_get_width(src) != rt_band_get_width(dst) ||
-	    rt_band_get_height(src) != rt_band_get_height(dst))
-	{
-		rterror("Invalid band dimensions");
+	if (!rt_band_read_samples(src, &b->vals, &b->valid, &any_missing, &all_nodata, NULL, NULL, NULL))
 		return false;
-	}
-
-	width = rt_band_get_width(src);
-	height = rt_band_get_height(src);
-	ncells = (size_t)width * height;
-	if (ncells == 0)
-		return true;
-	if (!_rt_band_read_samples(src, &vals, &valid, &any_missing, &all_nodata, NULL, NULL, NULL))
-		return false;
+	vals = b->vals;
+	valid = b->valid;
 
 	if (any_missing)
 	{
@@ -3438,11 +3836,11 @@ rt_band_edge_detect(rt_band src,
 		{
 			if (nodata_1bb)
 				*nodata_1bb = true;
-			goto cleanup;
+			return false;
 		}
 		nodata = _rt_edge_nodata_for_pixtype(pixtype);
 		if (!rt_band_set_nodata(dst, nodata, NULL))
-			goto cleanup;
+			return false;
 		rt_band_init_value(dst, nodata);
 		if (!canny && nodata > 0.0)
 			mag_limit = nodata - 1.0;
@@ -3451,38 +3849,44 @@ rt_band_edge_detect(rt_band src,
 	if (all_nodata)
 	{
 		rt_band_set_isnodata_flag(dst, 1);
-		ok = true;
-		goto cleanup;
+		return true;
 	}
 
-	gx = rtalloc(ncells * sizeof(*gx));
-	gy = rtalloc(ncells * sizeof(*gy));
+	b->gx = rtalloc(ncells * sizeof(*b->gx));
+	b->gy = rtalloc(ncells * sizeof(*b->gy));
 	if (canny)
 	{
-		smoothed = rtalloc(ncells * sizeof(*smoothed));
-		mag = rtalloc(ncells * sizeof(*mag));
-		dir = rtalloc(ncells * sizeof(*dir));
-		cls = rtalloc(ncells * sizeof(*cls));
+		b->smoothed = rtalloc(ncells * sizeof(*b->smoothed));
+		b->mag = rtalloc(ncells * sizeof(*b->mag));
+		b->dir = rtalloc(ncells * sizeof(*b->dir));
+		b->cls = rtalloc(ncells * sizeof(*b->cls));
 	}
-	if (!gx || !gy || (canny && (!smoothed || !mag || !dir || !cls)))
+	if (!b->gx || !b->gy || (canny && (!b->smoothed || !b->mag || !b->dir || !b->cls)))
 	{
-		rterror("Out of memory allocating edge detection buffers");
-		goto cleanup;
+		rterror_func("rt_band_edge_detect", "Out of memory allocating edge detection buffers");
+		return false;
 	}
+	gx = b->gx;
+	gy = b->gy;
+	smoothed = b->smoothed;
+	mag = b->mag;
+	dir = b->dir;
+	cls = b->cls;
+
 	if (canny &&
 	    !_rt_convolve_2d_centered(vals, valid, width, height, gauss_diff, 3, 3, 1.0 / 16.0, true, true, smoothed, NULL))
-		goto cleanup;
+		return false;
 
 	grad_src = canny ? smoothed : vals;
 	if (!_rt_convolve_2d_centered(grad_src, valid, width, height, sobel_x, 3, 3, 1.0, false, true, gx, overflowed) ||
 	    !_rt_convolve_2d_centered(grad_src, valid, width, height, sobel_y, 3, 3, 1.0, false, true, gy, overflowed))
-		goto cleanup;
+		return false;
 
 	if (!canny)
 	{
 		for (uint16_t y = 0; y < height; y++)
 		{
-			LW_ON_INTERRUPT(goto cleanup);
+			LW_ON_INTERRUPT(return false);
 			for (uint16_t x = 0; x < width; x++)
 			{
 				size_t idx = (size_t)y * width + x;
@@ -3495,16 +3899,15 @@ rt_band_edge_detect(rt_band src,
 				{
 					if (overflowed)
 						*overflowed = true;
-					goto cleanup;
+					return false;
 				}
 				if (gmag > mag_limit)
 					gmag = mag_limit;
 				if (!rt_band_set_pixel(dst, x, y, gmag, NULL))
-					goto cleanup;
+					return false;
 			}
 		}
-		ok = true;
-		goto cleanup;
+		return true;
 	}
 
 	memset(cls, 0, ncells * sizeof(*cls));
@@ -3517,7 +3920,7 @@ rt_band_edge_detect(rt_band src,
 		{
 			if (overflowed)
 				*overflowed = true;
-			goto cleanup;
+			return false;
 		}
 		mag[i] = m;
 		angle = atan2(gy[i], gx[i]) * (180.0 / M_PI);
@@ -3535,7 +3938,7 @@ rt_band_edge_detect(rt_band src,
 
 	for (uint16_t y = 0; y < height; y++)
 	{
-		LW_ON_INTERRUPT(goto cleanup);
+		LW_ON_INTERRUPT(return false);
 		for (uint16_t x = 0; x < width; x++)
 		{
 			size_t idx = (size_t)y * width + x;
@@ -3563,37 +3966,53 @@ rt_band_edge_detect(rt_band src,
 	}
 
 	if (!_rt_canny_hysteresis(cls, width, height))
-		goto cleanup;
+		return false;
 
 	for (uint16_t y = 0; y < height; y++)
 	{
-		LW_ON_INTERRUPT(goto cleanup);
+		LW_ON_INTERRUPT(return false);
 		for (uint16_t x = 0; x < width; x++)
 		{
 			size_t idx = (size_t)y * width + x;
 
 			if (valid[idx] && !rt_band_set_pixel(dst, x, y, cls[idx] == 3 ? 1.0 : 0.0, NULL))
-				goto cleanup;
+				return false;
 		}
 	}
-	ok = true;
+	return true;
+}
 
-cleanup:
-	if (cls)
-		rtdealloc(cls);
-	if (dir)
-		rtdealloc(dir);
-	if (mag)
-		rtdealloc(mag);
-	if (smoothed)
-		rtdealloc(smoothed);
-	if (gy)
-		rtdealloc(gy);
-	if (gx)
-		rtdealloc(gx);
-	if (vals)
-		rtdealloc(vals);
-	if (valid)
-		rtdealloc(valid);
+bool
+rt_band_edge_detect(rt_band src,
+		    rt_band dst,
+		    bool canny,
+		    double low_threshold,
+		    double high_threshold,
+		    bool *overflowed,
+		    bool *nodata_1bb)
+{
+	struct rt_edge_detect_bufs bufs = {0};
+	uint16_t width, height;
+	bool ok;
+
+	if (overflowed)
+		*overflowed = false;
+	if (nodata_1bb)
+		*nodata_1bb = false;
+	if (!src || !dst || rt_band_get_width(src) != rt_band_get_width(dst) ||
+	    rt_band_get_height(src) != rt_band_get_height(dst))
+	{
+		rterror("Invalid band dimensions");
+		return false;
+	}
+
+	width = rt_band_get_width(src);
+	height = rt_band_get_height(src);
+	if (width == 0 || height == 0)
+		return true;
+
+	ok = _rt_band_edge_detect_work(
+	    &bufs, src, dst, width, height, canny, low_threshold, high_threshold, overflowed, nodata_1bb);
+	rt_edge_detect_bufs_free(&bufs);
 	return ok;
 }

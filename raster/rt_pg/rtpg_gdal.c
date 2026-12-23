@@ -667,7 +667,7 @@ RASTER_asGDALRaster(PG_FUNCTION_ARGS)
 					break;
 				}
 
-				if (strlen(option))
+				if (option && strlen(option))
 				{
 					options[j] = (char *)palloc(sizeof(char) * (strlen(option) + 1));
 					strcpy(options[j], option);
@@ -758,6 +758,284 @@ RASTER_asGDALRaster(PG_FUNCTION_ARGS)
 
 	POSTGIS_RT_DEBUG(3, "RASTER_asGDALRaster: Returning pointer to GDAL raster");
 	PG_RETURN_POINTER(result);
+}
+
+/* The GeoTIFF NoData tag is shared by every band in a page. */
+static void
+rtpg_check_tiff_page_nodata(rt_raster rast)
+{
+	double first = 0;
+	bool has_first = false;
+
+	for (uint16_t i = 0; i < rt_raster_get_num_bands(rast); i++)
+	{
+		rt_band band = rt_raster_get_band(rast, i);
+		double nodata = 0;
+		bool has_nodata = rt_band_get_hasnodata_flag(band);
+		if (has_nodata && !rt_band_get_nodata(band, &nodata))
+			elog(ERROR, "Could not read NoData for GeoTIFF band %u", (unsigned)i + 1);
+		if (i == 0)
+		{
+			first = nodata;
+			has_first = has_nodata;
+		}
+		else if (has_nodata != has_first ||
+			 (has_nodata && !(nodata == first || (isnan(nodata) && isnan(first)))))
+			elog(ERROR,
+			     "ST_AsTIFFPages requires the same NoData value or no NoData for all bands in each page");
+	}
+}
+
+typedef struct rtpg_tiff_pages {
+	MemoryContextCallback cb;
+	GDALDriverH driver;
+	GDALDatasetH source;
+	GDALDriverH mem_driver;
+	int destroy_mem_driver;
+	char **row_opts;
+	bool has_pages;
+	char path[96];
+} rtpg_tiff_pages;
+
+static void
+rtpg_tiff_close_source(rtpg_tiff_pages *pages)
+{
+	if (pages->source)
+	{
+		GDALDatasetH source = pages->source;
+		pages->source = NULL;
+		GDALClose(source);
+	}
+	if (pages->destroy_mem_driver && pages->mem_driver)
+		GDALDestroyDriver(pages->mem_driver);
+	pages->mem_driver = NULL;
+	pages->destroy_mem_driver = 0;
+}
+
+static void
+rtpg_tiff_pages_cleanup(void *arg)
+{
+	rtpg_tiff_pages *pages = (rtpg_tiff_pages *)arg;
+
+	/* Cleanup must not raise a second PostgreSQL error through GDAL's handler. */
+	if (pages->source || pages->destroy_mem_driver)
+	{
+		CPLPushErrorHandler(CPLQuietErrorHandler);
+		rtpg_tiff_close_source(pages);
+		CPLPopErrorHandler();
+	}
+	if (pages->row_opts)
+	{
+		CSLDestroy(pages->row_opts);
+		pages->row_opts = NULL;
+	}
+	if (pages->path[0])
+	{
+		VSIUnlink(pages->path);
+		pages->path[0] = '\0';
+	}
+}
+
+static void
+rtpg_tiff_build_options(rtpg_tiff_pages *pages, ArrayType *array, bool append)
+{
+	if (pages->row_opts)
+	{
+		CSLDestroy(pages->row_opts);
+		pages->row_opts = NULL;
+	}
+
+	if (array)
+	{
+		Oid etype = ARR_ELEMTYPE(array);
+		int16 typlen;
+		bool typbyval;
+		char typalign;
+		Datum *elems = NULL;
+		bool *nulls = NULL;
+		int n = 0;
+
+		if (etype != TEXTOID)
+			elog(ERROR, "ST_AsTIFFPages options must be a text[] array");
+
+		get_typlenbyvalalign(etype, &typlen, &typbyval, &typalign);
+		deconstruct_array(array, etype, typlen, typbyval, typalign, &elems, &nulls, &n);
+		for (int i = 0; i < n; i++)
+		{
+			text *t;
+			char *raw;
+			char *trimmed;
+
+			if (nulls[i])
+				continue;
+			t = (text *)DatumGetPointer(elems[i]);
+			if (!t)
+				continue;
+			raw = text_to_cstring(t);
+			trimmed = rtpg_trim(raw);
+			if (strlen(trimmed) > 0)
+				pages->row_opts = CSLAddString(pages->row_opts, trimmed);
+			if (trimmed != raw)
+				pfree(trimmed);
+			pfree(raw);
+		}
+	}
+
+	/* Keep caller creation options while enforcing subdataset append after page 1. */
+	if (append)
+		pages->row_opts = CSLSetNameValue(pages->row_opts, "APPEND_SUBDATASET", "YES");
+	else if (pages->row_opts)
+		pages->row_opts = CSLSetNameValue(pages->row_opts, "APPEND_SUBDATASET", NULL);
+}
+
+static void
+rtpg_append_tiff_page(rtpg_tiff_pages *pages, Datum value, ArrayType *opt_array)
+{
+	rt_pgraster *serialized = (rt_pgraster *)PG_DETOAST_DATUM(value);
+	rt_raster rast = rt_raster_deserialize(serialized, FALSE);
+	int32_t srid;
+	char *srs = NULL;
+	GDALDatasetH output = NULL;
+	CPLErr status = CE_None;
+
+	if (!rast)
+		elog(ERROR, "Could not deserialize raster for ST_AsTIFFPages");
+	rtpg_check_tiff_page_nodata(rast);
+	srid = rt_raster_get_srid(rast);
+	if (clamp_srid(srid) != SRID_UNKNOWN)
+	{
+		srs = rtpg_getSR(srid);
+		if (!srs)
+			elog(ERROR, "Could not find srtext for SRID (%d)", srid);
+	}
+
+	/* An offline read can raise ERROR before the MEM dataset is returned. */
+	for (uint16_t i = 0; i < rt_raster_get_num_bands(rast); i++)
+	{
+		rt_band band = rt_raster_get_band(rast, i);
+		if (rt_band_is_offline(band) && !rt_band_get_data(band))
+			elog(ERROR, "Could not read offline data for GeoTIFF band %u", (unsigned)i + 1);
+	}
+
+	rtpg_tiff_build_options(pages, opt_array, pages->has_pages);
+	pages->source = rt_raster_to_gdal_mem(rast, srs, NULL, NULL, 0, &pages->mem_driver, &pages->destroy_mem_driver);
+	if (pages->source)
+	{
+		output = GDALCreateCopy(pages->driver, pages->path, pages->source, TRUE, pages->row_opts, NULL, NULL);
+		if (output)
+		{
+			CPLErrorReset();
+			GDALClose(output);
+			status = CPLGetLastErrorType();
+		}
+	}
+	rtpg_tiff_close_source(pages);
+	if (pages->row_opts)
+	{
+		CSLDestroy(pages->row_opts);
+		pages->row_opts = NULL;
+	}
+	if (srs)
+		pfree(srs);
+	rt_raster_destroy_with_bands(rast);
+	if ((Pointer)serialized != DatumGetPointer(value))
+		pfree(serialized);
+	if (!output || status >= CE_Failure)
+		elog(ERROR, "Could not write GeoTIFF page");
+
+	pages->has_pages = true;
+}
+
+static Datum
+rtpg_tiff_pages_transfn(PG_FUNCTION_ARGS, bool with_options)
+{
+	MemoryContext aggcontext;
+	rtpg_tiff_pages *pages;
+	ArrayType *opt_array = NULL;
+
+	if (!AggCheckCallContext(fcinfo, &aggcontext))
+		elog(ERROR, "ST_AsTIFFPages transition called outside aggregate");
+
+	CHECK_FOR_INTERRUPTS();
+
+	pages = PG_ARGISNULL(0) ? NULL : (rtpg_tiff_pages *)PG_GETARG_POINTER(0);
+	if (PG_ARGISNULL(1))
+	{
+		if (!pages)
+			PG_RETURN_NULL();
+		PG_RETURN_POINTER(pages);
+	}
+
+	if (with_options && !PG_ARGISNULL(2))
+		opt_array = PG_GETARG_ARRAYTYPE_P(2);
+
+	if (!pages)
+	{
+		GDALDriverH driver;
+
+		if (atoi(rt_util_gdal_version("VERSION_NUM")) < 3000000)
+			elog(ERROR, "ST_AsTIFFPages requires GDAL 3.0 or later");
+		rt_util_gdal_register_all(0);
+		driver = GDALGetDriverByName("GTiff");
+		if (!driver)
+			elog(ERROR, "Could not load the GTiff GDAL driver");
+
+		pages = MemoryContextAllocZero(aggcontext, sizeof(*pages));
+		pages->driver = driver;
+		/* Like GDAL input cleanup, avoid a module PG_TRY on the Winnie build. */
+		pages->cb.func = rtpg_tiff_pages_cleanup;
+		pages->cb.arg = pages;
+		MemoryContextRegisterResetCallback(aggcontext, &pages->cb);
+		/* The state address is unique among live aggregate calls in this backend. */
+		snprintf(pages->path, sizeof(pages->path), "/vsimem/postgis-tiff-pages-%p.tif", (void *)pages);
+	}
+
+	rtpg_append_tiff_page(pages, PG_GETARG_DATUM(1), opt_array);
+
+	if (opt_array)
+		PG_FREE_IF_COPY(opt_array, 2);
+
+	PG_RETURN_POINTER(pages);
+}
+
+PG_FUNCTION_INFO_V1(RASTER_asTIFFPages_transfn);
+Datum
+RASTER_asTIFFPages_transfn(PG_FUNCTION_ARGS)
+{ return rtpg_tiff_pages_transfn(fcinfo, false); }
+
+PG_FUNCTION_INFO_V1(RASTER_asTIFFPages_opts_transfn);
+Datum
+RASTER_asTIFFPages_opts_transfn(PG_FUNCTION_ARGS)
+{ return rtpg_tiff_pages_transfn(fcinfo, true); }
+
+PG_FUNCTION_INFO_V1(RASTER_asTIFFPages_finalfn);
+Datum
+RASTER_asTIFFPages_finalfn(PG_FUNCTION_ARGS)
+{
+	rtpg_tiff_pages *pages;
+	vsi_l_offset size;
+	const GByte *data;
+	bytea *result;
+
+	if (!AggCheckCallContext(fcinfo, NULL))
+		elog(ERROR, "ST_AsTIFFPages final function called outside aggregate");
+
+	if (PG_ARGISNULL(0))
+		PG_RETURN_NULL();
+
+	pages = (rtpg_tiff_pages *)PG_GETARG_POINTER(0);
+	if (!pages || !pages->has_pages)
+		PG_RETURN_NULL();
+
+	/* Do not unlink here so window frames can evaluate finalfn per row; aggcontext owns cleanup. */
+	data = VSIGetMemFileBuffer(pages->path, &size, FALSE);
+	if (!data || size == 0 || size > MaxAllocSize - VARHDRSZ)
+		elog(ERROR, "Could not return the GeoTIFF as bytea");
+
+	result = palloc(size + VARHDRSZ);
+	SET_VARSIZE(result, size + VARHDRSZ);
+	memcpy(VARDATA(result), data, size);
+	PG_RETURN_BYTEA_P(result);
 }
 
 #define VALUES_LENGTH 6

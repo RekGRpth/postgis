@@ -82,8 +82,44 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           return TABLE(sequence, edge); upgrade drops the old signatures, so
           recreate views that use them (Darafei Praliaskouski)
 
-* New Features *
+ * New Features *
 
+ - GT-1641, [raster] Add bound expression parameters (params record)
+          with [p.<field>] placeholders across all expression-mode
+          ST_MapAlgebra overloads (Darafei Praliaskouski)
+ - GT-1640, [raster] Add multidirectional boolean option to ST_HillShade for
+          GDAL-compatible 4-direction illumination (Darafei Praliaskouski)
+ - GT-1639, [raster] Add ST_RasterToWorld(raster, geometry) and
+          ST_WorldToRaster(raster, geometry) to transform geometries between
+          continuous 1-based raster coordinates and world coordinates
+          (Darafei Praliaskouski)
+ - GT-1635, [raster] Add multi-band ST_MapAlgebra, ST_PixelTable, and ST_Value
+          array overloads (Darafei Praliaskouski)
+ - GT-1629, Add ST_SunPosition (Earth, Moon, and Mars SRIDs) and
+          ST_MoonPosition (Earth SRIDs) for geometry, geography, and raster
+          returning solar/lunar azimuth, altitude, and lunar illumination
+          fraction (requires PROJ 8.1.0+) (Darafei Praliaskouski)
+ - GT-1628, [raster] Add ST_Composite aggregate to composite aligned raster
+          layers in ORDER BY order with blend modes, opacity, and feathering
+          (Darafei Praliaskouski)
+ - GT-1626, Add monospace option to ST_Letters for uniform tabular glyph spacing
+          and opacity/antialias overloads to ST_Draw for translucent 4x4
+          antialiased vector overlays (Darafei Praliaskouski)
+ - GT-1624, [raster] Add ST_Draw aggregate to burn geometries with single or
+          multi-band values onto a raster in input ORDER BY order
+          (Darafei Praliaskouski)
+ - GT-1621, [raster] Add ST_MakeEmptyRaster(rast, geom) and
+          ST_MakeEmptyRaster(geom, scalex, scaley) to build oriented empty
+          grids fitting a geometry (Darafei Praliaskouski)
+ - GT-1603, Add ST_MaximumInscribedRectangle(geom, aspect_ratio, angle) for
+          finding the largest 2D rectangle inscribed in a polygonal geometry
+          with holes (Darafei Praliaskouski)
+ - GT-1600, [raster] Add N-raster ST_MapAlgebra(rastbandarg[], ...) expression
+          overload and ST_PixelTable(rastbandarg[])
+          (Darafei Praliaskouski)
+ - GT-1599, [raster] Add ST_CastShadow and ST_SkyViewFactor for horizon-based
+          cast shadow and sky-view factor analysis on elevation rasters
+          (Darafei Praliaskouski)
  - GT-1548, #873, Add ST_AsCollada and ST_GeomFromCollada for COLLADA 1.4/1.5
           XML export and import (requested by Regina Obe; implemented by
           Darafei Praliaskouski)
@@ -156,6 +192,9 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (reported by James Chamberlain; fixed by Darafei Praliaskouski)
  - #2564, GT-1218, GH-1076, Parse coordinate text with ST_FromLatLonText
           (reported by Andrew W. Hill; fixed by Darafei Praliaskouski)
+ - #2136, GT-1380, [raster] Export ordered rasters as separate GeoTIFF pages
+          with ST_AsTIFFPages aggregate (requested by Regina Obe;
+          implemented by Darafei Praliaskouski)
  - #3173, GT-1279, GH-935, ST_3DAddMeasure uses 3D length to assign measures.
           (reported by Sandro Santilli; fixed by Darafei Praliaskouski)
  - GT-1226, GH-1066, #926, Select geometry members, holes, or points by
@@ -313,6 +352,12 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Performance *
 
+ - GT-1611, [raster] Avoid redundant ZLEVEL=9 and dual delta passes in
+          ST_AsAPNG when unchanged pixels dominate a dirty rectangle
+          (Darafei Praliaskouski)
+ - GT-1612, [raster] Compute ST_Slope, ST_Aspect, ST_HillShade, ST_TPI,
+          ST_TRI, and ST_Roughness directly in C when customextent is NULL
+          (Darafei Praliaskouski)
  - #2133, [raster] Speed up expression-based ST_MapAlgebra and
           ST_MapAlgebraExpr by evaluating scalar expressions directly instead of
           running SPI per pixel
@@ -518,6 +563,16 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Bug Fixes *
 
+ - GT-1643, [raster] Fix use-after-free of detoasted short-varlena geometry
+          inputs in ST_Draw and ST_MakeEmptyRaster(geom, ...) /
+          ST_MakeEmptyRaster(rast, geom) by keeping the backing GSERIALIZED
+          copy alive until lwgeom_free (Darafei Praliaskouski)
+ - GT-1638, [raster] Fix PT_16BF GDAL warp compatibility on GDAL < 3.11,
+          preserve exact floating NoData markers across single-band and
+          mixed-band warps, close GDAL MEM and out-db VRT handles safely
+          across PostgreSQL errors and GUC rollbacks, and fix
+          -Werror=sign-compare in pixel table expansion
+          (Darafei Praliaskouski)
  - GT-1570, [raster] Fix ST_Slope and ST_Aspect returning degrees instead of
           radians when units is 'RADIANS' or 'rad' due to a case mismatch
           (Darafei Praliaskouski)
@@ -945,10 +1000,10 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           sequences (reported by Arunachalam TKS / Microsoft, Sven Klemm /
           Tiger Data; fixed by Aleksander Alekseev / Tiger Data,
           Darafei Praliaskouski)
- - GT-1045, [topology] ValidateTopology, ValidateTopologyRelation and AsTopoJSON
-          refuse a topology schema that roles outside the caller's membership
-          can write to (reported by Arunachalam TKS / Microsoft, Sven Klemm /
-          Tiger Data; fixed by Darafei Praliaskouski)
+ - GT-1045, [topology] ValidateTopology, ValidateTopologyRelation and
+          AsTopoJSON keep topology schemas out of function search_path
+          (reported by Arunachalam TKS / Microsoft, Sven Klemm / Tiger Data;
+          fixed by Darafei Praliaskouski)
  - GT-983, [srs] ST_GeomFromGML resolves spatial references from the PostGIS
           schema, independent of the caller's search_path (Aleksander Alekseev /
           Tiger Data, Darafei Praliaskouski)
@@ -1150,7 +1205,7 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           Tiger Data, Darafei Praliaskouski)
  - GT-1044, ST_AsGeobuf handles empty polygon rings (Aleksander Alekseev /
           Tiger Data, Darafei Praliaskouski)
- - GT-848, [geography] Skip empty members in ST_Centroid, ST_DWithin,
+ - GT-848, [geography] Skip empty members in ST_DWithin,
           ST_Intersects, ST_DistanceSpheroid and ST_DistanceSphere with a radius
           (reported by Sven Klemm / Tiger Data; fixed by Darafei Praliaskouski)
  - GT-1022, [geography] Skip empty members when computing ST_Centroid

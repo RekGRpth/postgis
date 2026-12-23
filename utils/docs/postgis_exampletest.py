@@ -3,17 +3,22 @@
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 import hashlib
 import html
 import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import uuid
 import xml.etree.ElementTree as ET
 
 from xml_tree import parse as parse_xml
@@ -53,7 +58,7 @@ VISUAL_MANIFEST_VERSION = "2"
 
 def visual_fixture_paths():
     fixture_dir = Path(__file__).with_name("visual_example_fixtures")
-    return sorted(path for path in fixture_dir.iterdir() if path.suffix in {".sql", ".png"})
+    return sorted(path for path in fixture_dir.iterdir() if path.suffix in {".sql", ".png", ".tif"})
 
 
 def visual_inputs_digest(xml_file, visual_config=""):
@@ -150,7 +155,7 @@ def load_visual_fixtures():
     for path in visual_fixture_paths():
         if path.suffix == ".sql":
             fixtures[path.stem] = path.read_text(encoding="utf-8").strip()
-        elif path.suffix == ".png":
+        elif path.suffix in {".png", ".tif"}:
             image = base64.b64encode(path.read_bytes()).decode("ascii")
             fixtures[path.stem] = f"ST_FromGDALRaster(decode('{image}', 'base64'))"
     return fixtures
@@ -239,6 +244,127 @@ class QueryRows(list):
         self.types = types or []
         self.visuals = visuals or []
         self.psql_output = psql_output
+
+
+class _ScalarPsqlSession:
+    """Reusable psql session for internal scalar queries within one worker thread."""
+
+    def __init__(self, database, env):
+        self.database = database
+        self.pgoptions = env.get("PGOPTIONS", "")
+        self.closed = False
+        self._seq = 0
+        self._stdout_queue = queue.Queue()
+        self._stderr_lock = threading.Lock()
+        self._stderr_lines = []
+        self._proc = subprocess.Popen(
+            ["psql", "-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-d", database],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+            env=env,
+        )
+        self._stdout_thread = threading.Thread(target=self._drain_stdout, daemon=True)
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stdout_thread.start()
+        self._stderr_thread.start()
+
+    def _drain_stdout(self):
+        try:
+            for line in self._proc.stdout:
+                self._stdout_queue.put(line)
+        finally:
+            self._stdout_queue.put(None)
+
+    def _drain_stderr(self):
+        for line in self._proc.stderr:
+            with self._stderr_lock:
+                self._stderr_lines.append(line)
+
+    def _consume_stderr(self):
+        with self._stderr_lock:
+            text = "".join(self._stderr_lines)
+            self._stderr_lines.clear()
+            return text
+
+    def run(self, query, timeout=None):
+        if self.closed or self._proc.poll() is not None:
+            raise RuntimeError("psql scalar session is already closed")
+        self._seq += 1
+        sentinel = f"__POSTGIS_EXAMPLETEST_END_{self._seq}_{uuid.uuid4().hex}__"
+        sql = query.rstrip()
+        payload = f"{sql}\n\\echo {sentinel}\n" if sql.endswith(";") else f"{sql}\n;\n\\echo {sentinel}\n"
+        with self._stderr_lock:
+            self._stderr_lines.clear()
+        try:
+            self._proc.stdin.write(payload)
+            self._proc.stdin.flush()
+        except OSError as exc:
+            self.close()
+            raise RuntimeError(
+                f"psql failed while rendering a visual example:\n{self._consume_stderr()}"
+            ) from exc
+
+        lines = []
+        deadline = None if timeout is None else (time.monotonic() + timeout)
+        while True:
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            try:
+                line = self._stdout_queue.get(timeout=remaining)
+            except queue.Empty as exc:
+                self.close(force=True)
+                raise RuntimeError(
+                    f"psql timed out after {timeout:g}s while rendering a visual example"
+                ) from exc
+            if line is None:
+                self._proc.wait()
+                self._stderr_thread.join(timeout=1.0)
+                stderr_text = self._consume_stderr()
+                self.close()
+                raise RuntimeError(
+                    f"psql failed while rendering a visual example:\n{''.join(lines)}{stderr_text}"
+                )
+            if line.rstrip("\r\n") == sentinel:
+                return "".join(lines).strip()
+            lines.append(line)
+
+    def close(self, force=False):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            if self._proc.stdin and not self._proc.stdin.closed:
+                self._proc.stdin.close()
+        except OSError:
+            pass
+        if force and self._proc.poll() is None:
+            try:
+                self._proc.kill()
+            except OSError:
+                pass
+        elif self._proc.poll() is None:
+            try:
+                self._proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait()
+        else:
+            self._proc.wait()
+        for pipe in (self._proc.stdout, self._proc.stderr):
+            try:
+                if pipe and not pipe.closed:
+                    pipe.close()
+            except OSError:
+                pass
+        self._stdout_thread.join(timeout=0.5)
+        self._stderr_thread.join(timeout=0.5)
 WKT_TYPES = (
     "POINT|LINESTRING|POLYGON|MULTIPOINT|MULTILINESTRING|MULTIPOLYGON|"
     "GEOMETRYCOLLECTION|CIRCULARSTRING|COMPOUNDCURVE|CURVEPOLYGON|"
@@ -355,6 +481,9 @@ class ExampleTester:
     # Class-level default so helpers keep working on instances built with
     # __new__ (the parser-only callers in the unit tests).
     disabled_capabilities = frozenset()
+    _scalar_thread_local = None
+    _scalar_sessions = None
+    _scalar_sessions_lock = None
 
     def __init__(self, xml_file, disabled_capabilities=()):
         self.xml_file = xml_file
@@ -1800,10 +1929,17 @@ class ExampleTester:
             print(f"{key}={stats[key]}")
 
     def run_psql_query(self, database, query):
-        cmd = ["psql", "-X", "-v", "ON_ERROR_STOP=1", "-P", "null=null", "-d", database, "-c", query]
+        cmd = ["psql", "-X", "-v", "ON_ERROR_STOP=1", "-P", "null=null", "-d", database]
+        # Pass large queries (e.g. inline base64 raster fixtures) on stdin to avoid E2BIG.
+        if len(query.encode("utf-8")) > 65536:
+            cmd.append("-q")
+            psql_input = f"{query}\n" if query.rstrip().endswith(";") else f"{query}\n;\n"
+        else:
+            cmd.extend(["-c", query])
+            psql_input = None
         try:
             result = subprocess.run(
-                cmd, capture_output=True, text=True, encoding="utf-8",
+                cmd, input=psql_input, capture_output=True, text=True, encoding="utf-8",
                 env=self.psql_environment(), timeout=self.psql_subprocess_timeout(),
             )
         except subprocess.TimeoutExpired as exc:
@@ -1824,7 +1960,7 @@ class ExampleTester:
         options = env.get("PGOPTIONS", "").strip()
         settings = []
         if "postgis.gdal_enabled_drivers" not in options:
-            settings.extend(["-c", r"postgis.gdal_enabled_drivers=PNG\ WEBP"])
+            settings.extend(["-c", r"postgis.gdal_enabled_drivers=PNG\ WEBP\ GTiff"])
         if "statement_timeout" not in options:
             timeout = env.get("POSTGIS_EXAMPLETEST_STATEMENT_TIMEOUT", "60s")
             settings.extend(["-c", f"statement_timeout={timeout}"])
@@ -2106,7 +2242,41 @@ class ExampleTester:
                     return False
         return True
 
+    @contextmanager
+    def _scalar_psql_scope(self):
+        # Reuse one psql connection per worker thread across the run so rendering
+        # hundreds of visual examples does not fork thousands of backends.
+        prev_local = self._scalar_thread_local
+        prev_sessions = self._scalar_sessions
+        prev_lock = self._scalar_sessions_lock
+        sessions = []
+        lock = threading.Lock()
+        self._scalar_thread_local = threading.local()
+        self._scalar_sessions = sessions
+        self._scalar_sessions_lock = lock
+        try:
+            yield
+        finally:
+            with lock:
+                for session in sessions:
+                    session.close()
+                sessions.clear()
+            self._scalar_thread_local = prev_local
+            self._scalar_sessions = prev_sessions
+            self._scalar_sessions_lock = prev_lock
+
     def run_examples(self, database, keep_going=False, render_dir=None, visual_only=False, jobs=1, visual_config=""):
+        with self._scalar_psql_scope():
+            self._run_examples_in_scope(
+                database,
+                keep_going=keep_going,
+                render_dir=render_dir,
+                visual_only=visual_only,
+                jobs=jobs,
+                visual_config=visual_config,
+            )
+
+    def _run_examples_in_scope(self, database, keep_going=False, render_dir=None, visual_only=False, jobs=1, visual_config=""):
         input_digest = visual_inputs_digest(self.xml_file, visual_config) if render_dir else None
         all_examples = self.examples()
         self.validate_visual_fixtures(database)
@@ -2355,6 +2525,29 @@ class ExampleTester:
         return actual
 
     def run_psql_scalar(self, database, query):
+        thread_local = getattr(self, "_scalar_thread_local", None)
+        if thread_local is not None:
+            env = self.psql_environment()
+            pgoptions = env.get("PGOPTIONS", "")
+            session = getattr(thread_local, "session", None)
+            if (
+                session is None
+                or session.closed
+                or session.database != database
+                or session.pgoptions != pgoptions
+            ):
+                if session is not None:
+                    session.close()
+                session = _ScalarPsqlSession(database, env)
+                thread_local.session = session
+                with self._scalar_sessions_lock:
+                    self._scalar_sessions.append(session)
+            try:
+                return session.run(query, timeout=self.psql_subprocess_timeout())
+            except RuntimeError:
+                if session.closed:
+                    thread_local.session = None
+                raise
         cmd = ["psql", "-X", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-d", database]
         try:
             result = subprocess.run(
@@ -2589,7 +2782,9 @@ SELECT json_build_object(
         gap = 14
         outer = 20
         label_height = 24
-        cell_width = (560 - gap * (columns - 1)) / columns
+        max_row_width = max(image["width"] for image in images) * columns + gap * (columns - 1)
+        svg_width = min(960, max(600, max_row_width + 2 * outer))
+        cell_width = (svg_width - 2 * outer - gap * (columns - 1)) / columns
         shared_scale = min(cell_width / image["width"] for image in images)
         cell_height = max(image["height"] * shared_scale for image in images)
         svg_height = outer + rows * (label_height + cell_height) + (rows - 1) * gap + 44
@@ -2615,25 +2810,26 @@ SELECT json_build_object(
                 f'<text class="frame-label" x="{left + cell_width / 2:.12g}" '
                 f'y="{top + 16:.12g}" text-anchor="middle">{label}</text>'
             )
+            is_pixelated = max(image["width"], image["height"]) <= 64
+            layer_class = "geometry-layer image-layer pixelated" if is_pixelated else "geometry-layer image-layer"
+            image_style = ' style="image-rendering:crisp-edges;image-rendering:pixelated"' if is_pixelated else ""
             panels.append(
                 f'<rect class="image-background" x="{x:.12g}" y="{y:.12g}" '
                 f'width="{width:.12g}" height="{height:.12g}" fill="white"/>'
-                f'<g class="geometry-layer image-layer" data-postgis-geometry-id="{layer_id}">'
+                f'<g class="{layer_class}" data-postgis-geometry-id="{layer_id}">'
                 f'<image x="{x:.12g}" y="{y:.12g}" width="{width:.12g}" '
-                f'height="{height:.12g}" preserveAspectRatio="none" '
-                'style="image-rendering:crisp-edges;image-rendering:pixelated" '
+                f'height="{height:.12g}" preserveAspectRatio="none"{image_style} '
                 f'href="data:{image["media_type"]};base64,{image["data"]}"/>'
                 '</g>'
             )
         safe_id = html.escape(visual_id, quote=True)
         return (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
-            f'<svg xmlns="http://www.w3.org/2000/svg" width="600" height="{svg_height}" '
-            f'viewBox="0 0 600 {svg_height}" role="img" aria-labelledby="{safe_id}-title">\n'
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{svg_width}" height="{svg_height}" '
+            f'viewBox="0 0 {svg_width} {svg_height}" role="img" aria-labelledby="{safe_id}-title">\n'
             f'<title id="{safe_id}-title">Rendered SQL image output for {safe_id}</title>\n'
             '<style>.frame-label{font-family:sans-serif;font-size:12px;font-weight:600;fill:#344}'
             '.geometry-layer{opacity:1;transition:opacity 90ms ease}'
-            '.image-layer image{image-rendering:crisp-edges;image-rendering:pixelated}'
             'svg:has(.geometry-layer.active) .geometry-layer:not(.active){opacity:.2}'
             '.geometry-layer.active{filter:brightness(.72)}</style>\n'
             + ''.join(panels) + '\n</svg>\n'

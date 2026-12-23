@@ -50,6 +50,8 @@
 /* Get pixel value */
 Datum RASTER_getPixelValue(PG_FUNCTION_ARGS);
 Datum RASTER_getPixelValueResample(PG_FUNCTION_ARGS);
+Datum RASTER_getPixelValueBands(PG_FUNCTION_ARGS);
+Datum RASTER_getPixelValueBandsResample(PG_FUNCTION_ARGS);
 Datum RASTER_getPixelValues(PG_FUNCTION_ARGS);
 Datum RASTER_dumpValues(PG_FUNCTION_ARGS);
 
@@ -58,6 +60,8 @@ Datum RASTER_setPixelValue(PG_FUNCTION_ARGS);
 Datum RASTER_setPixelValuesArray(PG_FUNCTION_ARGS);
 Datum RASTER_setPixelValuesRaster(PG_FUNCTION_ARGS);
 Datum RASTER_setPixelValuesGeomval(PG_FUNCTION_ARGS);
+Datum RASTER_draw_transfn(PG_FUNCTION_ARGS);
+Datum RASTER_draw_finalfn(PG_FUNCTION_ARGS);
 Datum RASTER_kernelDensity(PG_FUNCTION_ARGS);
 Datum RASTER_getGeometryValues(PG_FUNCTION_ARGS);
 
@@ -278,6 +282,244 @@ RASTER_getPixelValueResample(PG_FUNCTION_ARGS)
 	}
 	PG_RETURN_FLOAT8(pixvalue);
 }
+
+static Datum
+rtpg_get_pixel_value_bands_common(FunctionCallInfo fcinfo, bool is_point)
+{
+	rt_pgraster *pgraster = NULL;
+	rt_raster raster = NULL;
+	ArrayType *bands_arr = NULL;
+	Datum *band_elems = NULL;
+	bool *band_nulls = NULL;
+	int nbands_req = 0;
+	bool bands_is_null = PG_ARGISNULL(1);
+	bool exclude_nodata_value;
+	rt_resample_type resample_type = RT_NEAREST;
+	GSERIALIZED *gser = NULL;
+	int32_t px = 0;
+	int32_t py = 0;
+	double xr = 0.0;
+	double yr = 0.0;
+	bool coord_in_range = false;
+	uint16_t num_bands;
+	int out_len;
+	Datum *out_vals;
+	bool *out_nulls;
+	int16 f8_typlen;
+	bool f8_typbyval;
+	char f8_typalign;
+	int lbound = 1;
+	ArrayType *result;
+
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(2))
+		PG_RETURN_NULL();
+	if (is_point)
+	{
+		if (PG_ARGISNULL(3) || PG_ARGISNULL(4))
+			PG_RETURN_NULL();
+		exclude_nodata_value = PG_GETARG_BOOL(3);
+	}
+	else
+	{
+		if (PG_ARGISNULL(3) || PG_ARGISNULL(4))
+			PG_RETURN_NULL();
+		px = PG_GETARG_INT32(2);
+		py = PG_GETARG_INT32(3);
+		exclude_nodata_value = PG_GETARG_BOOL(4);
+	}
+
+	if (!bands_is_null)
+	{
+		bands_arr = PG_GETARG_ARRAYTYPE_P(1);
+		if (ARR_NDIM(bands_arr) > 1)
+			ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("bands must be a one-dimensional array")));
+		deconstruct_array(
+		    bands_arr, INT4OID, sizeof(int32), true, TYPALIGN_INT, &band_elems, &band_nulls, &nbands_req);
+	}
+
+	if (is_point)
+	{
+		gser = (GSERIALIZED *)PG_DETOAST_DATUM(PG_GETARG_DATUM(2));
+		if (gserialized_get_type(gser) != POINTTYPE || gserialized_is_empty(gser))
+			elog(ERROR, "Attempting to get the value of a pixel with a non-point geometry");
+	}
+
+	pgraster = (rt_pgraster *)PG_DETOAST_DATUM(PG_GETARG_DATUM(0));
+	raster = rt_raster_deserialize(pgraster, FALSE);
+	if (!raster)
+	{
+		if (band_elems)
+			pfree(band_elems);
+		if (band_nulls)
+			pfree(band_nulls);
+		if (gser && (Pointer)gser != DatumGetPointer(PG_GETARG_DATUM(2)))
+			pfree(gser);
+		PG_FREE_IF_COPY(pgraster, 0);
+		if (bands_arr)
+			PG_FREE_IF_COPY(bands_arr, 1);
+		elog(ERROR, "RASTER_getPixelValue: Could not deserialize raster");
+	}
+
+	if (is_point)
+	{
+		if (gserialized_get_srid(gser) != rt_raster_get_srid(raster))
+			elog(ERROR, "Raster and geometry do not have the same SRID");
+		resample_type = resample_text_to_type(PG_GETARG_TEXT_P(4));
+	}
+
+	num_bands = rt_raster_get_num_bands(raster);
+	out_len = bands_is_null ? (int)num_bands : nbands_req;
+
+	if (out_len <= 0)
+	{
+		if (band_elems)
+			pfree(band_elems);
+		if (band_nulls)
+			pfree(band_nulls);
+		rt_raster_destroy_with_bands(raster);
+		if (gser && (Pointer)gser != DatumGetPointer(PG_GETARG_DATUM(2)))
+			pfree(gser);
+		PG_FREE_IF_COPY(pgraster, 0);
+		if (bands_arr)
+			PG_FREE_IF_COPY(bands_arr, 1);
+		PG_RETURN_POINTER(construct_empty_array(FLOAT8OID));
+	}
+
+	if (is_point)
+	{
+		POINT4D pt;
+		if (gserialized_peek_first_point(gser, &pt) != LW_SUCCESS)
+			elog(ERROR, "Attempting to get the value of a pixel with a non-point geometry");
+		if (!rt_raster_geopoint_to_rasterpoint(raster, pt.x, pt.y, &xr, &yr, NULL))
+			elog(ERROR, "Could not convert world coordinate to raster coordinate");
+		coord_in_range = isfinite(xr) && isfinite(yr) && xr >= (double)INT_MIN + 2.0 &&
+				 xr <= (double)INT_MAX - 2.0 && yr >= (double)INT_MIN + 2.0 &&
+				 yr <= (double)INT_MAX - 2.0;
+	}
+	else
+	{
+		uint16_t width = rt_raster_get_width(raster);
+		uint16_t height = rt_raster_get_height(raster);
+		coord_in_range = (px >= 1 && py >= 1 && px <= (int32_t)width && py <= (int32_t)height);
+	}
+
+	out_vals = palloc(sizeof(Datum) * out_len);
+	out_nulls = palloc(sizeof(bool) * out_len);
+
+	for (int i = 0; i < out_len; i++)
+	{
+		int32_t bandnum;
+		rt_band band;
+		double pixvalue = 0.0;
+		bool isnodata = false;
+		bool success = false;
+
+		if (bands_is_null)
+			bandnum = i + 1;
+		else if (band_nulls[i])
+		{
+			out_nulls[i] = true;
+			out_vals[i] = (Datum)0;
+			continue;
+		}
+		else
+			bandnum = DatumGetInt32(band_elems[i]);
+
+		if (bandnum < 1)
+		{
+			elog(NOTICE, "Invalid band index (must use 1-based). Returning NULL");
+			out_nulls[i] = true;
+			out_vals[i] = (Datum)0;
+			continue;
+		}
+
+		band = rt_raster_get_band(raster, bandnum - 1);
+		if (!band)
+		{
+			elog(NOTICE,
+			     "Could not find raster band of index %d when getting pixel "
+			     "value. Returning NULL",
+			     bandnum);
+			out_nulls[i] = true;
+			out_vals[i] = (Datum)0;
+			continue;
+		}
+
+		if (is_point)
+			success = coord_in_range &&
+				  rt_band_get_pixel_resample(band, xr, yr, resample_type, &pixvalue, &isnodata);
+		else if (coord_in_range)
+			success = rt_band_get_pixel(band, px - 1, py - 1, &pixvalue, &isnodata);
+		else
+		{
+			elog(NOTICE,
+			     "Attempting to get pixel value with out of range raster coordinates: (%lld, %lld)",
+			     (long long)px - 1,
+			     (long long)py - 1);
+			success = false;
+		}
+
+		if (!success || (exclude_nodata_value && isnodata))
+		{
+			out_nulls[i] = true;
+			out_vals[i] = (Datum)0;
+		}
+		else
+		{
+			out_nulls[i] = false;
+			out_vals[i] = Float8GetDatum(pixvalue);
+		}
+	}
+
+	get_typlenbyvalalign(FLOAT8OID, &f8_typlen, &f8_typbyval, &f8_typalign);
+	result = construct_md_array(
+	    out_vals, out_nulls, 1, &out_len, &lbound, FLOAT8OID, f8_typlen, f8_typbyval, f8_typalign);
+
+	pfree(out_vals);
+	pfree(out_nulls);
+	if (band_elems)
+		pfree(band_elems);
+	if (band_nulls)
+		pfree(band_nulls);
+	rt_raster_destroy_with_bands(raster);
+	if (gser && (Pointer)gser != DatumGetPointer(PG_GETARG_DATUM(2)))
+		pfree(gser);
+	PG_FREE_IF_COPY(pgraster, 0);
+	if (bands_arr)
+		PG_FREE_IF_COPY(bands_arr, 1);
+
+	PG_RETURN_POINTER(result);
+}
+
+/*
+ * ST_Value(
+ *   rast raster,
+ *   bands integer[],
+ *   x integer,
+ *   y integer,
+ *   exclude_nodata_value boolean DEFAULT TRUE
+ * )
+ */
+PG_FUNCTION_INFO_V1(RASTER_getPixelValueBands);
+Datum
+RASTER_getPixelValueBands(PG_FUNCTION_ARGS)
+{ return rtpg_get_pixel_value_bands_common(fcinfo, false); }
+
+/*
+ * ST_Value(
+ *   rast raster,
+ *   bands integer[],
+ *   pt geometry,
+ *   exclude_nodata_value boolean DEFAULT TRUE,
+ *   resample text DEFAULT 'nearest'
+ * )
+ */
+PG_FUNCTION_INFO_V1(RASTER_getPixelValueBandsResample);
+Datum
+RASTER_getPixelValueBandsResample(PG_FUNCTION_ARGS)
+{ return rtpg_get_pixel_value_bands_common(fcinfo, true); }
 
 /* ST_Values deserializes the raster once for the entire sample array. */
 PG_FUNCTION_INFO_V1(RASTER_getPixelValues);
@@ -2569,6 +2811,296 @@ RASTER_setPixelValuesGeomval(PG_FUNCTION_ARGS)
 
 	POSTGIS_RT_DEBUG(3, "Finished");
 
+	if (!pgrtn)
+		PG_RETURN_NULL();
+
+	SET_VARSIZE(pgrtn, pgrtn->size);
+	PG_RETURN_POINTER(pgrtn);
+}
+
+typedef struct rtpg_draw_agg_state_t {
+	rt_pgraster *pgrast;
+	rt_raster rast;
+} *rtpg_draw_agg_state;
+
+/* Parse (geom, band_values|value) and burn onto rast in place; returns true if burned. */
+static bool
+rtpg_draw_burn(rt_raster rast, FunctionCallInfo fcinfo, bool keep_nodata, bool touched, double opacity, bool antialias)
+{
+	Datum values_datum;
+	Oid valtype;
+	GSERIALIZED *gser = NULL;
+	ArrayType *array = NULL;
+	LWGEOM *geom = NULL;
+	lwvarlena_t *wkb = NULL;
+	int32_t rast_srid;
+	int32_t geom_srid;
+	uint16_t num_bands;
+	double scalar_val = 0.0;
+	bool scalar_null = false;
+	double *vals = NULL;
+	bool *nulls = NULL;
+	int n = 0;
+	bool heap_vals = false;
+	bool ok;
+
+	if (PG_ARGISNULL(2))
+		return false;
+
+	valtype = get_fn_expr_argtype(fcinfo->flinfo, 3);
+	if (valtype != FLOAT8OID && valtype != FLOAT8ARRAYOID)
+		elog(ERROR, "ST_Draw: value must be double precision or double precision[]");
+
+	if (valtype == FLOAT8ARRAYOID && PG_ARGISNULL(3))
+		return false;
+
+	gser = PG_GETARG_GSERIALIZED_P(2);
+	rast_srid = clamp_srid(rt_raster_get_srid(rast));
+	geom_srid = clamp_srid(gserialized_get_srid(gser));
+	if (geom_srid != rast_srid)
+	{
+		PG_FREE_IF_COPY(gser, 2);
+		elog(ERROR, "ST_Draw: Raster and geometry do not have the same SRID (%d vs %d)", rast_srid, geom_srid);
+	}
+
+	num_bands = rt_raster_get_num_bands(rast);
+	if (valtype == FLOAT8OID)
+	{
+		if (num_bands < 1)
+		{
+			PG_FREE_IF_COPY(gser, 2);
+			elog(ERROR, "ST_Draw: Number of band values (1) exceeds raster band count (%u)", num_bands);
+		}
+		scalar_null = PG_ARGISNULL(3);
+		scalar_val = scalar_null ? 0.0 : PG_GETARG_FLOAT8(3);
+		vals = &scalar_val;
+		nulls = &scalar_null;
+		n = 1;
+	}
+	else
+	{
+		int nitems;
+		Oid etype;
+		int16 typlen;
+		bool typbyval;
+		char typalign;
+		Datum *elems = NULL;
+
+		values_datum = PG_GETARG_DATUM(3);
+		array = DatumGetArrayTypeP(values_datum);
+		if (ARR_NDIM(array) > 1)
+		{
+			PG_FREE_IF_COPY(gser, 2);
+			if ((Pointer)array != DatumGetPointer(values_datum))
+				pfree(array);
+			elog(ERROR, "ST_Draw: band_values must be a one-dimensional array");
+		}
+
+		nitems = ArrayGetNItems(ARR_NDIM(array), ARR_DIMS(array));
+		if (nitems == 0)
+		{
+			PG_FREE_IF_COPY(gser, 2);
+			if ((Pointer)array != DatumGetPointer(values_datum))
+				pfree(array);
+			return false;
+		}
+
+		if ((uint32_t)nitems > num_bands)
+		{
+			PG_FREE_IF_COPY(gser, 2);
+			if ((Pointer)array != DatumGetPointer(values_datum))
+				pfree(array);
+			elog(ERROR,
+			     "ST_Draw: Number of band values (%d) exceeds raster band count (%u)",
+			     nitems,
+			     num_bands);
+		}
+
+		etype = ARR_ELEMTYPE(array);
+		if (etype != FLOAT8OID)
+		{
+			PG_FREE_IF_COPY(gser, 2);
+			if ((Pointer)array != DatumGetPointer(values_datum))
+				pfree(array);
+			elog(ERROR, "ST_Draw: band_values must be double precision[]");
+		}
+
+		get_typlenbyvalalign(etype, &typlen, &typbyval, &typalign);
+		deconstruct_array(array, etype, typlen, typbyval, typalign, &elems, &nulls, &n);
+		if ((Pointer)array != DatumGetPointer(values_datum))
+			pfree(array);
+
+		if (n <= 0)
+		{
+			PG_FREE_IF_COPY(gser, 2);
+			if (elems)
+				pfree(elems);
+			if (nulls)
+				pfree(nulls);
+			return false;
+		}
+
+		vals = palloc(sizeof(double) * (size_t)n);
+		for (int i = 0; i < n; i++)
+			vals[i] = nulls[i] ? 0.0 : DatumGetFloat8(elems[i]);
+		pfree(elems);
+		heap_vals = true;
+	}
+
+	if (gserialized_is_empty(gser))
+	{
+		PG_FREE_IF_COPY(gser, 2);
+		if (heap_vals)
+		{
+			pfree(vals);
+			pfree(nulls);
+		}
+		return false;
+	}
+
+	/* lwgeom_from_gserialized borrows coordinate storage from gser; keep gser alive until lwgeom_free. */
+	geom = lwgeom_from_gserialized(gser);
+	if (!geom)
+	{
+		PG_FREE_IF_COPY(gser, 2);
+		if (heap_vals)
+		{
+			pfree(vals);
+			pfree(nulls);
+		}
+		elog(ERROR, "ST_Draw: Could not deserialize geometry");
+	}
+
+	bool is_empty = lwgeom_is_empty(geom);
+	if (!is_empty)
+	{
+		if (lwgeom_ndims(geom) > 2)
+		{
+			LWGEOM *geom2d = lwgeom_force_2d(geom);
+			lwgeom_free(geom);
+			geom = geom2d;
+		}
+		wkb = lwgeom_to_wkb_varlena(geom, WKB_SFSQL);
+	}
+	lwgeom_free(geom);
+	PG_FREE_IF_COPY(gser, 2);
+	if (is_empty || !wkb)
+	{
+		if (heap_vals)
+		{
+			pfree(vals);
+			pfree(nulls);
+		}
+		if (!is_empty)
+			elog(ERROR, "ST_Draw: Could not convert geometry to WKB");
+		return false;
+	}
+
+	ok = rt_raster_burn_geom_blend(rast,
+				       (const unsigned char *)wkb->data,
+				       (uint32_t)(LWSIZE_GET(wkb->size) - LWVARHDRSZ),
+				       (uint32_t)n,
+				       vals,
+				       nulls,
+				       keep_nodata,
+				       touched,
+				       opacity,
+				       antialias);
+
+	pfree(wkb);
+	if (heap_vals)
+	{
+		pfree(vals);
+		pfree(nulls);
+	}
+
+	if (!ok)
+		elog(ERROR, "ST_Draw: Could not burn geometry into raster");
+
+	return true;
+}
+
+PG_FUNCTION_INFO_V1(RASTER_draw_transfn);
+Datum
+RASTER_draw_transfn(PG_FUNCTION_ARGS)
+{
+	MemoryContext aggcontext;
+	MemoryContext oldcontext;
+	rtpg_draw_agg_state state = NULL;
+	bool keep_nodata = false;
+	bool touched = false;
+	double opacity = 1.0;
+	bool antialias = false;
+	int nargs = PG_NARGS();
+
+	if (!AggCheckCallContext(fcinfo, &aggcontext))
+		elog(ERROR, "RASTER_draw_transfn: Cannot be called in a non-aggregate context");
+
+	if (nargs < 4 || nargs > 8)
+		elog(ERROR, "RASTER_draw_transfn: Invalid argument count %d", nargs);
+
+	if (nargs >= 7 && !PG_ARGISNULL(6))
+	{
+		opacity = PG_GETARG_FLOAT8(6);
+		if (!isfinite(opacity) || opacity < 0.0 || opacity > 1.0)
+			elog(ERROR, "ST_Draw: opacity must be between 0 and 1");
+	}
+	if (nargs >= 8 && !PG_ARGISNULL(7))
+		antialias = PG_GETARG_BOOL(7);
+
+	if (PG_ARGISNULL(0))
+	{
+		if (PG_ARGISNULL(1))
+			PG_RETURN_NULL();
+
+		/* Keep the backing pgraster and deserialized bands in aggcontext across rows. */
+		oldcontext = MemoryContextSwitchTo(aggcontext);
+		state = palloc0(sizeof(struct rtpg_draw_agg_state_t));
+		state->pgrast = (rt_pgraster *)PG_DETOAST_DATUM_COPY(PG_GETARG_DATUM(1));
+		state->rast = rt_raster_deserialize(state->pgrast, FALSE);
+		MemoryContextSwitchTo(oldcontext);
+
+		if (!state->rast)
+		{
+			pfree(state->pgrast);
+			pfree(state);
+			elog(ERROR, "ST_Draw: Could not deserialize raster");
+		}
+	}
+	else
+	{
+		state = (rtpg_draw_agg_state)PG_GETARG_POINTER(0);
+	}
+
+	if (nargs >= 5 && !PG_ARGISNULL(4))
+		keep_nodata = PG_GETARG_BOOL(4);
+	if (nargs >= 6 && !PG_ARGISNULL(5))
+		touched = PG_GETARG_BOOL(5);
+
+	rtpg_draw_burn(state->rast, fcinfo, keep_nodata, touched, opacity, antialias);
+
+	PG_RETURN_POINTER(state);
+}
+
+PG_FUNCTION_INFO_V1(RASTER_draw_finalfn);
+Datum
+RASTER_draw_finalfn(PG_FUNCTION_ARGS)
+{
+	rtpg_draw_agg_state state = NULL;
+	rt_pgraster *pgrtn = NULL;
+
+	if (!AggCheckCallContext(fcinfo, NULL))
+		elog(ERROR, "RASTER_draw_finalfn: Cannot be called in a non-aggregate context");
+
+	if (PG_ARGISNULL(0))
+		PG_RETURN_NULL();
+
+	state = (rtpg_draw_agg_state)PG_GETARG_POINTER(0);
+	if (!state || !state->rast)
+		PG_RETURN_NULL();
+
+	/* Do not destroy state->rast; aggcontext reset owns it across window calls. */
+	pgrtn = rt_raster_serialize(state->rast);
 	if (!pgrtn)
 		PG_RETURN_NULL();
 

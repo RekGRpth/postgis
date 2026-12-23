@@ -52,8 +52,154 @@ exit 2
 SH
 chmod 0755, "$tmp/pg_dump", "$tmp/pg_restore" or die "chmod: $!";
 
-local $ENV{PATH} = "$tmp:$ENV{PATH}";
 local $ENV{RESTORE_TEST_DIR} = $tmp;
+
+if ($^O eq 'MSWin32') {
+    # Native Windows Perl cannot execute extensionless #!/bin/sh scripts; add
+    # .cmd wrappers (and .exe mocks when a compiler is available).
+    write_file("$tmp/pg_dump.cmd", "\@echo off\r\necho pg_dump test\r\n");
+    write_file("$tmp/pg_restore_mock.pl", <<'PL');
+use strict;
+use warnings;
+my $dir = $ENV{RESTORE_TEST_DIR};
+open my $log, '>>', "$dir/calls" or die "$dir/calls: $!";
+print {$log} map { "<$_>" } @ARGV;
+print {$log} "\n";
+close $log;
+for my $arg (@ARGV) {
+    if ($arg eq '--version') {
+        print "pg_restore test\n";
+        exit 0;
+    }
+    if ($arg eq '-l') {
+        open my $fh, '<', "$dir/toc" or die "$dir/toc: $!";
+        print while <$fh>;
+        exit($ENV{RESTORE_TEST_LIST_EXIT} // 0);
+    }
+    if ($arg eq '-L') {
+        print "CREATE TABLE replayed (\n    id integer\n);\n";
+        if (-f "$dir/replay") {
+            open my $fh, '<', "$dir/replay" or die "$dir/replay: $!";
+            print while <$fh>;
+        }
+        exit($ENV{RESTORE_TEST_REPLAY_EXIT} // 0);
+    }
+}
+exit 2;
+PL
+    write_file("$tmp/pg_restore.cmd", "\@echo off\r\n\"$^X\" \"$tmp/pg_restore_mock.pl\" %*\r\n");
+    write_file("$tmp/pg_dump.c", "#include <stdio.h>\nint main(void){puts(\"pg_dump test\");return 0;}\n");
+    write_file("$tmp/pg_restore.c", <<'C');
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+static void dump_file(const char *path) {
+    char buf[4096];
+    size_t n;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return;
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0)
+        fwrite(buf, 1, n, stdout);
+    fclose(fp);
+}
+int main(int argc, char **argv) {
+    const char *dir = getenv("RESTORE_TEST_DIR");
+    char path[4096];
+    FILE *calls;
+    int i;
+    if (!dir) return 2;
+    snprintf(path, sizeof(path), "%s/calls", dir);
+    calls = fopen(path, "ab");
+    if (!calls) return 2;
+    for (i = 1; i < argc; i++) fprintf(calls, "<%s>", argv[i]);
+    fputc('\n', calls);
+    fclose(calls);
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--version") == 0) {
+            puts("pg_restore test");
+            return 0;
+        }
+        if (strcmp(argv[i], "-l") == 0) {
+            const char *rc = getenv("RESTORE_TEST_LIST_EXIT");
+            snprintf(path, sizeof(path), "%s/toc", dir);
+            dump_file(path);
+            return rc && *rc ? atoi(rc) : 0;
+        }
+        if (strcmp(argv[i], "-L") == 0) {
+            const char *rc = getenv("RESTORE_TEST_REPLAY_EXIT");
+            puts("CREATE TABLE replayed (\n    id integer\n);");
+            snprintf(path, sizeof(path), "%s/replay", dir);
+            dump_file(path);
+            return rc && *rc ? atoi(rc) : 0;
+        }
+    }
+    return 2;
+}
+C
+    my $compiled = 0;
+    my @tried;
+    my $can_exec = sub {
+        my ($bin) = @_;
+        return ($bin =~ /[\\\/]/)
+            ? (-x $bin || -x "$bin.exe")
+            : scalar grep { -x "$_/$bin" || -x "$_/$bin.exe" } split /;/, ($ENV{PATH} // '');
+    };
+    for my $cc (grep { defined && length } $ENV{CC}, 'x86_64-w64-mingw32-gcc', 'i686-w64-mingw32-gcc', 'cc', 'gcc', 'clang') {
+        my @cmd;
+        if ($can_exec->($cc)) {
+            @cmd = ($cc);
+        } else {
+            @cmd = split /\s+/, $cc;
+            next unless @cmd && $can_exec->($cmd[0]);
+        }
+        push @tried, $cc;
+        for my $exe ("$tmp/pg_dump.exe", "$tmp/pg_restore.exe") {
+            unlink $exe if -e $exe;
+            die "Failed to remove stale $exe: $!" if -e $exe;
+        }
+        my $ok1 = system(@cmd, '-O0', "$tmp/pg_dump.c", '-o', "$tmp/pg_dump.exe");
+        my $ok2 = system(@cmd, '-O0', "$tmp/pg_restore.c", '-o', "$tmp/pg_restore.exe");
+        if ($ok1 == 0 && $ok2 == 0
+            && -s "$tmp/pg_dump.exe" && -s "$tmp/pg_restore.exe"
+            && system("$tmp/pg_dump.exe", '--version') == 0
+            && system("$tmp/pg_restore.exe", '--version') == 0) {
+            $compiled = 1;
+            last;
+        }
+    }
+    die "Failed to compile Windows mock executables (tried: " . join(', ', @tried) . "; CC=" . ($ENV{CC} // '') . ")\n"
+        unless $compiled;
+}
+
+# Convert Windows TMPDIR drive paths (e.g. E:/...) so colon-delimited POSIX PATH
+# does not split on the drive colon under MSYS2 Perl.
+my $mock_bin = $tmp;
+if ($^O ne 'MSWin32' && $mock_bin =~ m{^[A-Za-z]:[\\/]}) {
+    my $converted;
+    if (open my $cp, '-|', 'cygpath', '-u', $mock_bin) {
+        $converted = <$cp>;
+        close $cp;
+    }
+    if (defined($converted) && $? == 0 && length($converted)) {
+        chomp($converted);
+        $mock_bin = $converted;
+    } else {
+        $mock_bin =~ s{^([A-Za-z]):[\\/]}{
+            my $d = lc($1);
+            (-d "/cygdrive/$d" ? "/cygdrive/$d/" : "/$d/");
+        }e;
+        $mock_bin =~ s{\\}{/}g;
+    }
+}
+
+local $ENV{PATH} = ($^O eq 'MSWin32') ? "$tmp;$ENV{PATH}" : "$mock_bin:$ENV{PATH}";
+
+my $dump_ver = `pg_dump --version 2>&1` // '';
+ok($? == 0 && $dump_ver =~ /pg_dump test/, 'pg_dump on PATH resolves to the test mock')
+    or BAIL_OUT("pg_dump resolved outside mock dir: $dump_ver");
+my $restore_ver = `pg_restore --version 2>&1` // '';
+ok($? == 0 && $restore_ver =~ /pg_restore test/, 'pg_restore on PATH resolves to the test mock')
+    or BAIL_OUT("pg_restore resolved outside mock dir: $restore_ver");
 
 sub run_restore {
     my (@args) = @_;

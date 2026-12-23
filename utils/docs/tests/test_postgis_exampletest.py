@@ -845,7 +845,7 @@ SELECT 'POINT(1 2)', $$LINESTRING(0 0,1 1)$$,
         tester = ExampleTester.__new__(ExampleTester)
         with mock.patch.dict(os.environ, {}, clear=True):
             env = tester.psql_environment()
-        self.assertIn("postgis.gdal_enabled_drivers=PNG", env["PGOPTIONS"])
+        self.assertIn(r"postgis.gdal_enabled_drivers=PNG\ WEBP\ GTiff", env["PGOPTIONS"])
         self.assertIn("statement_timeout=60s", env["PGOPTIONS"])
 
     def test_psql_environment_allows_timeout_override(self):
@@ -1000,6 +1000,7 @@ class ExampleTestComparisonTest(unittest.TestCase):
             "width": 150, "height": 90, "data": "YWJj",
         }])
         self.assertRegex(svg, r'<image[^>]+width="560"[^>]+height="336"')
+        self.assertNotIn('image-rendering:pixelated', svg)
         self.assertNotIn('class="legend-row"', svg)
 
     def test_image_gallery_uses_one_shared_pixel_scale(self):
@@ -1011,6 +1012,17 @@ class ExampleTestComparisonTest(unittest.TestCase):
         ])
         dimensions = re.findall(r'<image[^>]+width="([0-9.]+)"[^>]+height="([0-9.]+)"', svg)
         self.assertEqual([("273", "273"), ("204.75", "204.75")], dimensions)
+
+    def test_wide_image_gallery_expands_svg_width_up_to_960(self):
+        svg = self.tester.visual_image_svg("wide-gallery", [
+            {"source": "Output", "label": f"panel {i}", "media_type": "image/png",
+             "width": 600, "height": 450, "data": "YQ=="}
+            for i in range(4)
+        ])
+        self.assertIn('width="960"', svg)
+        self.assertIn('viewBox="0 0 960 ', svg)
+        dimensions = re.findall(r'<image[^>]+width="([0-9.]+)"', svg)
+        self.assertEqual(["453"] * 4, dimensions)
 
     def test_multipolygon_ring_start_and_polygon_order_are_canonicalized(self):
         self.assertTrue(
@@ -1742,6 +1754,45 @@ class VisualExampleTest(unittest.TestCase):
         )
         self.assertIn("ST_FromGDALRaster(decode('", expanded)
         self.assertIn("', 'base64'))", expanded)
+
+    def test_tif_fixture_expands_to_a_raster_expression(self):
+        for token in (
+            ":visual_fixture_keda_drone_ortho",
+            ":visual_fixture_keda_drone_dsm",
+            ":visual_fixture_batumi_gebco",
+            ":visual_fixture_batumi_sentinel2_rgb",
+            ":visual_fixture_keda_srtm_dem",
+            ":visual_fixture_urban_dsm",
+            ":visual_fixture_urban_ortho",
+        ):
+            expanded = self.tester.expand_visual_fixtures(
+                f"SELECT {token} AS rast"
+            )
+            self.assertIn("ST_FromGDALRaster(decode('", expanded)
+            self.assertIn("', 'base64'))", expanded)
+
+    def test_tif_fixture_expands_to_exact_base64_expression(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tif = Path(tmpdir) / "dem_sample.tif"
+            tif.write_bytes(b"II*\x00dem-payload")
+            with mock.patch("postgis_exampletest.visual_fixture_paths", return_value=[tif]):
+                expanded = self.tester.expand_visual_fixtures(
+                    "SELECT :visual_fixture_dem_sample AS rast"
+                )
+        self.assertEqual(
+            "SELECT ST_FromGDALRaster(decode('SUkqAGRlbS1wYXlsb2Fk', 'base64')) AS rast",
+            expanded,
+        )
+
+    def test_large_psql_query_uses_stdin_instead_of_argv(self):
+        big_query = "SELECT '" + ("x" * 70000) + "'"
+        completed = mock.Mock(returncode=0, stdout=" ?column? \n----------\n ok\n(1 row)\n", stderr="")
+        with mock.patch("postgis_exampletest.subprocess.run", return_value=completed) as run_mock:
+            self.tester.run_psql_query("visdb", big_query)
+        cmd = run_mock.call_args.args[0]
+        self.assertIn("-q", cmd)
+        self.assertNotIn("-c", cmd)
+        self.assertEqual(big_query + "\n;\n", run_mock.call_args.kwargs["input"])
 
     def test_unknown_visual_fixture_is_an_error(self):
         with self.assertRaisesRegex(RuntimeError, "Unknown visual example fixture"):
@@ -4797,6 +4848,130 @@ class VisualExampleTest(unittest.TestCase):
             manifest_xml = (target / "manifest.xml").read_text(encoding="utf-8")
             self.assertIn('width="600"', manifest_xml)
             self.assertIn('height="402"', manifest_xml)
+
+
+class ScalarPsqlSessionTest(unittest.TestCase):
+    def setUp(self):
+        self.tester = ExampleTester.__new__(ExampleTester)
+
+    def _mock_popen(self, behavior):
+        """Return a Popen factory running `behavior(payload_line, proc)` in-process."""
+        import io
+        import threading
+
+        created = []
+
+        class FakeProc:
+            def __init__(self, cmd, **kwargs):
+                self.cmd = cmd
+                self.returncode = None
+                self._closed = False
+                self._lock = threading.Lock()
+                r_out, w_out = os.pipe()
+                r_err, w_err = os.pipe()
+                self.stdout = os.fdopen(r_out, "r", encoding="utf-8")
+                self.stderr = os.fdopen(r_err, "r", encoding="utf-8")
+                self._w_out = os.fdopen(w_out, "w", encoding="utf-8")
+                self._w_err = os.fdopen(w_err, "w", encoding="utf-8")
+                self.stdin = io.StringIO()
+                orig_flush = self.stdin.flush
+
+                def flush():
+                    orig_flush()
+                    data = self.stdin.getvalue()
+                    self.stdin.seek(0)
+                    self.stdin.truncate(0)
+                    if data:
+                        behavior(data, self)
+
+                self.stdin.flush = flush
+                created.append(self)
+
+            def emit_out(self, text):
+                self._w_out.write(text)
+                self._w_out.flush()
+
+            def emit_err(self, text):
+                self._w_err.write(text)
+                self._w_err.flush()
+
+            def finish(self, code=0):
+                with self._lock:
+                    if self._closed:
+                        return
+                    self._closed = True
+                    self.returncode = code
+                    for f in (self._w_out, self._w_err):
+                        try:
+                            f.close()
+                        except OSError:
+                            pass
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                self.finish(0 if self.returncode is None else self.returncode)
+                return self.returncode
+
+            def terminate(self):
+                self.finish(-15)
+
+            def kill(self):
+                self.finish(-9)
+
+        def factory(cmd, **kwargs):
+            return FakeProc(cmd, **kwargs)
+
+        return factory, created
+
+    def test_scalar_scope_reuses_one_psql_process_and_closes_on_exit(self):
+        def behavior(data, proc):
+            for line in data.splitlines():
+                if line.startswith("\\echo "):
+                    proc.emit_out(line.split(" ", 1)[1] + "\n")
+                elif line.startswith("SELECT "):
+                    proc.emit_out(line[len("SELECT "):].strip() + "\n")
+
+        factory, procs = self._mock_popen(behavior)
+        with mock.patch("postgis_exampletest.subprocess.Popen", side_effect=factory):
+            with self.tester._scalar_psql_scope():
+                self.assertEqual("1", self.tester.run_psql_scalar("visdb", "SELECT 1"))
+                self.assertEqual("2", self.tester.run_psql_scalar("visdb", "SELECT 2"))
+                self.assertEqual(1, len(procs))
+            self.assertEqual(0, procs[0].poll())
+
+    def test_scalar_scope_recovers_after_sql_error(self):
+        def behavior(data, proc):
+            if "BAD" in data:
+                proc.emit_err("ERROR: syntax error\n")
+                proc.finish(3)
+                return
+            for line in data.splitlines():
+                if line.startswith("\\echo "):
+                    proc.emit_out(line.split(" ", 1)[1] + "\n")
+                elif line.startswith("SELECT "):
+                    proc.emit_out("ok\n")
+
+        factory, procs = self._mock_popen(behavior)
+        with mock.patch("postgis_exampletest.subprocess.Popen", side_effect=factory):
+            with self.tester._scalar_psql_scope():
+                with self.assertRaisesRegex(RuntimeError, "ERROR: syntax error"):
+                    self.tester.run_psql_scalar("visdb", "SELECT BAD")
+                self.assertEqual("ok", self.tester.run_psql_scalar("visdb", "SELECT 1"))
+                self.assertEqual(2, len(procs))
+
+    def test_scalar_scope_times_out_and_kills_stuck_session(self):
+        def behavior(data, proc):
+            pass
+
+        factory, procs = self._mock_popen(behavior)
+        with mock.patch("postgis_exampletest.subprocess.Popen", side_effect=factory):
+            with mock.patch.dict(os.environ, {"POSTGIS_EXAMPLETEST_SUBPROCESS_TIMEOUT": "0.05s"}):
+                with self.tester._scalar_psql_scope():
+                    with self.assertRaisesRegex(RuntimeError, "psql timed out after 0.05s while rendering a visual example"):
+                        self.tester.run_psql_scalar("visdb", "SELECT pg_sleep(1)")
+                    self.assertEqual(-9, procs[0].poll())
 
 
 if __name__ == "__main__":

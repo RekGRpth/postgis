@@ -25,13 +25,16 @@
 #include "rtpg_internal.h"
 
 #define RTPG_WEBP_MAX_DIMENSION 16383
+#if POSTGIS_GDAL_VERSION >= 31200
 #define RTPG_APNG_MAX_DELAY_NUM 65535u
 #define RTPG_PNG_SIG_LEN 8
+#endif
 
 #define RTPG_ANIM_DISPOSE_NONE 0u
 #define RTPG_ANIM_BLEND_SOURCE 0u
 #define RTPG_ANIM_BLEND_OVER 1u
 
+#if POSTGIS_GDAL_VERSION >= 31200
 static const uint8_t rtpg_png_sig[RTPG_PNG_SIG_LEN] = {
 	0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a
 };
@@ -41,6 +44,7 @@ static const uint8_t rtpg_png_iend[12] = {
 	'I', 'E', 'N', 'D',
 	0xae, 0x42, 0x60, 0x82
 };
+#endif
 
 typedef enum {
 	RTPG_ANIM_APNG = 0,
@@ -79,7 +83,6 @@ typedef struct {
 	uint8_t *prev_pixels;
 	bool apng_promoted_alpha;
 	bool webp_lossy;
-	bool has_user_zlevel;
 	int n_user_opts;
 	char **user_opts;
 	char **gdal_opts_frame0;
@@ -91,6 +94,7 @@ typedef struct {
 	uint32_t len;
 } rtpg_chunk_span;
 
+#if POSTGIS_GDAL_VERSION >= 31200
 typedef struct {
 	size_t ihdr_offset;
 	rtpg_chunk_span *pre_idat;
@@ -98,6 +102,7 @@ typedef struct {
 	rtpg_chunk_span *idats;
 	size_t n_idats;
 } rtpg_png_parsed;
+#endif
 
 typedef struct {
 	rtpg_chunk_span *chunks;
@@ -106,6 +111,7 @@ typedef struct {
 	bool has_alpha;
 } rtpg_webp_parsed;
 
+#if POSTGIS_GDAL_VERSION >= 31200
 static uint32_t rtpg_png_crc_table[256];
 static bool rtpg_png_crc_ready = false;
 
@@ -157,6 +163,7 @@ rtpg_write_be16(uint8_t *p, uint16_t v)
 	p[0] = (uint8_t)(v >> 8);
 	p[1] = (uint8_t)v;
 }
+#endif
 
 static inline uint32_t
 rtpg_read_le32(const uint8_t *p)
@@ -182,6 +189,7 @@ rtpg_write_le24(uint8_t *p, uint32_t v)
 	p[2] = (uint8_t)(v >> 16);
 }
 
+#if POSTGIS_GDAL_VERSION >= 31200
 static uint32_t
 rtpg_gcd_u32(uint32_t a, uint32_t b)
 {
@@ -193,6 +201,7 @@ rtpg_gcd_u32(uint32_t a, uint32_t b)
 	}
 	return a;
 }
+#endif
 
 static const char *
 rtpg_anim_name(rtpg_anim_kind kind)
@@ -214,6 +223,7 @@ rtpg_anim_validate_delay(rtpg_anim_kind kind, rtpg_anim_state *state, PG_FUNCTIO
 
 	if (kind == RTPG_ANIM_APNG)
 	{
+#if POSTGIS_GDAL_VERSION >= 31200
 		uint32_t g, num, den;
 
 		if (PG_ARGISNULL(2) || (delay = PG_GETARG_INT32(2)) < 1)
@@ -226,6 +236,7 @@ rtpg_anim_validate_delay(rtpg_anim_kind kind, rtpg_anim_state *state, PG_FUNCTIO
 		*delay_ms_out = (uint32_t)delay;
 		*delay_num_out = (uint16_t)num;
 		*delay_den_out = (uint16_t)den;
+#endif
 	}
 	else
 	{
@@ -391,7 +402,6 @@ rtpg_anim_init_options(rtpg_anim_state *state, MemoryContext ctx, char **opts, i
 {
 	bool has_webp_lossless = false;
 	bool webp_lossy = false;
-	bool has_zlevel = false;
 
 	state->n_user_opts = n_opts;
 	if (n_opts > 0)
@@ -415,14 +425,9 @@ rtpg_anim_init_options(rtpg_anim_state *state, MemoryContext ctx, char **opts, i
 			else
 				webp_lossy = false;
 		}
-		else if (pg_strncasecmp(opts[i], "ZLEVEL=", 7) == 0)
-		{
-			has_zlevel = true;
-		}
 	}
 
 	state->webp_lossy = (state->kind == RTPG_ANIM_WEBP) ? webp_lossy : false;
-	state->has_user_zlevel = has_zlevel;
 
 	if (state->kind == RTPG_ANIM_WEBP)
 	{
@@ -432,9 +437,8 @@ rtpg_anim_init_options(rtpg_anim_state *state, MemoryContext ctx, char **opts, i
 	}
 	else
 	{
-		const char *extra = has_zlevel ? NULL : "ZLEVEL=9";
 		state->gdal_opts_frame0 = rtpg_anim_build_opts(ctx, state->user_opts, n_opts, NULL);
-		state->gdal_opts_delta = rtpg_anim_build_opts(ctx, state->user_opts, n_opts, extra);
+		state->gdal_opts_delta = state->gdal_opts_frame0;
 	}
 }
 
@@ -779,6 +783,7 @@ rtpg_anim_try_coalesce_duplicate(rtpg_anim_state *state, uint32_t delay_ms)
 	}
 	else
 	{
+#if POSTGIS_GDAL_VERSION >= 31200
 		uint64_t sum = (uint64_t)prev->delay_ms + (uint64_t)delay_ms;
 		uint32_t g, num, den;
 
@@ -793,6 +798,9 @@ rtpg_anim_try_coalesce_duplicate(rtpg_anim_state *state, uint32_t delay_ms)
 		prev->delay_num = (uint16_t)num;
 		prev->delay_den = (uint16_t)den;
 		return true;
+#else
+		return false;
+#endif
 	}
 }
 
@@ -996,105 +1004,119 @@ rtpg_anim_transfn(PG_FUNCTION_ARGS, rtpg_anim_kind kind, bool with_options)
 			rect_pixels = (size_t)sub_w * sub_h;
 			unchanged_in_rect = rect_pixels - changed_count;
 
-			cand1 = rtpg_anim_encode_sub(state, context, cur_planes,
-						     min_x, min_y, sub_w, sub_h,
-						     state->apng_promoted_alpha, false, NULL,
-						     RTPG_ANIM_BLEND_SOURCE,
-						     delay_ms, delay_num, delay_den,
-						     state->gdal_opts_delta);
-
-			if (!state->webp_lossy && all_changed_opaque && unchanged_in_rect > 0)
+			if (kind == RTPG_ANIM_APNG && !state->webp_lossy &&
+			    all_changed_opaque && unchanged_in_rect * 2 >= rect_pixels &&
+			    (num_bands == 2 || num_bands == 4 || state->apng_promoted_alpha))
 			{
-				if (kind == RTPG_ANIM_WEBP)
-				{
-					bool add_alpha = (num_bands == 3);
-					cand2 = rtpg_anim_encode_sub(state, context, cur_planes,
-								     min_x, min_y, sub_w, sub_h,
-								     add_alpha, true, prev_planes,
-								     RTPG_ANIM_BLEND_OVER,
-								     delay_ms, delay_num, delay_den,
-								     state->gdal_opts_delta);
-					if (cand2->size < cand1->size)
-					{
-						pfree(cand1);
-						frame = cand2;
-					}
-					else
-					{
-						pfree(cand2);
-						frame = cand1;
-					}
-				}
-				else if (num_bands == 2 || num_bands == 4 || state->apng_promoted_alpha)
-				{
-					cand2 = rtpg_anim_encode_sub(state, context, cur_planes,
-								     min_x, min_y, sub_w, sub_h,
-								     state->apng_promoted_alpha, true, prev_planes,
-								     RTPG_ANIM_BLEND_OVER,
-								     delay_ms, delay_num, delay_den,
-								     state->gdal_opts_delta);
-					if (cand2->size < cand1->size)
-					{
-						pfree(cand1);
-						frame = cand2;
-					}
-					else
-					{
-						pfree(cand2);
-						frame = cand1;
-					}
-				}
-				else if (!state->has_nodata &&
-					 list_length(state->frames) == 1 &&
-					 unchanged_in_rect * 10 >= rect_pixels * 2)
-				{
-					cand2 = rtpg_anim_encode_sub(state, context, cur_planes,
-								     min_x, min_y, sub_w, sub_h,
-								     true, true, prev_planes,
-								     RTPG_ANIM_BLEND_OVER,
-								     delay_ms, delay_num, delay_den,
-								     state->gdal_opts_delta);
-					if (cand2->size * 10 < cand1->size * 9)
-					{
-						rtpg_anim_frame *old_f0 = (rtpg_anim_frame *)linitial(state->frames);
-						rtpg_anim_frame *new_f0;
+				frame = rtpg_anim_encode_sub(state, context, cur_planes,
+							     min_x, min_y, sub_w, sub_h,
+							     state->apng_promoted_alpha, true, prev_planes,
+							     RTPG_ANIM_BLEND_OVER,
+							     delay_ms, delay_num, delay_den,
+							     state->gdal_opts_delta);
+			}
+			else
+			{
+				cand1 = rtpg_anim_encode_sub(state, context, cur_planes,
+							     min_x, min_y, sub_w, sub_h,
+							     state->apng_promoted_alpha, false, NULL,
+							     RTPG_ANIM_BLEND_SOURCE,
+							     delay_ms, delay_num, delay_den,
+							     state->gdal_opts_delta);
 
-						new_f0 = rtpg_anim_encode_sub(state, context, prev_planes,
-									      0, 0, width, height,
-									      true, false, NULL,
-									      RTPG_ANIM_BLEND_SOURCE,
-									      old_f0->delay_ms,
-									      old_f0->delay_num,
-									      old_f0->delay_den,
-									      state->gdal_opts_delta);
-						if (new_f0->size > old_f0->size &&
-						    new_f0->size - old_f0->size > MaxAllocSize - state->total_size)
+				if (!state->webp_lossy && all_changed_opaque && unchanged_in_rect > 0)
+				{
+					if (kind == RTPG_ANIM_WEBP)
+					{
+						bool add_alpha = (num_bands == 3);
+						cand2 = rtpg_anim_encode_sub(state, context, cur_planes,
+									     min_x, min_y, sub_w, sub_h,
+									     add_alpha, true, prev_planes,
+									     RTPG_ANIM_BLEND_OVER,
+									     delay_ms, delay_num, delay_den,
+									     state->gdal_opts_delta);
+						if (cand2->size < cand1->size)
 						{
-							pfree(new_f0);
-							pfree(cand2);
-							frame = cand1;
+							pfree(cand1);
+							frame = cand2;
 						}
 						else
 						{
-							state->total_size = (state->total_size - old_f0->size) + new_f0->size;
-							lfirst(list_head(state->frames)) = new_f0;
-							pfree(old_f0);
+							pfree(cand2);
+							frame = cand1;
+						}
+					}
+					else if (num_bands == 2 || num_bands == 4 || state->apng_promoted_alpha)
+					{
+						cand2 = rtpg_anim_encode_sub(state, context, cur_planes,
+									     min_x, min_y, sub_w, sub_h,
+									     state->apng_promoted_alpha, true, prev_planes,
+									     RTPG_ANIM_BLEND_OVER,
+									     delay_ms, delay_num, delay_den,
+									     state->gdal_opts_delta);
+						if (cand2->size < cand1->size)
+						{
 							pfree(cand1);
-							state->apng_promoted_alpha = true;
 							frame = cand2;
+						}
+						else
+						{
+							pfree(cand2);
+							frame = cand1;
+						}
+					}
+					else if (!state->has_nodata &&
+						 list_length(state->frames) == 1 &&
+						 unchanged_in_rect * 10 >= rect_pixels * 2)
+					{
+						cand2 = rtpg_anim_encode_sub(state, context, cur_planes,
+									     min_x, min_y, sub_w, sub_h,
+									     true, true, prev_planes,
+									     RTPG_ANIM_BLEND_OVER,
+									     delay_ms, delay_num, delay_den,
+									     state->gdal_opts_delta);
+						if (cand2->size * 10 < cand1->size * 9)
+						{
+							rtpg_anim_frame *old_f0 = (rtpg_anim_frame *)linitial(state->frames);
+							rtpg_anim_frame *new_f0;
+
+							new_f0 = rtpg_anim_encode_sub(state, context, prev_planes,
+										      0, 0, width, height,
+										      true, false, NULL,
+										      RTPG_ANIM_BLEND_SOURCE,
+										      old_f0->delay_ms,
+										      old_f0->delay_num,
+										      old_f0->delay_den,
+										      state->gdal_opts_delta);
+							if (new_f0->size > old_f0->size &&
+							    new_f0->size - old_f0->size > MaxAllocSize - state->total_size)
+							{
+								pfree(new_f0);
+								pfree(cand2);
+								frame = cand1;
+							}
+							else
+							{
+								state->total_size = (state->total_size - old_f0->size) + new_f0->size;
+								lfirst(list_head(state->frames)) = new_f0;
+								pfree(old_f0);
+								pfree(cand1);
+								state->apng_promoted_alpha = true;
+								frame = cand2;
+							}
+						}
+						else
+						{
+							pfree(cand2);
+							frame = cand1;
 						}
 					}
 					else
-					{
-						pfree(cand2);
 						frame = cand1;
-					}
 				}
 				else
 					frame = cand1;
 			}
-			else
-				frame = cand1;
 
 			rtpg_anim_update_prev(state, cur_planes, min_x, min_y, max_x, max_y);
 		}
@@ -1117,6 +1139,7 @@ rtpg_anim_transfn(PG_FUNCTION_ARGS, rtpg_anim_kind kind, bool with_options)
 	PG_RETURN_POINTER(state);
 }
 
+#if POSTGIS_GDAL_VERSION >= 31200
 static uint8_t *
 rtpg_png_write_chunk(uint8_t *dst, const char type[4], const uint8_t *payload, uint32_t len)
 {
@@ -1328,10 +1351,12 @@ rtpg_apng_assemble(rtpg_anim_state *state)
 				const uint8_t *idat_payload = f->data + parsed[idx].idats[i].offset + 8;
 				uint32_t crc;
 
+				static const uint8_t fdat_tag[4] = {'f', 'd', 'A', 'T'};
+
 				if (seq == UINT32_MAX)
 					elog(ERROR, "ST_AsAPNG sequence number overflow");
 				rtpg_write_be32(dst, idat_len + 4);
-				memcpy(dst + 4, "fdAT", 4);
+				memcpy(dst + 4, fdat_tag, 4);
 				rtpg_write_be32(dst + 8, seq++);
 				memcpy(dst + 12, idat_payload, idat_len);
 				crc = rtpg_png_crc32(dst + 4, (size_t)idat_len + 8);
@@ -1343,8 +1368,7 @@ rtpg_apng_assemble(rtpg_anim_state *state)
 	}
 
 	memcpy(dst, rtpg_png_iend, sizeof(rtpg_png_iend));
-	dst += sizeof(rtpg_png_iend);
-	Assert((size_t)(dst - (uint8_t *)VARDATA(result)) == out_size);
+	Assert((size_t)((dst + sizeof(rtpg_png_iend)) - (uint8_t *)VARDATA(result)) == out_size);
 
 	for (int k = 0; k < nframes; k++)
 	{
@@ -1355,6 +1379,7 @@ rtpg_apng_assemble(rtpg_anim_state *state)
 
 	return result;
 }
+#endif /* POSTGIS_GDAL_VERSION >= 31200 */
 
 static void
 rtpg_webp_parse(const uint8_t *data, size_t size, rtpg_webp_parsed *out)
@@ -1538,22 +1563,46 @@ PG_FUNCTION_INFO_V1(RASTER_asAPNG_transfn);
 Datum
 RASTER_asAPNG_transfn(PG_FUNCTION_ARGS)
 {
+#if POSTGIS_GDAL_VERSION < 31200
+	elog(
+	    ERROR,
+	    "The GDAL version this PostGIS binary was compiled against (%d) doesn't support 'ST_AsAPNG' function (3.12.0+ required)",
+	    POSTGIS_GDAL_VERSION);
+	PG_RETURN_NULL();
+#else
 	return rtpg_anim_transfn(fcinfo, RTPG_ANIM_APNG, false);
+#endif
 }
 
 PG_FUNCTION_INFO_V1(RASTER_asAPNG_opts_transfn);
 Datum
 RASTER_asAPNG_opts_transfn(PG_FUNCTION_ARGS)
 {
+#if POSTGIS_GDAL_VERSION < 31200
+	elog(
+	    ERROR,
+	    "The GDAL version this PostGIS binary was compiled against (%d) doesn't support 'ST_AsAPNG' function (3.12.0+ required)",
+	    POSTGIS_GDAL_VERSION);
+	PG_RETURN_NULL();
+#else
 	return rtpg_anim_transfn(fcinfo, RTPG_ANIM_APNG, true);
+#endif
 }
 
 PG_FUNCTION_INFO_V1(RASTER_asAPNG_finalfn);
 Datum
 RASTER_asAPNG_finalfn(PG_FUNCTION_ARGS)
 {
+#if POSTGIS_GDAL_VERSION < 31200
+	elog(
+	    ERROR,
+	    "The GDAL version this PostGIS binary was compiled against (%d) doesn't support 'ST_AsAPNG' function (3.12.0+ required)",
+	    POSTGIS_GDAL_VERSION);
+	PG_RETURN_NULL();
+#else
 	rtpg_anim_state *state = (rtpg_anim_state *)PG_GETARG_POINTER(0);
 	PG_RETURN_BYTEA_P(rtpg_apng_assemble(state));
+#endif
 }
 
 PG_FUNCTION_INFO_V1(RASTER_asWebP_transfn);

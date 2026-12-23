@@ -12,6 +12,7 @@
 
 POSTGIS_GEOS_VERSION=@POSTGIS_GEOS_VERSION@
 POSTGIS_GDAL_VERSION=@POSTGIS_GDAL_VERSION@
+POSTGIS_PROJ_VERSION=@POSTGIS_PROJ_VERSION@
 INTERRUPTTESTS=@INTERRUPTTESTS@
 
 override RUNTESTFLAGS := $(RUNTESTFLAGS) --raster
@@ -64,6 +65,7 @@ RASTER_TEST_PROPS = \
 	$(top_srcdir)/raster/test/regress/rt_isempty \
 	$(top_srcdir)/raster/test/regress/rt_hasnoband \
 	$(top_srcdir)/raster/test/regress/rt_metadata \
+	$(top_srcdir)/raster/test/regress/rt_rastertoworld \
 	$(top_srcdir)/raster/test/regress/rt_rastertoworldcoord \
 	$(top_srcdir)/raster/test/regress/rt_worldtorastercoord \
 	$(top_srcdir)/raster/test/regress/rt_convexhull \
@@ -75,8 +77,11 @@ RASTER_TEST_BANDPROPS = \
 	$(top_srcdir)/raster/test/regress/rt_pixelaspolygons \
 	$(top_srcdir)/raster/test/regress/rt_pixelaspoints \
 	$(top_srcdir)/raster/test/regress/rt_pixelascentroids \
+	$(top_srcdir)/raster/test/regress/rt_pixeltable \
 	$(top_srcdir)/raster/test/regress/rt_setvalues_array \
 	$(top_srcdir)/raster/test/regress/rt_setvalues_raster \
+	$(top_srcdir)/raster/test/regress/rt_draw \
+	$(top_srcdir)/raster/test/regress/rt_composite \
 	$(top_srcdir)/raster/test/regress/rt_summarystats \
 	$(top_srcdir)/raster/test/regress/rt_count \
 	$(top_srcdir)/raster/test/regress/rt_parallel_agg \
@@ -101,9 +106,9 @@ RASTER_TEST_UTILITY = \
 	$(top_srcdir)/raster/test/regress/rt_fromgdalraster \
 	$(top_srcdir)/raster/test/regress/rt_asgdalraster \
 	$(top_srcdir)/raster/test/regress/rt_astiff \
+	$(top_srcdir)/raster/test/regress/rt_astiffpages \
 	$(top_srcdir)/raster/test/regress/rt_asjpeg \
 	$(top_srcdir)/raster/test/regress/rt_aspng \
-	$(top_srcdir)/raster/test/regress/rt_asapng \
 	$(top_srcdir)/raster/test/regress/rt_reclass \
 	$(top_srcdir)/raster/test/regress/rt_reclassexact \
 	$(top_srcdir)/raster/test/regress/rt_gdalwarp \
@@ -115,6 +120,7 @@ RASTER_TEST_UTILITY = \
 	$(top_srcdir)/raster/test/regress/rt_asrasteragg \
 	$(top_srcdir)/raster/test/regress/rt_dumpvalues \
 	$(top_srcdir)/raster/test/regress/rt_makeemptycoverage \
+	$(top_srcdir)/raster/test/regress/rt_makeemptyraster_geom \
 	$(top_srcdir)/raster/test/regress/rt_createoverview
 
 RASTER_TEST_MAPALGEBRA = \
@@ -129,6 +135,8 @@ RASTER_TEST_MAPALGEBRA = \
 	$(top_srcdir)/raster/test/regress/rt_clip \
 	$(top_srcdir)/raster/test/regress/rt_mapalgebra \
 	$(top_srcdir)/raster/test/regress/rt_mapalgebra_expr \
+	$(top_srcdir)/raster/test/regress/rt_mapalgebra_multi \
+	$(top_srcdir)/raster/test/regress/rt_mapalgebra_rasters \
 	$(top_srcdir)/raster/test/regress/rt_mapalgebra_mask \
 	$(top_srcdir)/raster/test/regress/rt_union \
 	$(top_srcdir)/raster/test/regress/rt_invdistweight4ma \
@@ -136,6 +144,8 @@ RASTER_TEST_MAPALGEBRA = \
 	$(top_srcdir)/raster/test/regress/rt_4ma \
 	$(top_srcdir)/raster/test/regress/rt_setvalues_geomval \
 	$(top_srcdir)/raster/test/regress/rt_elevation_functions \
+	$(top_srcdir)/raster/test/regress/rt_castshadow \
+	$(top_srcdir)/raster/test/regress/rt_skyviewfactor \
 	$(top_srcdir)/raster/test/regress/rt_sharpen \
 	$(top_srcdir)/raster/test/regress/rt_colormap \
 	$(top_srcdir)/raster/test/regress/rt_grayscale
@@ -249,8 +259,18 @@ ifeq ($(shell expr "$(POSTGIS_GDAL_VERSION)" ">=" 31100),1)
         $(top_srcdir)/raster/test/regress/loader/OverviewNoDataFloat16
 endif
 
+ifeq ($(shell expr "$(POSTGIS_GDAL_VERSION)" ">=" 31200),1)
+    TESTS += \
+        $(top_srcdir)/raster/test/regress/rt_asapng
+endif
+
 HAVE_GDAL_WEBP := $(shell gdalinfo --format WEBP >/dev/null 2>&1 && echo yes)
 ifeq ($(HAVE_GDAL_WEBP),yes)
     TESTS += \
         $(top_srcdir)/raster/test/regress/rt_aswebp
+endif
+
+ifeq ($(shell expr "$(POSTGIS_PROJ_VERSION)" ">=" 80100),1)
+    TESTS += \
+        $(top_srcdir)/raster/test/regress/rt_sun_position
 endif

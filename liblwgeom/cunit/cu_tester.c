@@ -61,6 +61,7 @@ extern void chaikin_suite_setup(void);
 extern void catmullrom_suite_setup(void);
 extern void filterm_suite_setup(void);
 extern void minimum_bounding_circle_suite_setup(void);
+extern void inscribed_rect_suite_setup(void);
 extern void misc_suite_setup(void);
 extern void node_suite_setup(void);
 extern void out_encoded_polyline_suite_setup(void);
@@ -92,6 +93,7 @@ extern void surface_suite_setup(void);
 extern void wkb_in_suite_setup(void);
 extern void wkt_in_suite_setup(void);
 extern void wrapx_suite_setup(void);
+extern void astro_suite_setup(void);
 extern void remove_irrelevant_points_for_view_suite_setup(void);
 
 
@@ -128,6 +130,7 @@ PG_SuiteSetup setupfuncs[] = {algorithms_suite_setup,
 			      catmullrom_suite_setup,
 			      filterm_suite_setup,
 			      minimum_bounding_circle_suite_setup,
+			      inscribed_rect_suite_setup,
 			      misc_suite_setup,
 			      node_suite_setup,
 			      out_encoded_polyline_suite_setup,
@@ -160,6 +163,7 @@ PG_SuiteSetup setupfuncs[] = {algorithms_suite_setup,
 			      wkt_in_suite_setup,
 			      wkt_out_suite_setup,
 			      wrapx_suite_setup,
+			      astro_suite_setup,
 			      remove_irrelevant_points_for_view_suite_setup,
 			      NULL};
 
@@ -208,6 +212,12 @@ int main(int argc, char *argv[])
 	if (argc <= 1)
 	{
 		errCode = CU_basic_run_tests();
+		if (errCode != CUE_SUCCESS)
+		{
+			printf("    Error attempting to run tests: %d.  See CUError.h for error code list.\n", errCode);
+			CU_cleanup_registry();
+			return errCode;
+		}
 	}
 	else
 	{

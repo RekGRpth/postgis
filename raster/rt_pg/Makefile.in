@@ -47,6 +47,12 @@ OBJS = \
 	rtpg_legacy.o \
 	rtpg_spatial_relationship.o \
 	rtpg_mapalgebra.o \
+	rtpg_multiexpr.o \
+	rtpg_union.o \
+	rtpg_clip.o \
+	rtpg_reclass.o \
+	rtpg_elevation.o \
+	rtpg_horizon.o \
 	rtpg_utility.o \
 	rtpg_inout.o \
 	rtpg_wkb.o \
@@ -54,6 +60,7 @@ OBJS = \
 	rtpg_raster_properties.o \
 	rtpg_band_properties.o \
 	rtpg_pixel.o \
+	rtpg_composite.o \
 	rtpg_create.o \
 	rtpg_gdal.o \
 	rtpg_anim.o \

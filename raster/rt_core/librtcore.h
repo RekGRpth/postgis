@@ -330,6 +330,10 @@ void rt_set_handlers_options(rt_allocator allocator,
 			     rt_message_handler warning_handler,
 			     rt_options options_handler);
 
+/* Give hosts with nonlocal errors a way to own cleanup state. */
+typedef void *(*rt_cleanup_registrar)(const void *state, size_t size, void (*cleanup)(void *));
+void rt_set_cleanup_registrar(rt_cleanup_registrar registrar);
+
 /*- rt_pixtype --------------------------------------------------------*/
 
 /**
@@ -1109,6 +1113,26 @@ rt_band rt_band_reclass_exact(rt_band srcband, rt_reclassmap map, uint32_t hasno
 rt_raster rt_raster_new(uint32_t width, uint32_t height);
 
 /**
+ * Construct an empty (0-band) raster aligned to the oriented bounding rectangle
+ * of a 2D geometry at the given positive pixel sizes.
+ *
+ * Uses the edges of a 4-vertex orthogonal polygon directly and falls back to
+ * GEOSMinimumRotatedRectangle for general geometries. The column axis points
+ * along the longer edge with right-side-up handedness (ux > 0, or ux == 0 and
+ * uy >= 0), and the row axis is (uy, -ux). Dimensions are floored to stay inside
+ * the oriented rectangle and centered symmetrically. Returns a 0x0 raster for
+ * empty, degenerate, or sub-pixel geometries.
+ *
+ * @param geom : input geometry (2D coordinates are used)
+ * @param px : positive finite column pixel size
+ * @param py : positive finite row pixel size
+ * @param srid : SRID for the returned raster
+ *
+ * @return an rt_raster or NULL on error
+ */
+rt_raster rt_raster_new_from_geom(const LWGEOM *geom, double px, double py, int32_t srid);
+
+/**
  * Construct an rt_raster from a binary WKB representation
  *
  * @param wkb : an octet stream
@@ -1579,6 +1603,42 @@ rt_raster_extent_merge(rt_raster_extent_state *dst, const rt_raster_extent_state
 bool rt_raster_extent_to_geom(const rt_raster_extent_state *state, LWGEOM **geom);
 
 /**
+ * Transform a geometry from continuous 1-based raster coordinates (column, row)
+ * to world coordinates using the raster's geotransform.
+ *
+ * Input geometry must have SRID_UNKNOWN (0); output receives the raster's SRID.
+ * Non-similarity geotransforms reject geometries containing circular arcs.
+ *
+ * @param raster : the raster providing geotransform and target SRID
+ * @param geom_in : input geometry in 1-based raster coordinates (not mutated)
+ * @param geom_out : output transformed geometry
+ * @param reason : optional buffer for human-readable error message
+ * @param reason_len : size of reason buffer
+ *
+ * @return true on success, false on error
+ */
+bool
+rt_raster_raster_to_world(rt_raster raster, const LWGEOM *geom_in, LWGEOM **geom_out, char *reason, size_t reason_len);
+
+/**
+ * Transform a geometry from world coordinates to continuous 1-based raster
+ * coordinates (column, row) using the inverse of the raster's geotransform.
+ *
+ * Input geometry SRID must match the raster's SRID; output has SRID_UNKNOWN (0).
+ * Non-similarity geotransforms reject geometries containing circular arcs.
+ *
+ * @param raster : the raster providing geotransform and expected SRID
+ * @param geom_in : input geometry in world coordinates (not mutated)
+ * @param geom_out : output transformed geometry
+ * @param reason : optional buffer for human-readable error message
+ * @param reason_len : size of reason buffer
+ *
+ * @return true on success, false on error
+ */
+bool
+rt_raster_world_to_raster(rt_raster raster, const LWGEOM *geom_in, LWGEOM **geom_out, char *reason, size_t reason_len);
+
+/**
  * Retrieve a point value from the raster using a world coordinate
  * and bilinear interpolation.
  *
@@ -2038,6 +2098,115 @@ rt_raster rt_raster_gdal_rasterize(const unsigned char *wkb,
 				   char **options);
 
 /**
+ * Burn a WKB geometry across the first nvals bands of a raster in place.
+ *
+ * @param rast : target raster whose band data is modified in place
+ * @param wkb : WKB representation of the geometry to burn
+ * @param wkb_len : byte length of the WKB geometry
+ * @param nvals : number of leading bands to update (1 .. numBands)
+ * @param vals : array of nvals pixel values to write
+ * @param val_is_null : array of nvals flags; true writes band NODATA (or skips if none)
+ * @param keep_nodata : if true, skip pixels that are currently NODATA in that band
+ * @param touched : if true, enable GDAL ALL_TOUCHED=TRUE rasterization
+ *
+ * @return true on success (including empty or non-overlapping geometry/raster),
+ *   false after raising an error via rterror()
+ */
+bool rt_raster_burn_geom(rt_raster rast,
+			 const unsigned char *wkb,
+			 uint32_t wkb_len,
+			 uint32_t nvals,
+			 const double *vals,
+			 const bool *val_is_null,
+			 bool keep_nodata,
+			 bool touched);
+
+/* Blend modes for raster compositing */
+typedef enum
+{
+	RT_BLEND_OVER = 0,
+	RT_BLEND_MULTIPLY,
+	RT_BLEND_SCREEN,
+	RT_BLEND_OVERLAY,
+	RT_BLEND_SOFT_LIGHT,
+	RT_BLEND_ADD
+} rt_blend_mode;
+
+/**
+ * Parse a blend mode name (case-insensitive) into an rt_blend_mode value.
+ *
+ * Supported names: 'over', 'multiply', 'screen', 'overlay', 'soft_light', 'add'.
+ *
+ * @param str  : NUL-terminated blend mode name
+ * @param mode : output parameter receiving parsed blend mode
+ *
+ * @return true on success, false if str or mode is NULL or name is unknown
+ */
+bool rt_blend_mode_from_string(const char *str, rt_blend_mode *mode);
+
+/**
+ * Expand dst raster to the union grid extent of dst and src if src extends
+ * beyond dst. If src lies completely within dst or either raster is empty or
+ * bandless, *out_rast is set to dst without allocating a new raster.
+ *
+ * @param dst      : current canvas raster
+ * @param src      : incoming aligned layer raster
+ * @param out_rast : receives either dst (unchanged) or a newly allocated raster
+ *                   covering the union extent with dst pixels copied into place
+ *
+ * @return true on success, false after raising an error via rterror()
+ */
+bool rt_raster_composite_expand(rt_raster dst, rt_raster src, rt_raster *out_rast);
+
+/**
+ * Composite src raster onto aligned dst raster in place over their pixel
+ * intersection using the specified blend mode, opacity, and edge feathering.
+ *
+ * @param dst     : target raster modified in place
+ * @param src     : source layer raster (same alignment and SRID as dst)
+ * @param mode    : Porter-Duff / W3C blend mode
+ * @param opacity : layer opacity in [0.0, 1.0]
+ * @param feather : distance-transform edge feather width in pixels (>= 0.0)
+ *
+ * @return true on success (including empty, 0-band, or disjoint rasters),
+ *   false after raising an error via rterror()
+ */
+bool rt_raster_composite(rt_raster dst, rt_raster src, rt_blend_mode mode, double opacity, double feather);
+
+/**
+ * Burn and alpha-blend a WKB geometry across the first nvals bands of rast in place.
+ *
+ * When opacity == 1.0 and antialias is false, delegates directly to rt_raster_burn_geom().
+ * Otherwise computes per-pixel coverage over the geometry's clipped pixel bounding box
+ * (at 4x4 subpixel resolution when antialias is true) and blends valid destination pixels
+ * using effective alpha = coverage * opacity.
+ *
+ * @param rast : destination raster modified in place
+ * @param wkb : OGC WKB geometry buffer (2D)
+ * @param wkb_len : byte length of the WKB geometry
+ * @param nvals : number of leading bands to update (1 .. numBands)
+ * @param vals : array of nvals pixel values to blend/write
+ * @param val_is_null : array of nvals flags; true writes band NODATA when alpha >= 0.5
+ * @param keep_nodata : if true, skip pixels that are currently NODATA in that band
+ * @param touched : if true, enable GDAL ALL_TOUCHED=TRUE rasterization
+ * @param opacity : finite blend factor in [0.0, 1.0]
+ * @param antialias : if true, supersample 4x4 subpixels per destination pixel
+ *
+ * @return true on success (including empty or non-overlapping geometry/raster),
+ *   false after raising an error via rterror()
+ */
+bool rt_raster_burn_geom_blend(rt_raster rast,
+			       const unsigned char *wkb,
+			       uint32_t wkb_len,
+			       uint32_t nvals,
+			       const double *vals,
+			       const bool *val_is_null,
+			       bool keep_nodata,
+			       bool touched,
+			       double opacity,
+			       bool antialias);
+
+/**
  * Return whether the rasters intersect. Errors are raised with rterror().
  *
  * @param rast1 : the first raster whose band will be tested
@@ -2261,6 +2430,35 @@ bool rt_raster_iterator(rt_iterator itrset,
 			int (*callback)(rt_iterator_arg arg, void *userarg, double *value, int *nodata),
 			rt_raster *rtnraster);
 
+typedef struct rt_raster_grid_t *rt_raster_grid;
+struct rt_raster_grid_t {
+	uint32_t count;
+	uint16_t width;
+	uint16_t height;
+	rt_raster extent;
+	rt_band *bands;
+	int *band_width;
+	int *band_height;
+	bool *hasnodata;
+	int64_t *offset_x;
+	int64_t *offset_y;
+};
+
+/**
+ * Validate alignment, compute output extent, and resolve band offsets for N rasters.
+ * Sets *rtngrid to NULL when the resulting extent is empty or NULL.
+ *
+ * @return true on success, false on error
+ */
+bool rt_raster_grid_init(rt_iterator itrset,
+			 uint16_t itrcount,
+			 rt_extenttype extenttype,
+			 rt_raster customextent,
+			 const char *caller,
+			 rt_raster_grid *rtngrid);
+
+void rt_raster_grid_destroy(rt_raster_grid grid);
+
 /**
  * Returns a new raster with up to four 8BUI bands (RGBA) from
  * applying a colormap to the user-specified band of the
@@ -2328,6 +2526,115 @@ bool rt_band_edge_detect(rt_band src,
 			 double high_threshold,
 			 bool *overflowed,
 			 bool *nodata_1bb);
+
+typedef enum {
+	RT_ELEV_SLOPE = 0,
+	RT_ELEV_ASPECT,
+	RT_ELEV_HILLSHADE,
+	RT_ELEV_TPI,
+	RT_ELEV_TRI,
+	RT_ELEV_ROUGHNESS
+} rt_elevation_op;
+
+typedef enum {
+	RT_ELEV_UNITS_DEGREES = 0,
+	RT_ELEV_UNITS_RADIANS,
+	RT_ELEV_UNITS_PERCENT
+} rt_elevation_units;
+
+typedef struct {
+	rt_elevation_op op;
+	rt_elevation_units units;
+	double scale;
+	double azimuth;
+	double altitude;
+	double max_bright;
+	bool interpolate_nodata;
+	bool multidirectional;
+} rt_elevation_params;
+
+/**
+ * Compute a 3x3 DEM elevation derivative (slope, aspect, hillshade, TPI, TRI, or roughness).
+ *
+ * @return true on success, false on division by zero, 1BB+NODATA, error, or interrupt
+ */
+bool rt_band_elevation(rt_band src,
+		       rt_band dst,
+		       const double gt[6],
+		       const rt_elevation_params *params,
+		       bool *div_zero,
+		       bool *nodata_1bb);
+
+/**
+ * Compute a 3x3 DEM elevation derivative onto a custom-extent destination band
+ * mapped via dst(dx, dy) -> src(off_x + dx*step_xx + dy*step_yx, off_y + dx*step_xy + dy*step_yy).
+ *
+ * @return true on success, false on division by zero, 1BB+NODATA, error, or interrupt
+ */
+bool rt_band_elevation_extent(rt_band src,
+			      rt_band dst,
+			      const double gt[6],
+			      int64_t off_x,
+			      int64_t off_y,
+			      int step_xx,
+			      int step_xy,
+			      int step_yx,
+			      int step_yy,
+			      const rt_elevation_params *params,
+			      bool *div_zero,
+			      bool *nodata_1bb);
+
+/**
+ * Compute directional cast-shadow illumination on an elevation band by marching
+ * rays along azimuth (degrees clockwise from North) up to max_distance (NULL
+ * for full raster diagonal). Output values are in [0, max_bright], with
+ * smoothstep transition over [horizon_deg - penumbra, horizon_deg + penumbra]
+ * when penumbra > 0.
+ *
+ * @param src : source elevation band
+ * @param dst : destination output band (same dimensions as src)
+ * @param gt : 6-element geotransform matrix of src/dst raster
+ * @param azimuth : sun azimuth in degrees clockwise from North
+ * @param altitude : sun elevation angle in degrees [0, 90]
+ * @param max_bright : illuminated output value (>= 0)
+ * @param scale : horizontal-to-vertical unit scale (> 0)
+ * @param penumbra : half-width of angular penumbra transition in degrees (>= 0)
+ * @param max_distance : optional search distance in map units (NULL for full raster diagonal)
+ * @param nodata_exhausted : optional output set true if dst pixel type lacks unused NODATA
+ * @return true on success, false on invalid arguments, NODATA exhaustion, error, or interrupt
+ */
+bool rt_band_cast_shadow(rt_band src,
+			 rt_band dst,
+			 const double gt[6],
+			 double azimuth,
+			 double altitude,
+			 double max_bright,
+			 double scale,
+			 double penumbra,
+			 const double *max_distance,
+			 bool *nodata_exhausted);
+
+/**
+ * Compute multi-direction Sky-View Factor (Zaksek et al. 2011:
+ * 1 - mean(sin(horizon))) in [0, 1] on an elevation band by marching rays
+ * across `directions` evenly spaced azimuths.
+ *
+ * @param src : source elevation band
+ * @param dst : destination output band (same dimensions as src)
+ * @param gt : 6-element geotransform matrix of src/dst raster
+ * @param directions : number of azimuthal directions (>= 1)
+ * @param max_distance : optional search distance in map units (NULL for full raster diagonal)
+ * @param scale : horizontal-to-vertical unit scale (> 0)
+ * @param nodata_exhausted : optional output set true if dst pixel type lacks unused NODATA
+ * @return true on success, false on invalid arguments, NODATA exhaustion, error, or interrupt
+ */
+bool rt_band_sky_view_factor(rt_band src,
+			     rt_band dst,
+			     const double gt[6],
+			     int32_t directions,
+			     const double *max_distance,
+			     double scale,
+			     bool *nodata_exhausted);
 
 #if POSTGIS_GEOS_VERSION >= 31400
 /**
@@ -2478,6 +2785,7 @@ int rt_util_gdal_configured(void);
 	register all GDAL drivers
 */
 int rt_util_gdal_register_all(int force_register_all);
+void rt_util_gdal_destroy_driver_manager(void);
 
 /*
 	is the driver registered?
@@ -2527,15 +2835,15 @@ bool rt_util_hsv_to_rgb(double hsv[3], double rgb[3]);
 	helper macros for consistent floating point equality checks.
 	NaN equals NaN for NODATA support.
 */
-#define FLT_NEQ(x, y) ((x != y) && !(isnan(x) && isnan(y)) && (fabs(x - y) > FLT_EPSILON))
-#define FLT_EQ(x, y) ((x == y) || (isnan(x) && isnan(y)) || (fabs(x - y) <= FLT_EPSILON))
-#define DBL_NEQ(x, y) ((x != y) && !(isnan(x) && isnan(y)) && (fabs(x - y) > DBL_EPSILON))
-#define DBL_EQ(x, y) ((x == y) || (isnan(x) && isnan(y)) || (fabs(x - y) <= DBL_EPSILON))
+#define FLT_NEQ(x, y) (((x) != (y)) && !(isnan(x) && isnan(y)) && (fabs((x) - (y)) > FLT_EPSILON))
+#define FLT_EQ(x, y) (((x) == (y)) || (isnan(x) && isnan(y)) || (fabs((x) - (y)) <= FLT_EPSILON))
+#define DBL_NEQ(x, y) (((x) != (y)) && !(isnan(x) && isnan(y)) && (fabs((x) - (y)) > DBL_EPSILON))
+#define DBL_EQ(x, y) (((x) == (y)) || (isnan(x) && isnan(y)) || (fabs((x) - (y)) <= DBL_EPSILON))
 
 /*
 	helper macro for symmetrical rounding
 */
-#define ROUND(x, y) (((x > 0.0) ? floor((x * pow(10, y) + 0.5)) : ceil((x * pow(10, y) - 0.5))) / pow(10, y))
+#define ROUND(x, y) ((((x) > 0.0) ? floor(((x) * pow(10, y) + 0.5)) : ceil(((x) * pow(10, y) - 0.5))) / pow(10, y))
 
 /**
  * Struct definitions

@@ -35,4 +35,47 @@
 
 #include "librtcore.h"
 
+#ifndef RT_MAX_ALLOC_SIZE
+#define RT_MAX_ALLOC_SIZE 0x3fffffffUL
+#endif
+
+bool rt_band_read_samples(rt_band src,
+			  double **vals_out,
+			  uint8_t **valid_out,
+			  bool *any_missing_out,
+			  bool *all_nodata_out,
+			  bool *all_finite_out,
+			  double *bmin_out,
+			  double *bmax_out);
+
+bool rt_band_write_masked(rt_band dst,
+			  const double *vals,
+			  const uint8_t *valid,
+			  bool any_missing,
+			  bool all_nodata,
+			  bool *nodata_exhausted);
+
+void *rt_register_cleanup(void *state, size_t size, void (*cleanup)(void *));
+
+typedef struct rt_gdal_cleanup_node rt_gdal_cleanup_node;
+struct rt_gdal_cleanup_node {
+	void (*cleanup)(void *arg);
+	void *arg;
+	rt_gdal_cleanup_node *prev;
+	rt_gdal_cleanup_node *next;
+	bool registered;
+};
+
+void rt_util_gdal_register_open_cleanup(rt_gdal_cleanup_node *node, void (*cleanup)(void *), void *arg);
+void rt_util_gdal_unregister_open_cleanup(rt_gdal_cleanup_node *node);
+
+/* Returns 1 on success, 0 on invalid/degenerate grid, -1 on interrupt. */
+int rt_raster_compute_skewed_grid(rt_envelope extent,
+				  double skew[2],
+				  double scale[2],
+				  double *ulx_out,
+				  double *uly_out,
+				  int *width_out,
+				  int *height_out);
+
 #endif /* LIBRTCORE_INTERNAL_H_INCLUDED */

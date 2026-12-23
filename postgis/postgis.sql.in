@@ -4780,6 +4780,17 @@ CREATE OR REPLACE FUNCTION ST_MaximumInscribedCircle(geometry, OUT center geomet
 	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
 	_COST_HIGH;
 
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_MaximumInscribedRectangle(
+	geom geometry,
+	aspect_ratio double precision DEFAULT NULL,
+	angle double precision DEFAULT NULL
+)
+	RETURNS geometry
+	AS 'MODULE_PATHNAME', 'ST_MaximumInscribedRectangle'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE
+	_COST_HIGH;
+
 -- Availability: 3.4.0
 CREATE OR REPLACE FUNCTION ST_LargestEmptyCircle(geom geometry, tolerance float8 DEFAULT 0.0, boundary geometry DEFAULT 'POINT EMPTY'::geometry, OUT center geometry, OUT nearest geometry, OUT radius double precision)
 	AS 'MODULE_PATHNAME', 'ST_LargestEmptyCircle'
@@ -5884,6 +5895,29 @@ CREATE OR REPLACE FUNCTION ST_GeometricMedoid(geom geometry)
 	AS 'MODULE_PATHNAME', 'ST_GeometricMedoid'
 	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
 	_COST_HIGH;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_SunPosition(
+	geom geometry,
+	ts timestamptz,
+	OUT azimuth double precision,
+	OUT altitude double precision
+)
+	AS 'MODULE_PATHNAME', 'LWGEOM_sun_position'
+	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
+	_COST_MEDIUM;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_MoonPosition(
+	geom geometry,
+	ts timestamptz,
+	OUT azimuth double precision,
+	OUT altitude double precision,
+	OUT illumination double precision
+)
+	AS 'MODULE_PATHNAME', 'LWGEOM_moon_position'
+	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
+	_COST_MEDIUM;
 
 -- PostGIS equivalent function: IsRing(geometry)
 CREATE OR REPLACE FUNCTION ST_IsRing(geometry)

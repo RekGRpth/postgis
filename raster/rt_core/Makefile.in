@@ -41,10 +41,13 @@ RT_OBJS = \
 	rt_util.o \
 	rt_spatial_relationship.o \
 	rt_mapalgebra.o \
+	rt_elevation.o \
+	rt_horizon.o \
 	rt_geometry.o \
 	rt_statistics.o \
 	rt_pixel.o \
 	rt_warp.o \
+	rt_composite.o \
 	rt_gdal.o \
 	rt_band.o \
 	rt_raster.o \

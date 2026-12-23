@@ -74,6 +74,7 @@ SA_OBJS = \
 	lwmline.o \
 	lwmpoly.o \
 	lwboundingcircle.o \
+	lwgeom_inscribed_rect.o \
 	lwcollection.o \
 	lwcircstring.o \
 	lwcompound.o \
@@ -142,7 +143,8 @@ SA_OBJS = \
 	lwkmeans.o \
 	varint.o \
 	lwgeom_remove_irrelevant_points_for_view.o \
-	lwgeom_remove_holes.o
+	lwgeom_remove_holes.o \
+	lwastro.o
 
 NM_OBJS = \
 	lwspheroid.o
