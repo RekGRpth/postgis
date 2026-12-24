@@ -16,8 +16,11 @@
 #ifndef _LWGEOM_PG_H
 #define _LWGEOM_PG_H 1
 
+#include <stdarg.h>
+
 #include "postgres.h"
 #include "fmgr.h"
+#include "lib/stringinfo.h"
 #include "catalog/namespace.h" /* For TypenameGetTypid */
 #include "catalog/pg_type_d.h" /* For TypenameGetTypid */
 #include "utils/geo_decls.h"
@@ -116,24 +119,27 @@ void pg_install_lwgeom_handlers(void);
 /* Debugging macros */
 #if POSTGIS_DEBUG_LEVEL > 0
 
+static inline int
+postgis_debug_elevel(int level)
+{ return (level < 1 || level > 5) ? DEBUG5 : (LOG - level); }
+
+static inline bool
+postgis_debug_start(int level)
+{ return POSTGIS_DEBUG_LEVEL >= level && errstart(postgis_debug_elevel(level), TEXTDOMAIN); }
+
 /* Display a simple message at NOTICE level */
 /* from PgSQL utils/elog.h, LOG is 15, and DEBUG5 is 10 and everything else is in between */
 #define POSTGIS_DEBUG(level, msg) \
-	do \
-	{ \
-		if (POSTGIS_DEBUG_LEVEL >= level) \
-			ereport((level < 1 || level > 5) ? DEBUG5 : (LOG - level), \
-				(errmsg_internal("[%s:%s:%d] " msg, __FILE__, __func__, __LINE__))); \
-	} while (0);
+	(postgis_debug_start((level)) ? (errmsg_internal("[%s:%s:%d] %s", __FILE__, __func__, __LINE__, (msg)), \
+					 errfinish(__FILE__, __LINE__, __func__)) \
+				      : (void)0)
 
 /* Display a formatted message at NOTICE level (like printf, with variadic arguments) */
 #define POSTGIS_DEBUGF(level, msg, ...) \
-	do \
-	{ \
-		if (POSTGIS_DEBUG_LEVEL >= level) \
-			ereport((level < 1 || level > 5) ? DEBUG5 : (LOG - level), \
-				(errmsg_internal("[%s:%s:%d] " msg, __FILE__, __func__, __LINE__, __VA_ARGS__))); \
-	} while (0);
+	(postgis_debug_start((level)) \
+	     ? (errmsg_internal("[%s:%s:%d] " msg, __FILE__, __func__, __LINE__, __VA_ARGS__), \
+		errfinish(__FILE__, __LINE__, __func__)) \
+	     : (void)0)
 
 #else /* POSTGIS_DEBUG_LEVEL */
 
@@ -159,17 +165,21 @@ bool postgis_guc_find_option(const char *name);
 
 extern void pg_parser_errhint(LWGEOM_PARSER_RESULT *lwg_parser_result);
 
-#define PG_PARSER_ERROR(lwg_parser_result) \
-	do \
-	{ \
-		pg_parser_errhint(&(lwg_parser_result)); \
-	} while (0);
+#define PG_PARSER_ERROR(lwg_parser_result) pg_parser_errhint(&(lwg_parser_result))
 
 /* TODO: only cancel the interrupt if inside an outer call ? */
-#define LWGEOM_INIT() \
-	{ \
-		lwgeom_cancel_interrupt(); \
-	}
+#define LWGEOM_INIT() lwgeom_cancel_interrupt()
+
+/*
+ * Free a detoasted copy when it differs from the original Datum pointer.
+ * Based on PG_FREE_IF_COPY, accepting an explicit pointer and Datum.
+ */
+static inline void
+postgis_free_if_copy_p(void *ptrsrc, Datum ptrori)
+{
+	if ((Pointer)ptrsrc != DatumGetPointer(ptrori))
+		pfree(ptrsrc);
+}
 
 /**
  * Do two record types describe the same column layout?

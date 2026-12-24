@@ -91,52 +91,53 @@ typedef struct LWT_EDGERING_T {
   GEOSGeometry *genv;
 } LWT_EDGERING;
 
-#define LWT_EDGERING_INIT(a) { \
-  (a)->size = 0; \
-  (a)->capacity = 1; \
-  (a)->elems = lwalloc(sizeof(LWT_EDGERING_ELEM *) * (a)->capacity); \
-  (a)->env = NULL; \
-  (a)->genv = NULL; \
+static inline void
+lwt_edgering_init(LWT_EDGERING *a)
+{
+	a->size = 0;
+	a->capacity = 1;
+	a->elems = lwalloc(sizeof(LWT_EDGERING_ELEM *) * a->capacity);
+	a->env = NULL;
+	a->genv = NULL;
 }
 
-#define LWT_EDGERING_PUSH(a, r) { \
-  if ( (a)->size + 1 > (a)->capacity ) { \
-    (a)->capacity *= 2; \
-    (a)->elems = lwrealloc((a)->elems, sizeof(LWT_EDGERING_ELEM *) * (a)->capacity); \
-  } \
-  /* lwdebug(1, "adding elem %d (%p) of edgering %p", (a)->size, (r), (a)); */ \
-  (a)->elems[(a)->size++] = (r); \
-}
-
-#define LWT_EDGERING_CLEAN(a) \
-	{ \
-		int i; \
-		for (i = 0; i < (a)->size; ++i) \
-		{ \
-			if ((a)->elems[i]) \
-			{ \
-				/* lwdebug(1, "freeing elem %d (%p) of edgering %p", i, (a)->elems[i], (a)); */ \
-				lwfree((a)->elems[i]); \
-			} \
-		} \
-		if ((a)->elems) \
-		{ \
-			lwfree((a)->elems); \
-			(a)->elems = NULL; \
-		} \
-		(a)->size = 0; \
-		(a)->capacity = 0; \
-		if ((a)->env) \
-		{ \
-			lwfree((a)->env); \
-			(a)->env = NULL; \
-		} \
-		if ((a)->genv) \
-		{ \
-			GEOSGeom_destroy_r(lwgeom_geos_context(), (a)->genv); \
-			(a)->genv = NULL; \
-		} \
+static inline void
+lwt_edgering_push(LWT_EDGERING *a, LWT_EDGERING_ELEM *r)
+{
+	if (a->size + 1 > a->capacity)
+	{
+		a->capacity *= 2;
+		a->elems = lwrealloc(a->elems, sizeof(LWT_EDGERING_ELEM *) * a->capacity);
 	}
+	a->elems[a->size++] = r;
+}
+
+static inline void
+lwt_edgering_clean(LWT_EDGERING *a)
+{
+	for (int i = 0; i < a->size; ++i)
+	{
+		if (a->elems[i])
+			lwfree(a->elems[i]);
+	}
+	if (a->elems)
+	{
+		lwfree(a->elems);
+		a->elems = NULL;
+	}
+	a->size = 0;
+	a->capacity = 0;
+	if (a->env)
+	{
+		lwfree(a->env);
+		a->env = NULL;
+	}
+	if (a->genv)
+	{
+		GEOSGeom_destroy_r(lwgeom_geos_context(), a->genv);
+		a->genv = NULL;
+	}
+}
 
 /* An array of pointers to EDGERING structures */
 typedef struct LWT_EDGERING_ARRAY_T {
@@ -146,38 +147,41 @@ typedef struct LWT_EDGERING_ARRAY_T {
   GEOSSTRtree* tree;
 } LWT_EDGERING_ARRAY;
 
-#define LWT_EDGERING_ARRAY_INIT(a) { \
-  (a)->size = 0; \
-  (a)->capacity = 1; \
-  (a)->rings = lwalloc(sizeof(LWT_EDGERING *) * (a)->capacity); \
-  (a)->tree = NULL; \
+static inline void
+lwt_edgering_array_init(LWT_EDGERING_ARRAY *a)
+{
+	a->size = 0;
+	a->capacity = 1;
+	a->rings = lwalloc(sizeof(LWT_EDGERING *) * a->capacity);
+	a->tree = NULL;
 }
 
-/* WARNING: use of 'j' is intentional, not to clash with
- * 'i' used in LWT_EDGERING_CLEAN */
-#define LWT_EDGERING_ARRAY_CLEAN(a) \
-	{ \
-		int j; \
-		if ((a)->tree) \
-		{ \
-			GEOSSTRtree_destroy_r(lwgeom_geos_context(), (a)->tree); \
-			(a)->tree = NULL; \
-		} \
-		for (j = 0; j < (a)->size; ++j) \
-		{ \
-			LWT_EDGERING_CLEAN((a)->rings[j]); \
-			lwfree((a)->rings[j]); \
-		} \
-		if ((a)->capacity) \
-			lwfree((a)->rings); \
+static inline void
+lwt_edgering_array_clean(LWT_EDGERING_ARRAY *a)
+{
+	if (a->tree)
+	{
+		GEOSSTRtree_destroy_r(lwgeom_geos_context(), a->tree);
+		a->tree = NULL;
 	}
+	for (int j = 0; j < a->size; ++j)
+	{
+		lwt_edgering_clean(a->rings[j]);
+		lwfree(a->rings[j]);
+	}
+	if (a->capacity)
+		lwfree(a->rings);
+}
 
-#define LWT_EDGERING_ARRAY_PUSH(a, r) { \
-  if ( (a)->size + 1 > (a)->capacity ) { \
-    (a)->capacity *= 2; \
-    (a)->rings = lwrealloc((a)->rings, sizeof(LWT_EDGERING *) * (a)->capacity); \
-  } \
-  (a)->rings[(a)->size++] = (r); \
+static inline void
+lwt_edgering_array_push(LWT_EDGERING_ARRAY *a, LWT_EDGERING *r)
+{
+	if (a->size + 1 > a->capacity)
+	{
+		a->capacity *= 2;
+		a->rings = lwrealloc(a->rings, sizeof(LWT_EDGERING *) * a->capacity);
+	}
+	a->rings[a->size++] = r;
 }
 
 typedef struct LWT_EDGERING_POINT_ITERATOR_T {
@@ -271,103 +275,79 @@ _lwt_FetchAllEdges(LWT_TOPOLOGY *topo, int *numedges)
   return edge;
 }
 
-/* Update the side face of given ring edges
- *
- * Edge identifiers are signed, those with negative identifier
- * need to be updated their right_face, those with positive
- * identifier need to be updated their left_face.
- *
- * @param face identifier of the face bound by the ring
- * @return 0 on success, -1 on error
- */
-static int
-_lwt_UpdateEdgeRingSideFace(LWT_TOPOLOGY *topo, LWT_EDGERING *ring,
-                            LWT_ELEMID face)
+/* Batch size for flushing coalesced edge face assignments in lwt_Polygonize */
+#define LWT_POLYGONIZE_FLUSH_BATCH_SIZE 1024
+
+/* Assign face identifier in memory to the oriented side of each edge in ring */
+static void
+_lwt_AssignEdgeRingSideFace(LWT_EDGERING *ring, LWT_ELEMID face)
 {
-  LWT_ISO_EDGE *forward_edges = NULL;
-  int forward_edges_count = 0;
-  LWT_ISO_EDGE *backward_edges = NULL;
-  int backward_edges_count = 0;
-  int i, ret;
+	int i;
 
-  /* Make a list of forward_edges and backward_edges */
+	for (i = 0; i < ring->size; ++i)
+	{
+		LWT_EDGERING_ELEM *elem = ring->elems[i];
+		LWT_ISO_EDGE *edge = elem->edge;
+		if (elem->left)
+			edge->face_left = face;
+		else
+			edge->face_right = face;
+	}
+}
 
-  forward_edges = lwalloc(sizeof(LWT_ISO_EDGE) * ring->size);
-  forward_edges_count = 0;
-  backward_edges = lwalloc(sizeof(LWT_ISO_EDGE) * ring->size);
-  backward_edges_count = 0;
+/* Flush all edge left_face/right_face assignments once after ring resolution */
+static int
+_lwt_FlushEdgeFaces(LWT_TOPOLOGY *topo, const LWT_ISO_EDGE_TABLE *edgetable)
+{
+	int batch_cap;
+	int offset;
+	int i;
+	int count;
+	int ret;
+	LWT_ISO_EDGE *batch;
 
-  for ( i=0; i<ring->size; ++i )
-  {
-    LWT_EDGERING_ELEM *elem = ring->elems[i];
-    LWT_ISO_EDGE *edge = elem->edge;
-    LWT_ELEMID id = edge->edge_id;
-    if ( elem->left )
-    {
-      LWDEBUGF(3, "Forward edge %d is %lld", forward_edges_count, id);
-      forward_edges[forward_edges_count].edge_id = id;
-      forward_edges[forward_edges_count++].face_left = face;
-      edge->face_left = face;
-    }
-    else
-    {
-      LWDEBUGF(3, "Backward edge %d is %lld", forward_edges_count, id);
-      backward_edges[backward_edges_count].edge_id = id;
-      backward_edges[backward_edges_count++].face_right = face;
-      edge->face_right = face;
-    }
-  }
+	if (!edgetable->size)
+		return 0;
 
-  /* Update forward edges */
-  if ( forward_edges_count )
-  {
-    ret = lwt_be_updateEdgesById(topo, forward_edges,
-                                 forward_edges_count,
-                                 LWT_COL_EDGE_FACE_LEFT);
-    if ( ret == -1 )
-    {
-      lwfree( forward_edges );
-      lwfree( backward_edges );
-      PGTOPO_BE_ERROR();
-      return -1;
-    }
-    if ( ret != forward_edges_count )
-    {
-      lwfree( forward_edges );
-      lwfree( backward_edges );
-      lwerror("Unexpected error: %d edges updated when expecting %d (forward)",
-              ret, forward_edges_count);
-      return -1;
-    }
-  }
+	batch_cap =
+	    edgetable->size < LWT_POLYGONIZE_FLUSH_BATCH_SIZE ? edgetable->size : LWT_POLYGONIZE_FLUSH_BATCH_SIZE;
+	batch = lwalloc(sizeof(LWT_ISO_EDGE) * batch_cap);
+	memset(batch, 0, sizeof(LWT_ISO_EDGE) * batch_cap);
 
-  /* Update backward edges */
-  if ( backward_edges_count )
-  {
-    ret = lwt_be_updateEdgesById(topo, backward_edges,
-                                 backward_edges_count,
-                                 LWT_COL_EDGE_FACE_RIGHT);
-    if ( ret == -1 )
-    {
-      lwfree( forward_edges );
-      lwfree( backward_edges );
-      PGTOPO_BE_ERROR();
-      return -1;
-    }
-    if ( ret != backward_edges_count )
-    {
-      lwfree( forward_edges );
-      lwfree( backward_edges );
-      lwerror("Unexpected error: %d edges updated when expecting %d (backward)",
-              ret, backward_edges_count);
-      return -1;
-    }
-  }
+	offset = 0;
+	while (offset < edgetable->size)
+	{
+		count = edgetable->size - offset;
+		if (count > batch_cap)
+			count = batch_cap;
 
-  lwfree( forward_edges );
-  lwfree( backward_edges );
+		for (i = 0; i < count; ++i)
+		{
+			const LWT_ISO_EDGE *src = &edgetable->edges[offset + i];
+			batch[i].edge_id = src->edge_id;
+			batch[i].face_left = src->face_left;
+			batch[i].face_right = src->face_right;
+		}
 
-  return 0;
+		ret = lwt_be_updateEdgesById(topo, batch, count, LWT_COL_EDGE_FACE_LEFT | LWT_COL_EDGE_FACE_RIGHT);
+		if (ret == -1)
+		{
+			lwfree(batch);
+			PGTOPO_BE_ERROR();
+			return -1;
+		}
+		if (ret != count)
+		{
+			lwfree(batch);
+			lwerror("Unexpected error: %d edges updated when expecting %d", ret, count);
+			return -1;
+		}
+
+		offset += count;
+	}
+
+	lwfree(batch);
+	return 0;
 }
 
 /*
@@ -383,7 +363,7 @@ _lwt_BuildEdgeRing(__attribute__((__unused__)) LWT_TOPOLOGY *topo, LWT_ISO_EDGE_
   int curside;
 
   ring = lwalloc(sizeof(LWT_EDGERING));
-  LWT_EDGERING_INIT(ring);
+  lwt_edgering_init(ring);
 
   cur = edge;
   curside = side;
@@ -401,7 +381,7 @@ _lwt_BuildEdgeRing(__attribute__((__unused__)) LWT_TOPOLOGY *topo, LWT_ISO_EDGE_
     if ( elem->left ) cur->face_left = LWT_HOLES_FACE_PLACEHOLDER;
     else cur->face_right = LWT_HOLES_FACE_PLACEHOLDER;
 
-    LWT_EDGERING_PUSH(ring, elem);
+    lwt_edgering_push(ring, elem);
     next = elem->left ? cur->next_left : cur->next_right;
 
     LWDEBUGF(3, " next edge is %lld", next);
@@ -935,7 +915,6 @@ _lwt_RegisterFaceOnEdgeSide(LWT_TOPOLOGY *topo, LWT_ISO_EDGE *edge,
                             LWT_EDGERING_ARRAY *shells,
                             LWT_ELEMID *registered)
 {
-  const LWT_BE_IFACE *iface = topo->be_iface;
   /* this is arbitrary, could be taken as parameter */
   static const LWT_ELEMID placeholder_faceid = LWT_HOLES_FACE_PLACEHOLDER;
   LWT_EDGERING *ring;
@@ -955,7 +934,7 @@ _lwt_RegisterFaceOnEdgeSide(LWT_TOPOLOGY *topo, LWT_ISO_EDGE *edge,
 
     LWDEBUGF(1, "Ring of edge %lld is a shell (shell %d)", edge->edge_id * side, shells->size);
 
-    LWT_EDGERING_ARRAY_PUSH(shells, ring);
+    lwt_edgering_array_push(shells, ring);
     newface.mbr = _lwt_EdgeRingGetBbox(ring);
 
     newface.face_id = -1;
@@ -974,21 +953,14 @@ _lwt_RegisterFaceOnEdgeSide(LWT_TOPOLOGY *topo, LWT_ISO_EDGE *edge,
     }
     /* return new face_id */
     *registered = newface.face_id;
-    /* update ring edges set new face_id on resp. side to *registered */
-    ret = _lwt_UpdateEdgeRingSideFace(topo, ring, *registered);
-    if ( ret )
-    {
-        lwerror("Errors updating edgering side face: %s",
-                lwt_be_lastErrorMessage(iface));
-        return -1;
-    }
-
+    /* assign face_id in memory; backend flush happens once after hole assignment */
+    _lwt_AssignEdgeRingSideFace(ring, *registered);
   }
   else /* cw, so is an hole */
   {
     LWDEBUGF(1, "Ring of edge %lld is a hole (hole %d)", edge->edge_id * side, holes->size);
     *registered = placeholder_faceid;
-    LWT_EDGERING_ARRAY_PUSH(holes, ring);
+    lwt_edgering_array_push(holes, ring);
   }
 
   return 0;
@@ -999,7 +971,7 @@ _lwt_AccumulateCanditates(void* item, void* userdata)
 {
   LWT_EDGERING_ARRAY *candidates = userdata;
   LWT_EDGERING *sring = item;
-  LWT_EDGERING_ARRAY_PUSH(candidates, sring);
+  lwt_edgering_array_push(candidates, sring);
 }
 
 static LWT_ELEMID
@@ -1066,7 +1038,7 @@ _lwt_FindFaceContainingRing(LWT_TOPOLOGY* topo, LWT_EDGERING *ring,
   }
 
   LWT_EDGERING_ARRAY candidates;
-  LWT_EDGERING_ARRAY_INIT(&candidates);
+  lwt_edgering_array_init(&candidates);
   GEOSSTRtree_query_r(lwgeom_geos_context(), shells->tree, ghole, &_lwt_AccumulateCanditates, &candidates);
   LWDEBUGF(1, "Found %d candidate shells containing first point of ring's originating edge %lld",
           candidates.size, ring->elems[0]->edge->edge_id * ( ring->elems[0]->left ? 1 : -1 ) );
@@ -1217,8 +1189,8 @@ lwt_Polygonize(LWT_TOPOLOGY* topo)
     return -1;
   }
 
-  LWT_EDGERING_ARRAY_INIT(&holes);
-  LWT_EDGERING_ARRAY_INIT(&shells);
+  lwt_edgering_array_init(&holes);
+  lwt_edgering_array_init(&shells);
 
   /* Sort edges by ID (to allow btree searches) */
   qsort(edgetable.edges, edgetable.size, sizeof(LWT_ISO_EDGE), compare_iso_edges_by_id);
@@ -1259,8 +1231,8 @@ lwt_Polygonize(LWT_TOPOLOGY* topo)
   if (error_code)
   {
       _lwt_release_edges(edgetable.edges, edgetable.size);
-      LWT_EDGERING_ARRAY_CLEAN( &holes );
-      LWT_EDGERING_ARRAY_CLEAN( &shells );
+      lwt_edgering_array_clean(&holes);
+      lwt_edgering_array_clean(&shells);
       lwerror("Errors fetching or registering face-missing edges: %s",
               lwt_be_lastErrorMessage(iface));
       return -1;
@@ -1281,31 +1253,30 @@ lwt_Polygonize(LWT_TOPOLOGY* topo)
     if ( containing_face == -1 )
     {
       _lwt_release_edges(edgetable.edges, edgetable.size);
-      LWT_EDGERING_ARRAY_CLEAN( &holes );
-      LWT_EDGERING_ARRAY_CLEAN( &shells );
+      lwt_edgering_array_clean(&holes);
+      lwt_edgering_array_clean(&shells);
       lwerror("Errors finding face containing ring: %s",
               lwt_be_lastErrorMessage(iface));
       return -1;
     }
-    int ret = _lwt_UpdateEdgeRingSideFace(topo, holes.rings[i], containing_face);
-    if ( ret )
-    {
-      _lwt_release_edges(edgetable.edges, edgetable.size);
-      LWT_EDGERING_ARRAY_CLEAN( &holes );
-      LWT_EDGERING_ARRAY_CLEAN( &shells );
-      lwerror("Errors updating edgering side face: %s",
-              lwt_be_lastErrorMessage(iface));
-      return -1;
-    }
+    _lwt_AssignEdgeRingSideFace(holes.rings[i], containing_face);
   }
 
   LWDEBUG(1, "All holes assigned, cleaning up");
 
-  _lwt_release_edges(edgetable.edges, edgetable.size);
+  /* Release ring arrays (including GEOS STRtree and shell geometries) before
+   * flushing so an SPI error or lwerror() during flush cannot leak them. */
+  lwt_edgering_array_clean(&holes);
+  lwt_edgering_array_clean(&shells);
 
-  /* delete all shell and hole EDGERINGS */
-  LWT_EDGERING_ARRAY_CLEAN( &holes );
-  LWT_EDGERING_ARRAY_CLEAN( &shells );
+  if (_lwt_FlushEdgeFaces(topo, &edgetable))
+  {
+	  _lwt_release_edges(edgetable.edges, edgetable.size);
+	  lwerror("Errors flushing edge face assignments: %s", lwt_be_lastErrorMessage(iface));
+	  return -1;
+  }
+
+  _lwt_release_edges(edgetable.edges, edgetable.size);
 
   return 0;
 }

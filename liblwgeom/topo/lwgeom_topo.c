@@ -903,11 +903,7 @@ lwt_FreeBackendIface(LWT_BE_IFACE *iface)
  ********************************************************************/
 
 #define CHECKCB(be, method) \
-	do \
-	{ \
-		if (!(be)->cb || !(be)->cb->method) \
-			lwerror("Callback " #method " not registered by backend"); \
-	} while (0)
+	(((be)->cb && (be)->cb->method) ? (void)0 : lwerror("Callback " #method " not registered by backend"))
 
 #define CB0(be, method) \
 	CHECKCB(be, method); \
@@ -20101,13 +20097,17 @@ _lwt_AddLine(LWT_TOPOLOGY *topo,
 			continue;
 
 		if (!res.edge_id)
+		{
 			LWDEBUGF(1, "Component %" PRIu64 " of split line collapsed", work_steps - 1);
+		}
 		else
+		{
 			LWDEBUGF(1,
 				 "Component %" PRIu64 " of split line is %s edge %" LWTFMT_ELEMID,
 				 work_steps - 1,
 				 res.forward ? "forward" : "backward",
 				 res.edge_id);
+		}
 
 		if (res.edge_id)
 		{

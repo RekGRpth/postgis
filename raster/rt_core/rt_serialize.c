@@ -95,6 +95,74 @@ d_binptr_to_pos(const uint8_t *const ptr, const uint8_t *const end, size_t size)
 
 #endif /* if POSTGIS_DEBUG_LEVEL > 2 */
 
+/* The caller checks the available bytes and handles any format-specific padding. */
+bool
+rt_serialize_read_nodata(const uint8_t **ptr, rt_pixtype pixtype, uint8_t littleEndian, double *out)
+{
+	switch (pixtype)
+	{
+	case PT_1BB:
+		*out = ((int)read_uint8(ptr)) & 0x01;
+		break;
+	case PT_2BUI:
+		*out = ((int)read_uint8(ptr)) & 0x03;
+		break;
+	case PT_4BUI:
+		*out = ((int)read_uint8(ptr)) & 0x0F;
+		break;
+	case PT_8BSI:
+		*out = read_int8(ptr);
+		break;
+	case PT_8BUI:
+		*out = read_uint8(ptr);
+		break;
+	case PT_16BSI:
+		*out = read_int16(ptr, littleEndian);
+		break;
+	case PT_16BUI:
+		*out = read_uint16(ptr, littleEndian);
+		break;
+	case PT_32BSI:
+		*out = read_int32(ptr, littleEndian);
+		break;
+	case PT_32BUI:
+		*out = read_uint32(ptr, littleEndian);
+		break;
+	case PT_16BF: {
+		uint16_t raw = read_uint16(ptr, littleEndian);
+		if (raw == UINT16_C(0x8000))
+		{
+			uint64_t neg_zero_bits = UINT64_C(0x8000000000000000);
+			memcpy(out, &neg_zero_bits, sizeof(neg_zero_bits));
+		}
+		else
+			*out = rt_util_float16_to_float(raw);
+		break;
+	}
+	case PT_32BF: {
+		uint32_t raw = read_uint32(ptr, littleEndian);
+		if (raw == UINT32_C(0x80000000))
+		{
+			uint64_t neg_zero_bits = UINT64_C(0x8000000000000000);
+			memcpy(out, &neg_zero_bits, sizeof(neg_zero_bits));
+		}
+		else
+		{
+			float f;
+			memcpy(&f, &raw, sizeof(f));
+			*out = f;
+		}
+		break;
+	}
+	case PT_64BF:
+		*out = read_float64(ptr, littleEndian);
+		break;
+	default:
+		return false;
+	}
+	return true;
+}
+
 bool
 rt_serialize_write_nodata(uint8_t **to, rt_pixtype pixtype, double nodataval)
 {
@@ -142,13 +210,28 @@ rt_serialize_write_nodata(uint8_t **to, rt_pixtype pixtype, double nodataval)
 		break;
 	}
 	case PT_16BF: {
-		uint16_t v = rt_util_float_to_float16((float)nodataval);
+		uint64_t bits;
+		uint16_t v;
+
+		memcpy(&bits, &nodataval, sizeof(bits));
+		v = (bits == UINT64_C(0x8000000000000000)) ? UINT16_C(0x8000)
+							   : rt_util_float_to_float16((float)nodataval);
 		memcpy(ptr, &v, 2);
 		ptr += 2;
 		break;
 	}
 	case PT_32BF: {
-		float v = nodataval;
+		uint64_t bits;
+		uint32_t v;
+
+		memcpy(&bits, &nodataval, sizeof(bits));
+		if (bits == UINT64_C(0x8000000000000000))
+			v = UINT32_C(0x80000000);
+		else
+		{
+			float f = (float)nodataval;
+			memcpy(&v, &f, sizeof(v));
+		}
 		memcpy(ptr, &v, 4);
 		ptr += 4;
 		break;
@@ -845,61 +928,11 @@ rt_raster_deserialize_with_size_internal(const void *serialized,
 		ptr += pixbytes - 1;
 
 		/* Read nodata value */
-		switch (band->pixtype)
+		if (!rt_serialize_read_nodata(&ptr, band->pixtype, littleEndian, &band->nodataval))
 		{
-		case PT_1BB: {
-			band->nodataval = ((int)read_uint8(&ptr)) & 0x01;
-			break;
-		}
-		case PT_2BUI: {
-			band->nodataval = ((int)read_uint8(&ptr)) & 0x03;
-			break;
-		}
-		case PT_4BUI: {
-			band->nodataval = ((int)read_uint8(&ptr)) & 0x0F;
-			break;
-		}
-		case PT_8BSI: {
-			band->nodataval = read_int8(&ptr);
-			break;
-		}
-		case PT_8BUI: {
-			band->nodataval = read_uint8(&ptr);
-			break;
-		}
-		case PT_16BSI: {
-			band->nodataval = read_int16(&ptr, littleEndian);
-			break;
-		}
-		case PT_16BUI: {
-			band->nodataval = read_uint16(&ptr, littleEndian);
-			break;
-		}
-		case PT_32BSI: {
-			band->nodataval = read_int32(&ptr, littleEndian);
-			break;
-		}
-		case PT_32BUI: {
-			band->nodataval = read_uint32(&ptr, littleEndian);
-			break;
-		}
-		case PT_16BF: {
-			band->nodataval = rt_util_float16_to_float(read_uint16(&ptr, littleEndian));
-			break;
-		}
-		case PT_32BF: {
-			band->nodataval = read_float32(&ptr, littleEndian);
-			break;
-		}
-		case PT_64BF: {
-			band->nodataval = read_float64(&ptr, littleEndian);
-			break;
-		}
-		default: {
 			rt_raster_deserialize_failed(rast, i + 1);
 			rterror("Unknown pixeltype %d", band->pixtype);
 			return NULL;
-		}
 		}
 
 		RASTER_DEBUGF(3, "rt_raster_deserialize: has nodata flag %d", band->hasnodata);

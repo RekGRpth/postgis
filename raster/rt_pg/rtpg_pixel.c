@@ -2257,6 +2257,7 @@ struct rtpg_setvaluesgv_arg_t {
 };
 
 struct rtpg_setvaluesgv_geomval_t {
+	int source_index;
 	struct {
 		bool nodata;
 		double value;
@@ -2396,7 +2397,6 @@ RASTER_setPixelValuesGeomval(PG_FUNCTION_ARGS)
 
 	GSERIALIZED *gser = NULL;
 	uint8_t gtype;
-	lwvarlena_t *wkb = NULL;
 
 	int i = 0;
 	uint32_t j = 0;
@@ -2566,52 +2566,8 @@ RASTER_setPixelValuesGeomval(PG_FUNCTION_ARGS)
 		if (gtype == POINTTYPE || gtype == MULTIPOINTTYPE)
 			allpoint++;
 
-		/* get wkb of geometry */
-		POSTGIS_RT_DEBUG(3, "getting wkb of geometry");
-		wkb = lwgeom_to_wkb_varlena(arg->gv[arg->ngv].geom, WKB_SFSQL);
-
-		/* rasterize geometry */
-		arg->gv[arg->ngv].mask = rt_raster_gdal_rasterize((unsigned char *)wkb->data,
-								  LWSIZE_GET(wkb->size) - LWVARHDRSZ,
-								  NULL,
-								  0,
-								  NULL,
-								  NULL,
-								  NULL,
-								  NULL,
-								  NULL,
-								  NULL,
-								  NULL,
-								  &(gt[1]),
-								  &(gt[5]),
-								  NULL,
-								  NULL,
-								  &(gt[0]),
-								  &(gt[3]),
-								  &(gt[2]),
-								  &(gt[4]),
-								  NULL);
-
-		pfree(wkb);
-		if (gtype != POINTTYPE && gtype != MULTIPOINTTYPE)
-		{
-			lwgeom_free(arg->gv[arg->ngv].geom);
-			arg->gv[arg->ngv].geom = NULL;
-		}
-
-		if (arg->gv[arg->ngv].mask == NULL)
-		{
-			rtpg_setvaluesgv_arg_destroy(arg);
-			rt_raster_destroy(raster);
-			PG_FREE_IF_COPY(pgraster, 0);
-			elog(ERROR,
-			     "RASTER_setPixelValuesGeomval: Could not rasterize geometry of geomval at index %d",
-			     i);
-			PG_RETURN_NULL();
-		}
-
-		/* set SRID */
-		rt_raster_set_srid(arg->gv[arg->ngv].mask, srid);
+		/* Only the iterator needs masks. Keep input indices for its diagnostics. */
+		arg->gv[arg->ngv].source_index = i;
 
 		/* second element, value */
 		POSTGIS_RT_DEBUG(4, "Processing second element (val)");
@@ -2678,7 +2634,8 @@ RASTER_setPixelValuesGeomval(PG_FUNCTION_ARGS)
 			for (j = 0; j < coll->ngeoms; j++)
 			{
 				point = lwgeom_as_lwpoint(coll->geoms[j]);
-				getPoint2d_p(point->point, 0, &p);
+				if (!point || !lwpoint_getPoint2d_p(point, &p))
+					continue;
 
 				if (!rt_raster_geopoint_to_cell(raster, p.x, p.y, &(xy[0]), &(xy[1]), igt))
 				{
@@ -2746,7 +2703,26 @@ RASTER_setPixelValuesGeomval(PG_FUNCTION_ARGS)
 		/* set other raster's info */
 		for (i = 0, j = 1; i < arg->ngv; i++, j++)
 		{
-			itrset[j].raster = arg->gv[i].mask;
+			rtpg_setvaluesgv_geomval item = &arg->gv[i];
+
+			item->mask = rtpg_geometry_mask(gt, item->geom, false);
+			if (!item->mask)
+			{
+				int source_index = item->source_index;
+
+				pfree(itrset);
+				rtpg_setvaluesgv_arg_destroy(arg);
+				rt_raster_destroy(raster);
+				PG_FREE_IF_COPY(pgraster, 0);
+				elog(
+				    ERROR,
+				    "RASTER_setPixelValuesGeomval: Could not rasterize geometry of geomval at index %d",
+				    source_index);
+			}
+			rt_raster_set_srid(item->mask, srid);
+			lwgeom_free(item->geom);
+			item->geom = NULL;
+			itrset[j].raster = item->mask;
 			itrset[j].nband = 0;
 			itrset[j].nbnodata = 1;
 		}
@@ -2842,6 +2818,7 @@ rtpg_draw_burn(rt_raster rast, FunctionCallInfo fcinfo, bool keep_nodata, bool t
 	bool *nulls = NULL;
 	int n = 0;
 	bool heap_vals = false;
+	bool is_empty;
 	bool ok;
 
 	if (PG_ARGISNULL(2))
@@ -2971,7 +2948,7 @@ rtpg_draw_burn(rt_raster rast, FunctionCallInfo fcinfo, bool keep_nodata, bool t
 		elog(ERROR, "ST_Draw: Could not deserialize geometry");
 	}
 
-	bool is_empty = lwgeom_is_empty(geom);
+	is_empty = lwgeom_is_empty(geom);
 	if (!is_empty)
 	{
 		if (lwgeom_ndims(geom) > 2)
@@ -3505,11 +3482,19 @@ RASTER_nearestValue(PG_FUNCTION_ARGS)
 	if (count > 1)
 	{
 		LWPOLY *poly = NULL;
-		double lastdist = -1;
+		double best_dist = -1;
 		double dist;
 
 		for (uint32_t i = 0; i < count; i++)
 		{
+			/*
+			 * When a band has no NODATA marker, rt_band_get_nearest_pixel()
+			 * disables exclusion and tags synthetic out-of-bounds padding
+			 * pixels with nodata = true.
+			 */
+			if (exclude_nodata_value && npixels[i].nodata)
+				continue;
+
 			/* convex-hull of pixel */
 			poly = rt_raster_pixel_as_polygon(raster, npixels[i].x, npixels[i].y);
 			if (!poly)
@@ -3524,17 +3509,17 @@ RASTER_nearestValue(PG_FUNCTION_ARGS)
 
 			/* distance between convex-hull and point */
 			dist = lwgeom_mindistance2d(lwpoly_as_lwgeom(poly), lwgeom);
-			if (lastdist < 0 || dist < lastdist)
+			if (!hasvalue || dist < best_dist)
 			{
 				value = npixels[i].value;
+				best_dist = dist;
 				hasvalue = 1;
 			}
-			lastdist = dist;
 
 			lwpoly_free(poly);
 		}
 	}
-	else
+	else if (!exclude_nodata_value || !npixels[0].nodata)
 	{
 		value = npixels[0].value;
 		hasvalue = 1;
@@ -4125,7 +4110,7 @@ kde_next_observation(ArrayIterator iterator, int srid, POINT4D *point, double *w
 			elog(ERROR, "ST_KernelDensity: expected point geometries");
 		has_point = gserialized_peek_first_point(g, point) == LW_SUCCESS;
 		point_srid = gserialized_get_srid(g);
-		POSTGIS_FREE_IF_COPY_P(g, geom);
+		postgis_free_if_copy_p(g, geom);
 		if (!has_point)
 			continue;
 		if (point_srid != srid)

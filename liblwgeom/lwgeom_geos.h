@@ -23,6 +23,9 @@
  *
  **********************************************************************/
 
+#ifndef _LWGEOM_GEOS_H
+#define _LWGEOM_GEOS_H 1
+
 #if POSTGIS_GEOS_VERSION < 31300
 /* See https://github.com/libgeos/geos/pull/1097 */
 typedef void (*GEOSMessageHandler)(const char *fmt, ...) __attribute__ (( format(printf, 1, 2) ));
@@ -32,6 +35,7 @@ typedef void (*GEOSMessageHandler)(const char *fmt, ...) __attribute__ (( format
 #include "geos_c.h"
 
 #include "liblwgeom.h"
+#include "lwgeom_log.h"
 #include "lwunionfind.h"
 
 /*
@@ -39,6 +43,7 @@ typedef void (*GEOSMessageHandler)(const char *fmt, ...) __attribute__ (( format
 */
 LWGEOM* GEOS2LWGEOM(const GEOSGeometry* geom, uint8_t want3d);
 GEOSGeometry* LWGEOM2GEOS(const LWGEOM* g, uint8_t autofix);
+GEOSGeometry *lwmpoly_to_geos_checked(const LWCOLLECTION *polygons);
 GEOSGeometry* GBOX2GEOS(const GBOX* g);
 GEOSGeometry* make_geos_point(double x, double y);
 GEOSGeometry* make_geos_segment(double x1, double y1, double x2, double y2);
@@ -93,18 +98,20 @@ extern void lwgeom_geos_error(const char* fmt, ...) __attribute__ ((format (prin
  */
 #if POSTGIS_DEBUG_LEVEL > 0
 
+static inline void
+lwdebug_geos(const char *file, const char *func, int line, const GEOSGeometry *geom, const char *msg)
+{
+	GEOSWKTWriter *wktwriter = GEOSWKTWriter_create_r(lwgeom_geos_context());
+	char *wkt = GEOSWKTWriter_write_r(lwgeom_geos_context(), wktwriter, geom);
+	lwdebug(1, "[%s:%s:%d] %s (GEOS): %s", file, func, line, msg, wkt);
+	GEOSFree_r(lwgeom_geos_context(), wkt);
+	GEOSWKTWriter_destroy_r(lwgeom_geos_context(), wktwriter);
+}
+
 /* Display a notice and a WKT representation of a geometry
  * at the given debug level */
 #define LWDEBUGGEOS(level, geom, msg) \
-	if (POSTGIS_DEBUG_LEVEL >= level) \
-		do \
-		{ \
-			GEOSWKTWriter *wktwriter = GEOSWKTWriter_create_r(lwgeom_geos_context()); \
-			char *wkt = GEOSWKTWriter_write_r(lwgeom_geos_context(), wktwriter, (geom)); \
-			LWDEBUGF(1, msg " (GEOS): %s", wkt); \
-			GEOSFree_r(lwgeom_geos_context(), wkt); \
-			GEOSWKTWriter_destroy_r(lwgeom_geos_context(), wktwriter); \
-		} while (0);
+	((POSTGIS_DEBUG_LEVEL >= (level)) ? lwdebug_geos(__FILE__, __func__, __LINE__, (geom), (msg)) : (void)0)
 
 #else /* POSTGIS_DEBUG_LEVEL <= 0 */
 
@@ -114,3 +121,5 @@ extern void lwgeom_geos_error(const char* fmt, ...) __attribute__ ((format (prin
         ((void) 0)
 
 #endif /*POSTGIS_DEBUG_LEVEL <= 0 */
+
+#endif /* _LWGEOM_GEOS_H */

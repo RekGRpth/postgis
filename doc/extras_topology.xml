@@ -5,19 +5,250 @@
     xml:id="Topology"
 >
 	<title>Topology</title>
-	<para>The PostGIS Topology types and functions are used to manage topological objects such as faces, edges and nodes. </para>
-	<para>Sandro Santilli's presentation at PostGIS Day Paris 2011  conference gives a good synopsis of PostGIS Topology and where it is headed <link xlink:href="http://strk.kbt.io/projects/postgis/Paris2011_TopologyWithPostGIS_2_0.pdf">Topology with PostGIS 2.0 slide deck</link>.</para>
-	<para>
-Vincent Picavet provides a good synopsis and overview of what is Topology,
-how is it used, and various FOSS4G tools that support it in <link xlink:href="https://gitlab.com/Oslandia/documentation/presentations/-/blob/master/2012/pgconf_eu_2012/pgconfeu2012_vincent_picavet_postgis_topology.pdf">PostGIS Topology PGConf EU 2012</link>.
-    </para>
-    <para>An example of a topologically based GIS database is the <link xlink:href="https://www.census.gov/geo/maps-data/data/tiger.html">US Census Topologically Integrated Geographic Encoding and Referencing System (TIGER)</link> database. If you want to experiment with PostGIS topology and need some data.</para>
-	<para>The PostGIS topology module has existed for a long time but was not always part of the official documentation.
-	    Extensive cleanup removed deprecated functions, fixed known usability issues, documented the features and functions, added new functionality, and improved SQL-MM compliance.</para>
-	<para>This chapter is the maintained reference for the topology module, including its primitive tables, TopoGeometry type, topology management functions, editing functions, validation functions, and conversion helpers.</para>
-	<para>All functions and tables associated with this module are installed in a schema called <varname>topology</varname>.</para>
-	<para>Functions that are defined in SQL/MM standard are prefixed with ST_ and functions specific to PostGIS are not prefixed.</para>
-        <para>Topology support is built by default and can be disabled by specifying the --without-topology configure option at build time as described in <xref linkend="postgis_installation"/></para>
+	<para>PostGIS Topology stores shared boundaries once as topological primitives
+	(nodes, edges, and faces) so adjacent features remain connected when edited.
+	This chapter covers the primitive tables, the <xref linkend="topogeometry"/>
+	type, and topology management, editing, validation, and conversion functions.</para>
+
+	<para>Shared catalogs and functions are installed in the <varname>topology</varname>
+	schema. Functions defined by the SQL/MM standard use the <literal>ST_</literal>
+	prefix; most PostGIS-specific functions have no prefix, though several
+	(such as <xref linkend="TP_ST_Simplify"/> and <xref linkend="TG_ST_Covers"/>)
+	also use <literal>ST_</literal>.</para>
+
+	<note><para>Topology support is built by default. To disable it at build time,
+	pass <option>--without-topology</option> to <command>configure</command> as
+	described in <xref linkend="postgis_installation"/>.</para></note>
+
+	<para>For background reading, see
+	<link xlink:href="http://strk.kbt.io/projects/postgis/Paris2011_TopologyWithPostGIS_2_0.pdf">Topology with PostGIS 2.0</link>
+	by Sandro Santilli and
+	<link xlink:href="https://gitlab.com/Oslandia/documentation/presentations/-/blob/master/2012/pgconf_eu_2012/pgconfeu2012_vincent_picavet_postgis_topology.pdf">PostGIS Topology</link>
+	by Vincent Picavet. The US Census Bureau's
+	<link xlink:href="https://www.census.gov/geo/maps-data/data/tiger.html">TIGER</link>
+	database is a well-known example of a topologically structured GIS dataset.</para>
+
+	<section xml:id="Topology_Shared_Edge_Example">
+		<title>Shared Edges and Hierarchical Features</title>
+		<para>In the diagram below, a park and a school share Oak Street between
+		them. Following the street from A to B keeps the park on the left; walking
+		back from B to A keeps the school on the left. PostGIS Topology stores
+		that shared boundary as a single directed edge (edge 3, oriented from A
+		to B) rather than duplicating its geometry.</para>
+
+		<informalfigure xml:id="Topology_shared_edge">
+			<mediaobject>
+				<imageobject>
+					<imagedata fileref="images/topology-primitives.svg" role="full-size-link"/>
+				</imageobject>
+				<imageobject role="dblatex">
+					<imagedata fileref="images/topology-primitives" contentwidth="9.3cm"/>
+				</imageobject>
+				<textobject><phrase>Edge 3 runs from A on the left to B on the right.
+				Edge 2 goes from A around the top of the park to B.
+				Below the street, edge 1 runs from A down to C.
+				Edge 4 follows the bottom and right sides of the school from C to B.</phrase></textobject>
+				<caption><para>Edge 3 is stored once from A to B and referenced in both
+				directions when traversing the park and school faces.</para></caption>
+			</mediaobject>
+		</informalfigure>
+
+		<para>The circles mark three <emphasis>nodes</emphasis> (A, B, and C), and
+		each boxed number marks an <emphasis>edge</emphasis>. An edge is a line
+		connecting two nodes (or a single node at both ends, forming a loop) that
+		may contain intermediate vertices—for example, edge 2 runs from A around
+		the park to B, while edges 1 and 4 meet at node C. Together these edges
+		partition the plane into three <emphasis>faces</emphasis>: the park
+		(face 1), the school grounds (face 2), and the surrounding universal face
+		(face 0).</para>
+
+		<section xml:id="Topology_Stored_Feature_Example">
+			<title>Hierarchical Feature: Bus 12 on Oak Street</title>
+			<para>Bus 12 follows Oak Street from B to A and turns onto the west side
+			of the school toward C. Rather than copying coordinates for either the
+			street or the bus route, each feature stores a
+			<xref linkend="topogeometry"/> referencing its underlying parts.</para>
+
+			<informalfigure>
+				<mediaobject>
+					<imageobject>
+						<imagedata fileref="images/topology-model.svg" role="full-size-link"/>
+					</imageobject>
+					<imageobject role="dblatex">
+						<imagedata fileref="images/topology-model" contentwidth="9.3cm"/>
+					</imageobject>
+					<textobject><phrase>Bus 12 takes edge 3 from B to A, then edge 1 from A to C along the west side of the school.</phrase></textobject>
+					<caption><para>Bus 12 references Oak Street in a parent hierarchical
+					layer; Oak Street references edges 3 and 1.</para></caption>
+				</mediaobject>
+			</informalfigure>
+		</section>
+
+		<section xml:id="Topology_Blocks_SQL">
+			<title>Try It in SQL</title>
+			<para>Run the commands below in order inside a single session on an
+			empty database with PostGIS 3.8 or later installed. The final
+			<code>ROLLBACK</code> removes the example schema and tables.</para>
+
+			<section xml:id="Topology_Blocks_Map">
+				<title>Create the Topology and Primitives</title>
+				<para>Create a topology named <varname>blocks</varname> with explicit
+				ID 41 and add nodes A (node 1), B (node 2), and C (node 3):</para>
+<programlisting language="sql" role="requires-external-state">BEGIN;
+CREATE EXTENSION IF NOT EXISTS postgis_topology;
+SELECT topology.CreateTopology('blocks', topoid =&gt; 41);
+
+SELECT topology.ST_AddIsoNode('blocks', 0, 'POINT(0 1)'::geometry); -- A (1)
+SELECT topology.ST_AddIsoNode('blocks', 0, 'POINT(3 1)'::geometry); -- B (2)
+SELECT topology.ST_AddIsoNode('blocks', 0, 'POINT(0 0)'::geometry); -- C (3)</programlisting>
+
+				<para>Add the four edges in order so their IDs match the diagram:
+				edge 1 (A to C), edge 2 (around the park from A to B), edge 3 (Oak
+				Street straight from A to B), and edge 4 (C to B):</para>
+<programlisting language="sql" role="requires-external-state">SELECT topology.ST_AddEdgeModFace('blocks', 1, 3,
+    'LINESTRING(0 1, 0 0)'::geometry);
+
+SELECT topology.ST_AddEdgeModFace('blocks', 1, 2,
+    'LINESTRING(0 1, 0 2, 3 2, 3 1)'::geometry);
+
+SELECT topology.ST_AddEdgeModFace('blocks', 1, 2,
+    'LINESTRING(0 1, 3 1)'::geometry);
+
+SELECT topology.ST_AddEdgeModFace('blocks', 3, 2,
+    'LINESTRING(0 0, 3 0, 3 1)'::geometry);</programlisting>
+			</section>
+
+			<section xml:id="Topology_Blocks_Walk">
+				<title>Traverse Both Face Rings</title>
+				<para>Calling <xref linkend="GetRingEdges"/> with positive edge
+				<literal>3</literal> walks from A to B keeping the park (face 1) on
+				the left, then returns along edge 2 in reverse (<literal>-2</literal>):</para>
+<programlisting language="sql" role="requires-external-state">SELECT sequence, edge
+FROM topology.GetRingEdges('blocks', 3)
+ORDER BY sequence;</programlisting>
+<screen><![CDATA[ sequence | edge
+----------+------
+        1 |    3
+        2 |   -2
+(2 rows)]]></screen>
+
+				<para>Passing <literal>-3</literal> starts at B and traverses the
+				same shared edge backwards to A with the school (face 2) on the
+				left, continuing along edges 1 and 4 in their stored direction:</para>
+<programlisting language="sql" role="requires-external-state">SELECT sequence, edge
+FROM topology.GetRingEdges('blocks', -3)
+ORDER BY sequence;</programlisting>
+<screen><![CDATA[ sequence | edge
+----------+------
+        1 |   -3
+        2 |    1
+        3 |    4
+(3 rows)]]></screen>
+
+				<para>Both rings reference the same row in
+				<varname>blocks.edge_data</varname>, still oriented from node 1 (A)
+				to node 2 (B). Its <varname>next_left_edge</varname> and
+				<varname>next_right_edge</varname> links are always defined relative
+				to that stored direction (see
+				<xref linkend="Topology_PrimitiveTables"/>):</para>
+<programlisting language="sql" role="requires-external-state">SELECT start_node, end_node
+FROM blocks.edge_data
+WHERE edge_id = 3;</programlisting>
+<screen><![CDATA[ start_node | end_node
+------------+----------
+          1 |        2
+(1 row)]]></screen>
+			</section>
+
+			<section xml:id="Topology_Blocks_Bus">
+				<title>Inspect the Hierarchical Bus Route</title>
+				<para>Create tables for streets (layer 7) and bus routes (parent
+				layer 8 referencing child layer 7) and register their
+				<type>TopoGeometry</type> columns with
+				<xref linkend="AddTopoGeometryColumn"/>:</para>
+<programlisting language="sql" role="requires-external-state">CREATE TABLE public.road (name text PRIMARY KEY);
+CREATE TABLE public.route (bus integer PRIMARY KEY);
+
+SELECT topology.AddTopoGeometryColumn(
+    'blocks', 'public.road'::regclass, 'tg', 7, 'LINE');
+SELECT topology.AddTopoGeometryColumn(
+    'blocks', 'public.route'::regclass, 'tg', 8, 'LINE', 7);</programlisting>
+
+				<para>Insert Oak Street (ID 42) from signed edges
+				<literal>-3</literal> and <literal>1</literal> (element type 2),
+				then insert bus route 12 (ID 87) referencing street 42 in layer 7:</para>
+<programlisting language="sql" role="requires-external-state">INSERT INTO public.road (name, tg) VALUES (
+    'Oak Street',
+    topology.CreateTopoGeom(
+        'blocks', 2, 7, '{{-3,2},{1,2}}'::topology.topoelementarray, 42
+    )
+);
+
+INSERT INTO public.route (bus, tg) VALUES (
+    12,
+    topology.CreateTopoGeom(
+        'blocks', 2, 8, '{{42,7}}'::topology.topoelementarray, 87
+    )
+);</programlisting>
+
+				<para>Querying <varname>public.route</varname> returns the four-field
+				<xref linkend="topogeometry"/> reference: topology 41
+				(<varname>blocks</varname>), layer 8 (<varname>route.tg</varname>),
+				object ID 87, and geometry type 2 (lineal):</para>
+<programlisting language="sql" role="requires-external-state">SELECT tg
+FROM public.route
+WHERE bus = 12;</programlisting>
+<screen><![CDATA[     tg
+-------------
+ (41,8,87,2)
+(1 row)]]></screen>
+
+				<para>In <varname>blocks.relation</varname>, the hierarchical layer
+				8 row points to street 42 in child layer 7:</para>
+<programlisting language="sql" role="requires-external-state">SELECT element_id AS street_id, element_type AS child_layer_id
+FROM blocks.relation
+WHERE layer_id = 8
+  AND topogeo_id = 87;</programlisting>
+<screen><![CDATA[ street_id | child_layer_id
+-----------+----------------
+        42 |              7
+(1 row)]]></screen>
+
+				<para>Following that reference into layer 7 lists the signed edges
+				(element type 2) composing Oak Street. Note that
+				<varname>relation</varname> records membership and edge orientation,
+				not travel order:</para>
+<programlisting language="sql" role="requires-external-state">SELECT element_id AS edge_id, element_type AS elem_type
+FROM blocks.relation
+WHERE layer_id = 7
+  AND topogeo_id = 42
+ORDER BY abs(element_id);</programlisting>
+<screen><![CDATA[ edge_id | elem_type
+---------+-----------
+       1 |         2
+      -3 |         2
+(2 rows)]]></screen>
+
+				<para>To expand the hierarchical feature to its signed primitive edges
+				in one query, pass <literal>true</literal> to
+				<xref linkend="GetTopoGeomElements"/>:</para>
+<programlisting language="sql" role="requires-external-state">SELECT elem[1] AS edge_id
+FROM public.route AS r
+CROSS JOIN LATERAL topology.GetTopoGeomElements(r.tg, true) AS g(elem)
+WHERE r.bus = 12
+  AND elem[2] = 2
+ORDER BY abs(elem[1]);</programlisting>
+<screen><![CDATA[ edge_id
+---------
+       1
+      -3
+(2 rows)]]></screen>
+
+				<para>Clean up the example session:</para>
+<programlisting language="sql" role="requires-external-state">ROLLBACK;</programlisting>
+			</section>
+		</section>
+	</section>
 
         <section xml:id="Topology_Linework_Faces_Example">
             <title>Building Faces from Linework</title>
@@ -180,10 +411,10 @@ number and an edge number.
 				</para>
 			<orderedlist>
 			  <listitem>
-				<para><varname>sequence</varname> is an integer:  Refers to a topology defined in the topology.topology table which defines the topology schema and srid.</para>
+				<para><varname>sequence</varname> is an <type>integer</type>: The 1-based position of the edge in the result.</para>
 			  </listitem>
 			  <listitem>
-				<para><varname>edge</varname> is an integer: The identifier of an edge.</para>
+				<para><varname>edge</varname> is a <type>bigint</type>: The signed identifier of an edge.</para>
 			  </listitem>
 			</orderedlist>
 		  </refsection>
@@ -196,19 +427,19 @@ number and an edge number.
 			  </refnamediv>
 			  <refsection>
 				<title>Description</title>
-				<para>A composite type that refers to a topology geometry in a specific topology layer, having a specific type and a specific id. The elements of a TopoGeometry are the properties: topology_id, layer_id, id integer, type integer.</para>
+				<para>A composite type that refers to a topology geometry in a specific topology layer, having a specific type and a specific id. The elements of a TopoGeometry are the properties: <varname>topology_id</varname> <type>integer</type>, <varname>layer_id</varname> <type>integer</type>, <varname>id</varname> <type>bigint</type>, <varname>type</varname> <type>integer</type>.</para>
 				<orderedlist>
 				  <listitem>
-					<para><varname>topology_id</varname> is an integer:  Refers to a topology defined in the topology.topology table which defines the topology schema and srid.</para>
+					<para><varname>topology_id</varname> is an <type>integer</type>:  Refers to a topology defined in the <varname>topology.topology</varname> table which defines the topology schema and srid.</para>
 				  </listitem>
 				  <listitem>
-					<para><varname>layer_id</varname> is an integer: The layer_id in the layers table that the TopoGeometry belongs to.  The combination of topology_id, layer_id provides a unique reference in the topology.layers table.</para>
+					<para><varname>layer_id</varname> is an <type>integer</type>: The <varname>layer_id</varname> in the <varname>topology.layer</varname> table that the TopoGeometry belongs to.  The combination of <varname>topology_id</varname>, <varname>layer_id</varname> provides a unique reference in the <varname>topology.layer</varname> table.</para>
 				  </listitem>
 				  <listitem>
-					<para><varname>id</varname> is an integer: The id is the autogenerated sequence number that uniquely defines the topogeometry in the respective topology layer.</para>
+					<para><varname>id</varname> is a <type>bigint</type>: Uniquely identifies the topogeometry within its topology layer (generated from a sequence by default, or supplied explicitly to <xref linkend="CreateTopoGeom"/>).</para>
 				  </listitem>
 				  <listitem>
-					<para><varname>type</varname> integer between 1 - 4 that defines the geometry type: 1:[multi]point, 2:[multi]line, 3:[multi]poly, 4:collection</para>
+					<para><varname>type</varname> is an <type>integer</type> between 1 and 4 that defines the geometry type: 1:[multi]point, 2:[multi]line, 3:[multi]poly, 4:collection.</para>
 				  </listitem>
 				</orderedlist>
 			  </refsection>
@@ -344,7 +575,7 @@ number and an edge number.
 							<row>
 								<entry><varname>useslargeids</varname></entry>
 								<entry><type>boolean NOT NULL DEFAULT false</type></entry>
-								<entry>Whether primitive and <xref linkend="topogeometry"/> identifiers use 64-bit integers (<type>bigint</type> / <type>bigserial</type>) instead of 32-bit integers (<type>integer</type> / <type>serial</type>). Added in 3.6.0.</entry>
+								<entry>Whether primitive and <xref linkend="topogeometry"/> identifiers use 64-bit integers (<type>bigint</type> / <type>bigserial</type>) instead of 32-bit integers (<type>integer</type> / <type>serial</type>). The topology ID and layer IDs remain 32-bit (<type>integer</type>). Added in 3.6.0.</entry>
 							</row>
 						</tbody>
 					</tgroup>
@@ -633,7 +864,7 @@ FROM generate_series(1, 4) As e CROSS JOIN generate_series(1, 3) As t;
 
 			<refsection>
 				<title>Examples</title>
-				<para>This example creates the new table in the <varname>ma_topo</varname> schema. The table could be created in a different schema, in which case <varname>topology_name</varname> and <varname>schema_name</varname> would be different.</para>
+				<para>The table and the topology can be in different schemas. This example creates <varname>ma.parcels</varname> and registers its column with the existing <varname>ma_topo</varname> topology.</para>
 				<programlisting>CREATE SCHEMA ma;
 CREATE TABLE ma.parcels(gid serial, parcel_id varchar(20) PRIMARY KEY, address text);
 SELECT topology.AddTopoGeometryColumn('ma_topo', 'ma', 'parcels', 'topo', 'POLYGON');</programlisting>
@@ -718,7 +949,7 @@ ensuring metadata information about it is updated accordingly.
 			<refsynopsisdiv>
 				<funcsynopsis>
 					<funcprototype>
-					<funcdef>integer <function>DropTopology</function></funcdef>
+					<funcdef>text <function>DropTopology</function></funcdef>
 					<paramdef><type>varchar </type> <parameter>topology_schema_name</parameter></paramdef>
 					</funcprototype>
 				</funcsynopsis>
@@ -2118,7 +2349,7 @@ Layer 5, type Puntal (1), 1 topogeoms
 			<refnamediv>
 				<refname>UpgradeTopology</refname>
 
-				<refpurpose>Upgrades the specified topology to support large ids (int8) for topology and primitive ids.</refpurpose>
+				<refpurpose>Upgrades the specified topology to support 64-bit identifiers (<type>bigint</type>) for primitive and TopoGeometry IDs.</refpurpose>
 			</refnamediv>
 
 			<refsynopsisdiv>
@@ -2133,15 +2364,14 @@ Layer 5, type Puntal (1), 1 topogeoms
 			<refsection>
                 <title>Description</title>
 
-                <para>
-Takes a topology name and upgrades it to support large ids (int8) for topology and primitive ids.
-The function upgrades the following:
-- face (face_id column from int4 to int8, face_id_seq from int4 to int8)
-- node (node_id column from int4 to int8, containing_face column from int4 to int8, node_id_seq from int4 to int8)
-- edge_data (edge_id column from int4 to int8, edge_data_edge_id_seq from int4 to int8, left_face and right_face columns from int4 to int8, start_node and end_node columns from int4 to int8, next_left_edge and next_right_edge columns from int4 to int8)
-- relation (topogeo_id column from int4 to int8, element_id from int4 to int8)
-- topology (useslargeids column set to true)
-                </para>
+                <para>Takes a topology name and upgrades its primitive and TopoGeometry identifier columns, plus its primitive sequences, from <type>integer</type> (<type>int4</type>) to <type>bigint</type> (<type>int8</type>). The topology ID and layer IDs remain 32-bit (<type>integer</type>). The function upgrades the following:</para>
+                <itemizedlist>
+                    <listitem><para><varname>face</varname>: <varname>face_id</varname> column and <varname>face_face_id_seq</varname></para></listitem>
+                    <listitem><para><varname>node</varname>: <varname>node_id</varname> and <varname>containing_face</varname> columns, and <varname>node_node_id_seq</varname></para></listitem>
+                    <listitem><para><varname>edge_data</varname>: <varname>edge_id</varname>, <varname>left_face</varname>, <varname>right_face</varname>, <varname>start_node</varname>, <varname>end_node</varname>, <varname>next_left_edge</varname>, <varname>abs_next_left_edge</varname>, <varname>next_right_edge</varname>, and <varname>abs_next_right_edge</varname> columns, and <varname>edge_data_edge_id_seq</varname></para></listitem>
+                    <listitem><para><varname>relation</varname>: <varname>topogeo_id</varname> and <varname>element_id</varname> columns</para></listitem>
+                    <listitem><para><varname>topology</varname>: sets <varname>useslargeids</varname> to <literal>true</literal></para></listitem>
+                </itemizedlist>
 
                 <!-- use this format if new function -->
                 <para role="availability" conformance="3.6.0">Availability: 3.6.0</para>
@@ -2312,7 +2542,7 @@ makes statistics that include the first batch available to the next
 					<funcprototype>
 						<funcdef>integer <function>CreateTopology</function></funcdef>
 						<paramdef><type>name </type> <parameter>topology_schema_name</parameter></paramdef>
-						<paramdef choice="opt"><type>integer </type> <parameter>srid</parameter></paramdef>
+						<paramdef choice="opt"><type>integer </type> <parameter>srid=0</parameter></paramdef>
 						<paramdef choice="opt"><type>double precision </type> <parameter>prec=0</parameter></paramdef>
 						<paramdef choice="opt"><type>boolean </type> <parameter>hasz=false</parameter></paramdef>
 						<paramdef choice="opt"><type>integer </type> <parameter>topoid=0</parameter></paramdef>
@@ -2331,7 +2561,7 @@ makes statistics that include the first batch available to the next
 				It returns the id of the topology.
 				</para>
 
- 				<para>The <varname>srid</varname> is the <link linkend="spatial_ref_sys">spatial reference system</link> SRID for the topology. The SRID defaults to -1 (unknown) if not specified.
+				<para>The <varname>srid</varname> is the <link linkend="spatial_ref_sys">spatial reference system</link> SRID for the topology. The SRID defaults to 0 (unknown) if not specified.
 				</para>
 
 				<para>The tolerance <varname>prec</varname> is measured in the units of the spatial reference system.
@@ -2346,9 +2576,9 @@ makes statistics that include the first batch available to the next
 				interpolated along that edge. Newly inserted edge endpoints
 				at the node use its Z.</para>
 
-                <para><varname>topoid</varname> optional explicit identifier (allows deterministic topology id assignment, needs to be unique)</para>
+                <para><varname>topoid</varname> optional explicit identifier (allows deterministic topology id assignment, needs to be unique). With the default value of 0, PostGIS assigns the ID.</para>
 
-                <para><varname>useslargeids</varname> optional, defaults to false. If true, the topology will be created to support large ids (int8) for topology and primitive ids.</para>
+                <para><varname>useslargeids</varname> optional, defaults to false. If true, the topology stores 64-bit IDs (<type>bigint</type>) for nodes, edges, faces, and TopoGeometry objects. The topology ID and layer IDs remain 32-bit (<type>integer</type>).</para>
 
                 <para>Face references in <varname>node</varname> and <varname>edge_data</varname>
                 are checked at the end of each statement by default. Within a transaction,
@@ -5093,7 +5323,7 @@ This function does not use nor set the next_left_edge and next_right_edge fields
 						<paramdef><type>varchar </type> <parameter>toponame</parameter></paramdef>
 						<paramdef><type>geometry </type> <parameter>apoint</parameter></paramdef>
 						<paramdef choice="opt"><type>boolean </type> <parameter>allowEdgeSplitting=false</parameter></paramdef>
-						<paramdef choice="opt"><type>boolean </type> <parameter>computeContainingFace=false</parameter></paramdef>
+						<paramdef choice="opt"><type>boolean </type> <parameter>setContainingFace=false</parameter></paramdef>
 					</funcprototype>
 				</funcsynopsis>
 			</refsynopsisdiv>
@@ -5115,8 +5345,9 @@ parameter value.
 	</para>
 
 	<para>
-If <varname>computeContainingFace</varname> is true a newly added node would
-get the correct containing face computed.
+If <varname>setContainingFace</varname> is true a newly added isolated node gets
+its containing face computed; otherwise <varname>containing_face</varname> is
+left <literal>NULL</literal>.
 	</para>
 
                 <note><para>If the <varname>apoint</varname> geometry already exists as a node, the node is not added but the existing nodeid is returned.</para></note>
@@ -5749,7 +5980,9 @@ Existing TopoGeometry objects (with the possible exception of
                 <para>
 When <varname>tolerance</varname> is given it will be used to snap the
 input geometry to existing primitives.
-The special value -1 (default) means use the topology precision as tolerance.
+The special value -1 (default) means use the topology precision as tolerance;
+if that precision is 0, PostGIS computes a small automatic tolerance from the
+input coordinates. Pass 0 to use zero tolerance.
                 </para>
 
                 <para>
@@ -5806,8 +6039,10 @@ ERROR: Geometry cannot be represented using only existing topology primitives
   'POINT(5 0)'::geometry AS split_point;</programlisting>
                 <screen xml:id="totopogeom-existing-example" role="visual-primary visual-output-only text-primary geometry-as-text">LINESTRING(0 0,10 0) | POINT(0 0) | POINT(5 0)</screen>
 
-				<para>This is a full self-contained workflow</para>
-				<para>Create the topology without allowing any tolerance.</para>
+				<para>This example requires a <varname>neighborhoods</varname> table with
+				<varname>gid</varname>, <varname>nei</varname>, and a polygon
+				<varname>geom</varname> column in SRID 2249.</para>
+				<para>Create the topology in the same coordinate system as the input polygons.</para>
 				<programlisting>SELECT topology.CreateTopology('topo_boston_test', 2249);</programlisting>
 				<para>Create a new table.</para>
 <programlisting>CREATE TABLE nei_topo(gid serial primary key, nei varchar(30));</programlisting>
@@ -5825,12 +6060,12 @@ WHERE gid BETWEEN 1 and 15;</programlisting>
 SELECT * FROM
     topology.TopologySummary('topo_boston_test');</programlisting>
 <screen>
-Topology topo_boston_test (5), SRID 2249, precision 0
+Topology topo_boston_test (id 5, SRID 2249, precision 0)
 61 nodes, 87 edges, 35 faces, 15 topogeoms in 1 layers
 Layer 1, type Polygonal (3), 15 topogeoms
  Deploy: public.nei_topo.topo</screen>
 
-				<para>Shrink all TopoGeometry polygons by 10 meters.</para>
+				<para>Shrink all TopoGeometry polygons by 10 units of the coordinate system (US survey feet in SRID 2249), passing 0 for zero snapping tolerance.</para>
         <programlisting><![CDATA[
 UPDATE nei_topo SET topo = toTopoGeom(ST_Buffer(topo, -10), clearTopoGeom(topo), 0);
         ]]></programlisting>
@@ -6018,7 +6253,7 @@ objects and any dependent object in higher hierarchical levels.
 			</refsection>
 			<refsection>
 				<title>Examples</title>
-				<para>Shrink all TopoGeometry polygons by 10 meters.</para>
+				<para>Shrink all TopoGeometry polygons by 10 units of the coordinate system, passing 0 for zero snapping tolerance.</para>
         <programlisting>UPDATE nei_topo SET topo = toTopoGeom(ST_Buffer(topo, -10), clearTopoGeom(topo), 0);</programlisting>
 			</refsection>
 

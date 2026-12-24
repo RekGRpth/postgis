@@ -30,6 +30,12 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Breaking Changes *
 
+ - #6098, GT-1377, ST_Collect returns a GeometryCollection for Polygon inputs
+          and supports flat parallel aggregation; ST_CollectionHomogenize keeps
+          polygons in a GeometryCollection when they cannot form a valid
+          MultiPolygon (use ST_Multi(ST_CollectionHomogenize(ST_Collect(...)))
+          for valid MultiPolygon). REINDEX affected indexes and refresh
+          dependent materialized views. (Paul Norman, Darafei Praliaskouski)
  - #1329, GT-1430, Preserve the SRID in box3d text input and output.
           A box with SRID 4326 now prints as SRID=4326;BOX3D(...).
           Boxes without an SRID keep the old output format. Input now
@@ -444,6 +450,16 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Enhancements *
 
+ - [doc] Fix broken inline markup and output captions in localized manual builds
+          (Darafei Praliaskouski)
+ - #4911, GT-1411, Document coordinate epoch transformations in ST_Transform
+          (Darafei Praliaskouski)
+ - GT-1650, [raster] Skip unnecessary masks in ST_SetValues for point arrays
+          and prebind legacy two-raster ST_MapAlgebraExpr keys (Darafei
+          Praliaskouski)
+ - #5083, [topology] Coalesce polygonizer edge left/right face updates into a
+          single batch pass to halve face-label row updates during
+          ST_CreateTopoGeo (Darafei Praliaskouski)
  - #4048, Add geography overload for postgis_srs_search and fix CRS area
           sorting element size (Darafei Praliaskouski)
  - GT-1333, Opt-in manual builds run examples on a temporary PostgreSQL
@@ -523,8 +539,9 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
  - #6097, [topology] Add exclude_shared_node parameter to
           FindVertexSegmentPairsBelowDistance
           (reported by Lars Aksel Opsahl; fixed by Darafei Praliaskouski)
- - #2211, GH-1046, [raster] Add Map Algebra, Reclass, and PL/pgSQL raster
-          application examples to the manual (Darafei Praliaskouski)
+ - #2211, GH-1046, GT-1534, [raster] Add Map Algebra, Reclass, PL/pgSQL,
+          and PL/V8 raster application examples to the manual
+          (Darafei Praliaskouski)
  - #5914, GT-718, [raster] Keep ST_Resample responsive to interrupts
           (Darafei Praliaskouski)
  - #2113, GT-1242, GH-999, [raster] Choose raster2pgsql overview resampling
@@ -556,6 +573,9 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           (Darafei Praliaskouski)
  - #2578, GT-391, [topology] Document topology.topology and topology.layer
           metadata tables (Darafei Praliaskouski)
+ - #2578, GT-1397, [topology] Document shared edges and hierarchical features
+          with diagrams and a runnable SQL example (reported by Rémi Cura;
+          fixed by Darafei Praliaskouski)
  - GT-1533, #785, [topology] Snap endpoints within topology precision in
           ST_AddIsoEdge, ST_AddEdgeModFace, ST_AddEdgeNewFaces, and
           ST_ChangeEdgeGeom; honor -1 tolerance in GetNodeByPoint,
@@ -563,6 +583,35 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Bug Fixes *
 
+ - GT-1595, [raster] Clarify ST_AsPNG band-selection fallback (including
+          ST_Band returning the original raster on invalid indexes), add
+          regression tests, and remove the duplicate ST_Within reference
+          (Darafei Praliaskouski)
+ - GT-1652, [raster] Fix ST_SetValues overwriting the previous pixel on empty
+          MULTIPOINT members; recompute stored results, REINDEX expression and
+          partial indexes using ST_SetValues, and refresh dependent
+          materialized views after upgrading (Darafei Praliaskouski)
+ - GT-1649, [raster] Fix ST_SetGeoTransform band loss, ST_MakeEmptyCoverage
+          edge tiles, ST_Count and ST_CountAgg overflow, ST_AsJPEG and
+          ST_AsPNG band checks, and numeric ST_SetGeoReference scientific-
+          notation scales (such as 1e-08). These IMMUTABLE functions can
+          return different results for existing inputs; after upgrading,
+          recompute stale stored results (rebuilding affected indexes first
+          if read repairs rely on them), REINDEX expression and partial
+          indexes referencing these functions or recomputed columns, and
+          then refresh dependent materialized views in dependency order
+          (Darafei Praliaskouski)
+ - GT-1648, [raster] Fix ST_NearestValue to track the best candidate distance
+          and ignore out-of-bounds padding on bands without NODATA; recompute
+          stored results, REINDEX expression and partial indexes using
+          ST_NearestValue, and refresh dependent materialized views after
+          upgrading (Darafei Praliaskouski)
+ - GT-1646, #6165, Remove the 5 remaining PG_TRY cleanup blocks using memory
+          context reset and subtransaction callbacks to prevent Windows
+          stack-unwind crashes across those topology, raster clip, and DBSCAN
+          paths, and fix C90 declaration order, cppcheck macro bracing,
+          clang-tidy null-dereference checks, and SVG rasterization
+          (Darafei Praliaskouski)
  - GT-1643, [raster] Fix use-after-free of detoasted short-varlena geometry
           inputs in ST_Draw and ST_MakeEmptyRaster(geom, ...) /
           ST_MakeEmptyRaster(rast, geom) by keeping the backing GSERIALIZED

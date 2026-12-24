@@ -36,6 +36,7 @@
 #undef PACKAGE_VERSION
 
 #include "librtcore.h"
+#include "lwgeom_pg.h"
 
 #if POSTGIS_PGSQL_VERSION > 150
 #include "varatt.h"
@@ -45,22 +46,10 @@
 #if POSTGIS_DEBUG_LEVEL > 0
 
 /* Display a simple message at NOTICE level */
-#define POSTGIS_RT_DEBUG(level, msg) \
-	do \
-	{ \
-		if (POSTGIS_DEBUG_LEVEL >= level) \
-			ereport((level < 1 || level > 5) ? DEBUG5 : (LOG - level), \
-				(errmsg_internal("[%s:%s:%d] " msg, __FILE__, __func__, __LINE__))); \
-	} while (0);
+#define POSTGIS_RT_DEBUG(level, msg) POSTGIS_DEBUG(level, msg)
 
 /* Display a formatted message at NOTICE level (like printf, with variadic arguments) */
-#define POSTGIS_RT_DEBUGF(level, msg, ...) \
-	do \
-	{ \
-		if (POSTGIS_DEBUG_LEVEL >= level) \
-			ereport((level < 1 || level > 5) ? DEBUG5 : (LOG - level), \
-				(errmsg_internal("[%s:%s:%d] " msg, __FILE__, __func__, __LINE__, __VA_ARGS__))); \
-	} while (0);
+#define POSTGIS_RT_DEBUGF(level, msg, ...) POSTGIS_DEBUGF(level, msg, __VA_ARGS__)
 
 #else
 

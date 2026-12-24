@@ -8446,7 +8446,7 @@ SELECT
     ST_Collect(ST_ConvexHull(not_aligned) ORDER BY rid) AS not_aligned,
     ST_Collect(ST_ConvexHull(aligned) ORDER BY rid) AS aligned
 FROM baz</programlisting>
-<screen role="visual-separate-output visual-primary text-primary geometry-as-text">MULTIPOLYGON(((-107.007 50.2,-107.005 50.2,-107.005 50.198,-107.007 50.198,-107.007 50.2)),((-107.004 50.201,-107.002 50.201,-107.002 50.198,-107.004 50.198,-107.004 50.201)),((-107.001 50.201,-106.999 50.201,-106.999 50.198,-107.001 50.198,-107.001 50.201)),((-107.007 50.199,-107.004 50.199,-107.004 50.196,-107.007 50.196,-107.007 50.199)),((-107.004 50.199,-107.001 50.199,-107.001 50.196,-107.004 50.196,-107.004 50.199)),((-107.001 50.199,-106.999 50.199,-106.999 50.196,-107.001 50.196,-107.001 50.199)),((-107.006 50.197,-107.004 50.197,-107.004 50.194,-107.006 50.194,-107.006 50.197)),((-107.004 50.197,-107.001 50.197,-107.001 50.194,-107.004 50.194,-107.004 50.197)),((-107.001 50.197,-106.998 50.197,-106.998 50.195,-107.001 50.195,-107.001 50.197))) | MULTIPOLYGON(((-107.007 50.2,-107.005 50.2,-107.005 50.198,-107.007 50.198,-107.007 50.2)),((-107.005 50.202,-107.001 50.202,-107.001 50.198,-107.005 50.198,-107.005 50.202)),((-107.002 50.202,-106.998 50.202,-106.998 50.198,-107.002 50.198,-107.002 50.202)),((-107.007 50.199,-107.003 50.199,-107.003 50.195,-107.007 50.195,-107.007 50.199)),((-107.005 50.199,-107.001 50.199,-107.001 50.195,-107.005 50.195,-107.005 50.199)),((-107.002 50.199,-106.998 50.199,-106.998 50.195,-107.002 50.195,-107.002 50.199)),((-107.007 50.198,-107.003 50.198,-107.003 50.194,-107.007 50.194,-107.007 50.198)),((-107.005 50.198,-107.001 50.198,-107.001 50.194,-107.005 50.194,-107.005 50.198)),((-107.002 50.198,-106.998 50.198,-106.998 50.194,-107.002 50.194,-107.002 50.198)))</screen>
+<screen role="visual-separate-output visual-primary text-primary geometry-as-text">GEOMETRYCOLLECTION(POLYGON((-107.007 50.2,-107.005 50.2,-107.005 50.198,-107.007 50.198,-107.007 50.2)),POLYGON((-107.004 50.201,-107.002 50.201,-107.002 50.198,-107.004 50.198,-107.004 50.201)),POLYGON((-107.001 50.201,-106.999 50.201,-106.999 50.198,-107.001 50.198,-107.001 50.201)),POLYGON((-107.007 50.199,-107.004 50.199,-107.004 50.196,-107.007 50.196,-107.007 50.199)),POLYGON((-107.004 50.199,-107.001 50.199,-107.001 50.196,-107.004 50.196,-107.004 50.199)),POLYGON((-107.001 50.199,-106.999 50.199,-106.999 50.196,-107.001 50.196,-107.001 50.199)),POLYGON((-107.006 50.197,-107.004 50.197,-107.004 50.194,-107.006 50.194,-107.006 50.197)),POLYGON((-107.004 50.197,-107.001 50.197,-107.001 50.194,-107.004 50.194,-107.004 50.197)),POLYGON((-107.001 50.197,-106.998 50.197,-106.998 50.195,-107.001 50.195,-107.001 50.197))) | GEOMETRYCOLLECTION(POLYGON((-107.007 50.2,-107.005 50.2,-107.005 50.198,-107.007 50.198,-107.007 50.2)),POLYGON((-107.005 50.202,-107.001 50.202,-107.001 50.198,-107.005 50.198,-107.005 50.202)),POLYGON((-107.002 50.202,-106.998 50.202,-106.998 50.198,-107.002 50.198,-107.002 50.202)),POLYGON((-107.007 50.199,-107.003 50.199,-107.003 50.195,-107.007 50.195,-107.007 50.199)),POLYGON((-107.005 50.199,-107.001 50.199,-107.001 50.195,-107.005 50.195,-107.005 50.199)),POLYGON((-107.002 50.199,-106.998 50.199,-106.998 50.195,-107.002 50.195,-107.002 50.199)),POLYGON((-107.007 50.198,-107.003 50.198,-107.003 50.194,-107.007 50.194,-107.007 50.198)),POLYGON((-107.005 50.198,-107.001 50.198,-107.001 50.194,-107.005 50.194,-107.005 50.198)),POLYGON((-107.002 50.198,-106.998 50.198,-106.998 50.194,-107.002 50.194,-107.002 50.198)))</screen>
             </refsection>
 
             <refsection>
@@ -10926,7 +10926,7 @@ FROM dummy_rast WHERE rid=2;</programlisting>
         <refentry xml:id="RT_ST_AsPNG">
             <refnamediv>
                 <refname>ST_AsPNG</refname>
-                <refpurpose>Return the raster tile selected bands as a single portable network graphics (PNG) image (byte array).  If 1, 3, or 4 bands in raster and no bands are specified, then all bands are used.  If more 2 or more than 4 bands and no bands specified, then only band 1 is used.  Bands are mapped to RGB or RGBA space.</refpurpose>
+                <refpurpose>Returns 1, 3, or 4 8BUI/16BUI raster bands as a PNG image in a byte array.</refpurpose>
             </refnamediv>
 
             <refsynopsisdiv>
@@ -10966,7 +10966,20 @@ FROM dummy_rast WHERE rid=2;</programlisting>
             <refsection>
                 <title>Description</title>
 
-                <para>Returns the selected bands of the raster as a single Portable Network Graphics Image (PNG).  Use <xref linkend="RT_ST_AsGDALRaster"/> if you need to export as less common raster types. If no band is specified, then the first 3 bands are exported.  There are many variants of the function with many options. If no <varname>srid</varname> is specified then then srid of the raster is used.  These are itemized below:</para>
+                <para><function>ST_AsPNG</function> applies its band-count rule to the raster
+                passed to it (after <xref linkend="RT_ST_Band"/> for <varname>nband</varname> or
+                <varname>nbands</varname>). When that raster has 1, 3, or 4 bands, all of its bands
+                are exported; when it has 2 bands or more than 4,
+                <function>ST_AsPNG</function> emits a notice and exports only the first of those
+                bands (for example, <code>ARRAY[3,1]</code> on a 3-band raster exports only band
+                3). A zero-band raster has no first band and raises an error when creating the GDAL
+                PNG dataset. If a selection contains an invalid band index,
+                <xref linkend="RT_ST_Band"/> emits a notice and returns the original raster
+                unchanged, so the rule applies to the original raster instead (for example,
+                <code>ARRAY[3,4]</code> on a 3-band raster exports all 3 bands). Every retained band
+                must have pixel type <code>8BUI</code> or <code>16BUI</code>; otherwise an error is
+                raised. Three bands map to RGB and four to RGBA. Use
+                <xref linkend="RT_ST_AsGDALRaster"/> for other output formats.</para>
                 <itemizedlist>
                     <listitem>
                       <para>
@@ -12764,7 +12777,7 @@ END;</programlisting>
                             <term><varname>callbackfunc</varname></term>
                             <listitem>
                                 <para>
-                                    The <varname>callbackfunc</varname> parameter must be the name and signature of an SQL or PL/pgSQL function, cast to a regprocedure. An example PL/pgSQL function example is:
+                                    The <varname>callbackfunc</varname> parameter must be the name and signature of a PostgreSQL function (for example in SQL, PL/pgSQL, or another procedural language such as PL/V8), cast to a <type>regprocedure</type>. An example PL/pgSQL function is:
                                 </para>
                                     <programlisting language="sql">
 CREATE OR REPLACE FUNCTION sample_callbackfunc(value double precision[][][], pos integer[][], VARIADIC userargs text[])
@@ -13224,7 +13237,10 @@ WHERE t1.rid = 1
                         <xref linkend="RT_ST_Circle"/>,
                         <xref linkend="RT_ST_Annulus"/>,
                         <xref linkend="RT_ST_Wedge"/>,
-                        <xref linkend="RT_ST_MapAlgebra_expr"/>
+                        <xref linkend="RT_ST_MapAlgebra_expr"/>,
+                        <xref linkend="RT_Raster_MapAlgebra_Reclass_Rendering"/>,
+                        <xref linkend="RT_PLPGSQL_MapAlgebra"/>,
+                        <xref linkend="RT_PLV8_MapAlgebra"/>
                     </para>
                 </refsection>
 
