@@ -90,6 +90,24 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
  * New Features *
 
+ - GT-1568, GT-184, [topology] Add topology.TopoSnap to snap geometries to
+          topology edge vertices with optional vertex removal and bbox/segment
+          pruning (Sandro Santilli, Darafei Praliaskouski)
+ - GT-1675, [topology] Add AsTopoJSONAgg to export named TopoGeometries as one
+          TopoJSON document with shared arcs (Darafei Praliaskouski)
+ - #5873, GT-1574, [topology] Add topology.FindLayers(regclass, name) and
+          support workflow for partitioned feature tables backed by multiple
+          disconnected topologies (requested by Lars Aksel Opsahl;
+          implemented by Darafei Praliaskouski)
+ - GT-1677, Add ST_HexagonCell and ST_SquareCell to assign each point to a
+          single grid cell by column and row (Darafei Praliaskouski)
+ - GT-1677, Fix exact slant-edge orientation in intervaltree
+          point-in-polygon tests; REINDEX affected expression and partial
+          indexes, recompute stored results, and refresh dependent materialized
+          views after upgrading (Darafei Praliaskouski)
+ - GT-1673, [raster] Create a raster on a reference grid with ST_RastFromArray.
+          ST_SummaryStatsAgg(rast) and ST_CountAgg(rast) use band 1 and exclude
+          NODATA pixels. (Darafei Praliaskouski)
  - GT-1641, [raster] Add bound expression parameters (params record)
           with [p.<field>] placeholders across all expression-mode
           ST_MapAlgebra overloads (Darafei Praliaskouski)
@@ -126,6 +144,13 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
  - GT-1599, [raster] Add ST_CastShadow and ST_SkyViewFactor for horizon-based
           cast shadow and sky-view factor analysis on elevation rasters
           (Darafei Praliaskouski)
+ - #2124, GT-1576, [topology] Let && and ST_Intersects use a B-tree on a
+          registered TopoGeometry column with the existing spatial indexes
+          on topology primitives (Darafei Praliaskouski)
+ - GT-1572, #2124, [topology] Add && between TopoGeometry and geometry in
+          both orders. ST_Intersects checks bounding boxes first and can
+          use a 2D geometry index in read-only REPEATABLE READ and
+          SERIALIZABLE transactions (Darafei Praliaskouski)
  - GT-1548, #873, Add ST_AsCollada and ST_GeomFromCollada for COLLADA 1.4/1.5
           XML export and import (requested by Regina Obe; implemented by
           Darafei Praliaskouski)
@@ -358,6 +383,10 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Performance *
 
+ - #1058, GT-1554, [raster] Add rt_raster_pixel_op C callback driver and
+          move built-in st_*4ma callbacks to C (Darafei Praliaskouski)
+ - GT-1692, [topology] Reuse SPI plans and batch edge updates in
+          ST_RemEdgeModFace (Darafei Praliaskouski)
  - GT-1611, [raster] Avoid redundant ZLEVEL=9 and dual delta passes in
           ST_AsAPNG when unchanged pixels dominate a dirty rectangle
           (Darafei Praliaskouski)
@@ -368,6 +397,9 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           ST_MapAlgebraExpr by evaluating scalar expressions directly instead of
           running SPI per pixel
           (reported by Regina Obe; fixed by Darafei Praliaskouski)
+ - #2862, [topology] TopoGeo_LoadGeometry batches linework and registers
+          faces once per batch. Interleaved points can split a collection
+          into multiple batches (Darafei Praliaskouski)
  - #2993, [topology] Pre-compute face splits before inserting new edges and
           keep outer face on clockwise islands to avoid redundant edge and
           node updates (Darafei Praliaskouski)
@@ -450,8 +482,20 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Enhancements *
 
- - [doc] Fix broken inline markup and output captions in localized manual builds
+ - #1260, GT-1575, [topology] Document and test native PostgreSQL
+          three-role ACL profiles (reader, reuse-only feature editor, and
+          NOINHERIT topology master) for protecting primitive tables
           (Darafei Praliaskouski)
+ - GT-1689, [topology] Skip redundant face MBR recomputation in
+          ST_ChangeEdgeGeom for internal same-face edges
+          (Darafei Praliaskouski)
+ - GT-1690, [topology] Allow index scans on relation.element_id during
+          TopoGeometry edge removal and healing checks
+          (Darafei Praliaskouski)
+ - GT-1681, ST_ClusterKMeans accepts an optional weight parameter
+          independent of the M coordinate (Darafei Praliaskouski)
+ - GT-1659, [doc] Fix broken inline markup and output captions in localized
+          manual builds (Darafei Praliaskouski)
  - #4911, GT-1411, Document coordinate epoch transformations in ST_Transform
           (Darafei Praliaskouski)
  - GT-1650, [raster] Skip unnecessary masks in ST_SetValues for point arrays
@@ -583,6 +627,46 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Bug Fixes *
 
+ - #5786, GT-1693, [topology] Validate rounded crossing targets before
+          moving edges in TopoGeo_AddLineString and preserve exact
+          endpoints at explicit zero tolerance (reported by Lars Aksel
+          Opsahl; fixed by Darafei Praliaskouski)
+ - GT-1691, [topology] Keep segment endpoint contacts when whole-edge
+          snapping exceeds tolerance in TopoGeo_AddLineString (Darafei
+          Praliaskouski)
+ - GT-1687, [topology] Fix ST_RemoveIsoEdge allowing removal of edges
+          referenced with negative orientation by TopoGeometry objects
+          (Darafei Praliaskouski)
+ - GT-1688, [topology] Fix ValidateTopology(toponame, bbox) missing
+          invalid edge linking on edges whose endpoints lie outside bbox
+          (Darafei Praliaskouski)
+ - GT-1686, [topology] Fix ST_ChangeEdgeGeom and edge snapping missing
+          spiral edge motion collisions when signed winding number changes
+          (Darafei Praliaskouski)
+ - GT-1685, [topology] Avoid pulling nearby disjoint edges into
+          TopoGeo_AddLineString endpoint and crossing splits at zero tolerance
+          (reported by Lars Aksel Opsahl / Norwegian Institute of Bioeconomy
+          Research (NIBIO); fixed by Darafei Praliaskouski)
+ - GT-1669, [raster] Fix ST_Union NODATA marker comparison across close float
+          values and 32BF fallback collisions; recompute stored results and
+          REINDEX affected indexes after upgrading (Darafei Praliaskouski)
+ - GT-1669, [raster] Fix ST_ValueCount and ST_ValuePercent on all-NODATA bands
+          and zero-area coverage tiles; recompute stored results and REINDEX
+          affected indexes after upgrading (Darafei Praliaskouski)
+ - GT-1669, [raster] Fix near-NODATA detection in rt_band_read_samples
+          (ST_Slope, ST_Aspect, ST_HillShade, ST_TPI, ST_TRI, ST_Roughness,
+          ST_Blur, ST_Sharpen, ST_EdgeDetect, ST_CastShadow, ST_SkyViewFactor,
+          ST_Convolution, ST_Wedge, ST_Annulus, ST_Circle); recompute stored
+          results and REINDEX affected indexes after upgrading
+          (Darafei Praliaskouski)
+ - GT-1665, [raster] Fix ST_AsRasterAgg losing aggregate state across rows by
+          reusing ST_Union's C accumulator (fixes MEAN, COUNT, RANGE, and
+          single-row groups; switches STYPE to internal and rejects changing
+          uniontype within a group). (Darafei Praliaskouski)
+ - GT-1664, [raster] Fix ST_Clip band selection on full-cover shortcut,
+          ST_IsCoverageTile 1-pixel edge check, and ST_CreateOverview identifier
+          quoting; REINDEX affected ST_Clip/ST_IsCoverageTile indexes after
+          upgrading (Darafei Praliaskouski)
  - GT-1595, [raster] Clarify ST_AsPNG band-selection fallback (including
           ST_Band returning the original raster on invalid indexes), add
           regression tests, and remove the duplicate ST_Within reference

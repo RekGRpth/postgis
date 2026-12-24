@@ -469,5 +469,126 @@ psql_exec(
     die "Case 8b DropTopology failed: rca=$rca rcb=$rcb\n" if $rca != 0 || $rcb != 0;
 }
 
+# 9. Read the topology after a waiting TopoGeometry argument reuses a
+# point committed by the other session.
+psql_exec(<<'SQL');
+SELECT topology.CreateTopology('topo_snap');
+CREATE TABLE public.snap_feat (id int);
+SELECT topology.AddTopoGeometryColumn('topo_snap', 'public', 'snap_feat', 'tg', 'POINT');
+SQL
+{
+    my ($pa, $a_out, $a_in) = open_session(0);
+    print {$a_in} <<'SQL';
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT topology.TopoGeo_AddPoint('topo_snap', 'POINT(77 77)');
+SELECT 'A_READY';
+SQL
+    read_until($a_out, 'A_READY');
+
+    my ($pb, $b_out, $b_in) = open_session(0);
+    print {$b_in} <<'SQL';
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT pg_backend_pid();
+WITH made AS MATERIALIZED (
+    SELECT topology.toTopoGeom('POINT(77 77)', 'topo_snap', 1) AS tg
+)
+SELECT topology.ST_Intersects(tg, 'POINT(77 77)'::geometry),
+       tg OPERATOR(topology.&&) 'POINT(77 77)'::geometry
+FROM made;
+COMMIT;
+SELECT 'B_DONE';
+SQL
+    read_until($b_out, 'BEGIN');
+    my $b_pgpid = <$b_out>;
+    die "Case 9 missing B backend pid\n" unless defined $b_pgpid;
+    $b_pgpid =~ s/\r?\n$//;
+    wait_for_face_lock_wait($b_pgpid);
+
+    print {$a_in} "COMMIT;\nSELECT 'A_DONE';\n";
+    read_until($a_out, 'A_DONE');
+    my $result = read_until($b_out, 'B_DONE');
+    die "Case 9 predicates missed the committed point: " . join(' | ', @$result) . "\n"
+        unless grep { $_ eq 't|t' } @$result;
+
+    my ($rca) = close_session($pa, $a_out, $a_in);
+    my ($rcb) = close_session($pb, $b_out, $b_in);
+    die "Case 9 sessions failed: rca=$rca rcb=$rcb\n" if $rca != 0 || $rcb != 0;
+}
+
+# The predicate error must roll back the point created by its argument.
+psql_exec(<<'SQL');
+DO $$
+BEGIN
+    BEGIN
+        PERFORM topology.ST_Intersects(
+            topology.toTopoGeom('POINT(78 78)', 'topo_snap', 1),
+            'SRID=3857;POINT(78 78)'::geometry
+        );
+    EXCEPTION WHEN raise_exception THEN
+        IF SQLERRM <> 'ST_Intersects: Operation on mixed SRID geometries (0 != 3857)' THEN
+            RAISE;
+        END IF;
+        RETURN;
+    END;
+    RAISE EXCEPTION 'expected mixed SRID error from ST_Intersects';
+END
+$$;
+SQL
+
+my $nodes = psql_scalar("SELECT count(*) = 1 AND bool_and(ST_X(geom) = 77 AND ST_Y(geom) = 77)
+                        FROM topo_snap.node;");
+die "Case 9 expected one point at (77 77)\n" if $nodes ne 't';
+my $errs = psql_scalar("SELECT count(*) FROM topology.ValidateTopology('topo_snap');");
+die "Case 9 ValidateTopology errors=$errs\n" if $errs ne '0';
+
+
+# 10. REPEATABLE READ must detect a concurrent survivor face change even
+# when the survivor MBR initially covers the removed face's MBR.
+for my $case ('10a', '10b') {
+    psql_exec(<<'SQL');
+SELECT topology.CreateTopology('topo_remedge');
+SELECT topology.TopoGeo_AddLineString('topo_remedge',
+  'LINESTRING(6 4,4 5,3 7,2 5,2 0,4 0,0 -2,10 -2,10 5)');
+SELECT topology.TopoGeo_AddLineString('topo_remedge', 'LINESTRING(10 5,8 8,6 4)');
+SELECT topology.TopoGeo_AddLineString('topo_remedge', 'LINESTRING(4 0,4 5)');
+SQL
+    my $divider = psql_scalar(<<'SQL');
+SELECT e.edge_id, r.face_id FROM topo_remedge.edge_data e
+JOIN topo_remedge.face l ON l.face_id = e.left_face
+JOIN topo_remedge.face r ON r.face_id = e.right_face
+WHERE e.geom = 'LINESTRING(4 0,4 5)'::geometry AND ST_Covers(r.mbr, l.mbr);
+SQL
+    die "Case $case expected the right face MBR to cover the left face MBR\n"
+        unless $divider =~ /^\d+\|\d+$/;
+    my ($edge, $face) = split /\|/, $divider;
+
+    # Shrink the right face by editing an edge away from the divider.
+    my $shrink = <<'SQL';
+SELECT topology.ST_ChangeEdgeGeom('topo_remedge', edge_id, 'LINESTRING(10 5,8 4,6 4)')
+FROM topo_remedge.edge_data WHERE geom = 'LINESTRING(10 5,8 8,6 4)'::geometry;
+SQL
+    my $merge = "SELECT topology.ST_RemEdgeModFace('topo_remedge', $edge);";
+    # In 10a the merge sees an old MBR. In 10b the shrink sees old face membership.
+    my ($first_edit, $stale_edit) = $case eq '9a' ? ($shrink, $merge) : ($merge, $shrink);
+    my $read_ymax = "SELECT ST_YMax(mbr) FROM topo_remedge.face WHERE face_id = $face;";
+
+    my ($pa, $a_out, $a_in) = open_session(1);
+    print {$a_in} "BEGIN ISOLATION LEVEL REPEATABLE READ;\n"
+        . "SELECT count(*) FROM topo_remedge.face;\nSELECT 'A_READY';\n";
+    read_until($a_out, 'A_READY');
+
+    psql_exec("$first_edit\n");
+    print {$a_in} "$stale_edit\n\\echo SQLSTATE :SQLSTATE\nCOMMIT;\n";
+    my ($rca, $ra) = close_session($pa, $a_out, $a_in);
+    die "Case $case expected SQLSTATE 40001 and rollback (rc=$rca, ymax="
+        . psql_scalar($read_ymax) . "):\n$ra\n"
+        unless $rca == 0 && $ra =~ /^SQLSTATE 40001\r?\nROLLBACK\r?$/m;
+
+    psql_exec("$stale_edit\n");
+    my $ymax = psql_scalar($read_ymax);
+    die "Case $case merged face ymax='$ymax', expected 7\n" if $ymax ne '7';
+    psql_exec("SELECT topology.DropTopology('topo_remedge');\n");
+}
+
 print "concurrent topology editing tests passed\n";
 exit 0;

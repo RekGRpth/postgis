@@ -16,22 +16,36 @@
 #include "miscadmin.h"      /* for CHECK_FOR_INTERRUPTS */
 #include "c.h"              /* for UINT64_FORMAT and uint64 */
 #include "common/shortest_dec.h"
+#include "utils/acl.h"      /* for pg_class_aclcheck */
 #include "utils/builtins.h" /* for cstring_to_text, pg_lltoa, pg_ulltoa_n */
 #include "utils/elog.h"
 #include "utils/lsyscache.h" /* for get_typlenbyvalalign */
 #include "utils/memutils.h"  /* for transaction contexts */
 #include "utils/hsearch.h"   /* for HTAB */
 #include "utils/array.h"     /* for ArrayType */
+#include "utils/acl.h"
+#include "utils/fmgroids.h"
+#include "utils/rls.h"
 #include "utils/jsonb.h"
 #include "utils/typcache.h"  /* for lookup_rowtype_tupdesc */
-#include "catalog/namespace.h" /* for get_namespace_oid */
+#include "catalog/namespace.h" /* for get_namespace_oid, LookupExplicitNamespace */
+#include "catalog/pg_am_d.h"
+#include "catalog/pg_operator_d.h"
 #include "catalog/pg_type.h"   /* for INT4OID, TEXTOID, REGCLASSOID */
 #include "lib/stringinfo.h"
 #include "access/htup_details.h" /* for heap_form_tuple() */
+#include "access/stratnum.h"     /* for RTOverlapStrategyNumber */
 #include "access/xact.h"         /* for RegisterXactCallback */
 #include "executor/executor.h"   /* for GetAttributeByName(), GetAttributeByNum */
 #include "funcapi.h"             /* for FuncCallContext */
 #include "executor/spi.h"        /* this is what you need to work with SPI */
+#include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
+#include "nodes/supportnodes.h"
+#include "optimizer/clauses.h"
+#include "optimizer/optimizer.h"
+#include "parser/parsetree.h"
+#include "parser/parse_func.h"
 #include "utils/syscache.h"      /* for GetSysCacheOid2 */
 #include "utils/guc.h"           /* for NewGUCNestLevel, set_config_option, AtEOXact_GUC */
 #include "inttypes.h"            /* for PRId64 */
@@ -111,6 +125,11 @@ struct LWT_BE_DATA_T {
 	TOPOGEO_SPLIT_TRACKER *split_tracker;
 	TopoStateGuard *state_guards;
 	const LWT_BE_TOPOLOGY *last_loaded_topo;
+	bool batch_pivot_active;
+	bool batch_pivot_inserted;
+	const LWT_BE_TOPOLOGY *batch_pivot_topo;
+	HTAB *batch_owned_edges;
+	MemoryContext batch_owned_ctx;
 };
 
 static LWT_BE_DATA be_data;
@@ -425,17 +444,141 @@ cb_lastErrorMessage(const LWT_BE_DATA *be)
 static bool
 prepare_kept_plan(SPIPlanPtr *plan, const char *sql, int nargs, Oid *argtypes, const LWT_BE_DATA *be)
 {
+	SPIPlanPtr prepared;
+
 	if (*plan)
 		return true;
 
-	*plan = SPI_prepare(sql, nargs, argtypes);
-	if (!*plan)
+	prepared = SPI_prepare(sql, nargs, argtypes);
+	if (!prepared)
 	{
 		cberror(be, "unexpected return (%d) from query preparation: %s", SPI_result, sql);
 		return false;
 	}
-	SPI_keepplan(*plan);
+	if (SPI_keepplan(prepared) != 0)
+	{
+		SPI_freeplan(prepared);
+		cberror(be, "could not keep query plan: %s", sql);
+		return false;
+	}
+	*plan = prepared;
 	return true;
+}
+
+/* One bounded slot per fixed query. Check the live relation even after a
+ * rollback, and the schema name too: a rename preserves the relation OID
+ * but changes the SQL PostgreSQL will reparse on invalidation. */
+typedef struct {
+	const char *table;
+	SPIPlanPtr plan;
+	Oid relid;
+	int topology_id;
+	bool large_ids;
+	bool busy;
+	char name[NAMEDATALEN];
+} TopologyPlan;
+
+static int
+execute_topology_plan(const LWT_BE_TOPOLOGY *topo,
+		      TopologyPlan *slot,
+		      const char *sql,
+		      int nargs,
+		      Oid *types,
+		      Datum *values,
+		      bool read_only,
+		      long limit)
+{
+	MemoryContext context = CurrentMemoryContext;
+	Oid relid;
+	int result;
+
+	/* A trigger must not evict a plan in use. Let the SQL parser truncate
+	 * long schema identifiers, since topology metadata keeps the full name. */
+	if (!slot || slot->busy || topo->table_prefix || strlen(topo->name) >= NAMEDATALEN)
+	{
+		result = SPI_execute_with_args(sql, nargs, types, values, NULL, read_only, limit);
+		MemoryContextSwitchTo(context);
+		return result;
+	}
+
+	/* Resolve pg_temp as the SQL parser does for a qualified table name. */
+	relid = get_relname_relid(slot->table, LookupExplicitNamespace(topo->name, false));
+	if (slot->plan && (!OidIsValid(relid) || slot->relid != relid || slot->topology_id != topo->id ||
+			   slot->large_ids != topo->usesLargeIDs || strcmp(slot->name, topo->name)))
+	{
+		SPI_freeplan(slot->plan);
+		slot->plan = NULL;
+	}
+	slot->busy = true;
+	PG_TRY();
+	{
+		if (!slot->plan)
+		{
+			if (!prepare_kept_plan(&slot->plan, sql, nargs, types, topo->be_data))
+				lwpgerror("%s", cb_lastErrorMessage(topo->be_data));
+			slot->relid = relid;
+			slot->topology_id = topo->id;
+			slot->large_ids = topo->usesLargeIDs;
+			strlcpy(slot->name, topo->name, sizeof(slot->name));
+		}
+		result = SPI_execute_plan(slot->plan, values, NULL, read_only, limit);
+	}
+	PG_FINALLY();
+	{
+		slot->busy = false;
+	}
+	PG_END_TRY();
+	MemoryContextSwitchTo(context);
+	return result;
+}
+
+static int
+execute_id_plan(const LWT_BE_TOPOLOGY *topo,
+		TopologyPlan *slot,
+		const char *sql,
+		const LWT_ELEMID *ids,
+		uint32_t nids,
+		bool read_only,
+		long limit)
+{
+	Oid types[3];
+	Datum values[3];
+
+	Assert(nids <= lengthof(values));
+	for (uint32_t i = 0; i < nids; ++i)
+	{
+		/* Never truncate a bigint lookup to an unrelated int4 primitive. */
+		bool wide = topo->usesLargeIDs || ids[i] < INT32_MIN || ids[i] > INT32_MAX;
+
+		if (wide != topo->usesLargeIDs)
+			slot = NULL;
+		types[i] = wide ? INT8OID : INT4OID;
+		values[i] = wide ? Int64GetDatum(ids[i]) : Int32GetDatum(ids[i]);
+	}
+	return execute_topology_plan(topo, slot, sql, nids, types, values, read_only, limit);
+}
+
+static int64
+write_by_id(const LWT_BE_TOPOLOGY *topo,
+	    TopologyPlan *slot,
+	    const char *query,
+	    const LWT_ELEMID *ids,
+	    uint32_t nids,
+	    int expected)
+{
+	char *sql = psprintf(query, topo->quoted_name, topo->id);
+	int result = execute_id_plan(topo, slot, sql, ids, nids, false, 0);
+
+	if (result != expected)
+	{
+		cberror(topo->be_data, "unexpected return (%d) from query execution: %s", result, sql);
+		pfree(sql);
+		return -1;
+	}
+	pfree(sql);
+	if (SPI_processed)
+		topo->be_data->data_changed = true;
+	return SPI_processed;
 }
 
 static LWT_BE_TOPOLOGY *
@@ -954,7 +1097,6 @@ load_topology_for_geom_check(LWT_TOPOLOGY *topo, const GSERIALIZED *geom, LWGEOM
 		if (lwgeom)
 			lwgeom_free(lwgeom);
 		lwt_FreeTopology(topo);
-		be_data.last_loaded_topo = NULL;
 		SPI_finish();
 		lwpgerror("Geometry SRID (%d) does not match topology SRID (%d)", geom_srid, topo_srid);
 	}
@@ -1705,6 +1847,19 @@ getNotNullInt64(HeapTuple row, TupleDesc desc, int col, int64 *val)
 	return 1;
 }
 
+static void
+append_id_list(StringInfo sql, const LWT_ELEMID *ids, uint64_t count, bool bind)
+{
+	if (bind)
+	{
+		Assert(count == 1 || count == 2);
+		appendStringInfoString(sql, count == 1 ? "$1" : "$1,$2");
+		return;
+	}
+	for (uint64_t i = 0; i < count; ++i)
+		appendStringInfo(sql, "%s%" LWTFMT_ELEMID, i ? "," : "", ids[i]);
+}
+
 /* ----------------- Callbacks start here ------------------------ */
 
 static LWT_ISO_EDGE *
@@ -1713,6 +1868,8 @@ cb_getEdgeById(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *num
 	LWT_ISO_EDGE *edges;
 	int spi_result;
 	MemoryContext oldcontext = CurrentMemoryContext;
+	static TopologyPlan plan = {.table = "edge_data"};
+	const bool cached = *numelems == 1 && fields == LWT_COL_EDGE_ALL;
 	StringInfoData sqldata;
 	StringInfo sql = &sqldata;
 	uint64_t i;
@@ -1722,15 +1879,13 @@ cb_getEdgeById(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *num
 	addEdgeFields(sql, fields, 0);
 	appendStringInfo(sql, " FROM %s.\"%sedge_data\"", topo->quoted_name, topology_table_prefix(topo));
 	appendStringInfoString(sql, " WHERE edge_id IN (");
-	// add all identifiers here
-	for (i = 0; i < *numelems; ++i)
-	{
-		appendStringInfo(sql, "%s%" LWTFMT_ELEMID, (i ? "," : ""), ids[i]);
-	}
+	append_id_list(sql, ids, *numelems, cached);
 	appendStringInfoString(sql, ")");
 	POSTGIS_DEBUGF(1, "cb_getEdgeById query: %s", sql->data);
 
-	spi_result = SPI_execute(sql->data, !topo->be_data->data_changed, *numelems);
+	spi_result =
+	    cached ? execute_id_plan(topo, &plan, sql->data, ids, *numelems, !topo->be_data->data_changed, *numelems)
+		   : SPI_execute(sql->data, !topo->be_data->data_changed, *numelems);
 	MemoryContextSwitchTo(oldcontext); /* switch back */
 	if (spi_result != SPI_OK_SELECT)
 	{
@@ -1745,6 +1900,7 @@ cb_getEdgeById(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *num
 	*numelems = SPI_processed;
 	if (!SPI_processed)
 	{
+		SPI_freetuptable(SPI_tuptable);
 		return NULL;
 	}
 
@@ -1766,6 +1922,10 @@ cb_getEdgeByNode(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *n
 	LWT_ISO_EDGE *edges;
 	int spi_result;
 
+	static TopologyPlan plans[] = {{.table = "edge_data"}, {.table = "edge_data"}};
+	const int link_fields = LWT_COL_EDGE_EDGE_ID | LWT_COL_EDGE_START_NODE | LWT_COL_EDGE_END_NODE |
+				LWT_COL_EDGE_NEXT_LEFT | LWT_COL_EDGE_NEXT_RIGHT;
+	const bool cached = (*numelems == 1 || *numelems == 2) && fields == link_fields;
 	StringInfoData sqldata;
 	StringInfo sql = &sqldata;
 	uint64_t i;
@@ -1776,23 +1936,18 @@ cb_getEdgeByNode(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *n
 	addEdgeFields(sql, fields, 0);
 	appendStringInfo(sql, " FROM %s.\"%sedge_data\"", topo->quoted_name, topology_table_prefix(topo));
 	appendStringInfoString(sql, " WHERE start_node IN (");
-	// add all identifiers here
-	for (i = 0; i < *numelems; ++i)
-	{
-		appendStringInfo(sql, "%s%" LWTFMT_ELEMID, (i ? "," : ""), ids[i]);
-	}
+	append_id_list(sql, ids, *numelems, cached);
 	appendStringInfoString(sql, ") OR end_node IN (");
-	// add all identifiers here
-	for (i = 0; i < *numelems; ++i)
-	{
-		appendStringInfo(sql, "%s%" LWTFMT_ELEMID, (i ? "," : ""), ids[i]);
-	}
+	append_id_list(sql, ids, *numelems, cached);
 	appendStringInfoString(sql, ")");
 
 	POSTGIS_DEBUGF(1, "cb_getEdgeByNode query: %s", sql->data);
 	POSTGIS_DEBUGF(1, "data_changed is %d", topo->be_data->data_changed);
 
-	spi_result = SPI_execute(sql->data, !topo->be_data->data_changed, 0);
+	spi_result = cached
+			 ? execute_id_plan(
+			       topo, &plans[*numelems - 1], sql->data, ids, *numelems, !topo->be_data->data_changed, 0)
+			 : SPI_execute(sql->data, !topo->be_data->data_changed, 0);
 	MemoryContextSwitchTo(oldcontext); /* switch back */
 	if (spi_result != SPI_OK_SELECT)
 	{
@@ -1807,6 +1962,7 @@ cb_getEdgeByNode(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *n
 	*numelems = SPI_processed;
 	if (!SPI_processed)
 	{
+		SPI_freetuptable(SPI_tuptable);
 		return NULL;
 	}
 
@@ -1842,6 +1998,7 @@ cb_getEdgeByFace(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *n
 	int16 typlen;
 	bool typbyval;
 	char typalign;
+	bool query_has_minus_one = false;
 
 	/* Match the callback argument type to the topology schema's chosen ID width. */
 	idtype = topo->usesLargeIDs ? INT8OID : INT4OID;
@@ -1850,6 +2007,8 @@ cb_getEdgeByFace(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *n
 	datum_ids = palloc(sizeof(Datum) * (*numelems));
 	for (i = 0; i < *numelems; ++i)
 	{
+		if (ids[i] == -1)
+			query_has_minus_one = true;
 		datum_ids[i] = topo->usesLargeIDs ? Int64GetDatum(ids[i]) : Int32GetDatum(ids[i]);
 	}
 	array_ids = construct_array(datum_ids, *numelems, idtype, typlen, typbyval, typalign);
@@ -1913,6 +2072,29 @@ cb_getEdgeByFace(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *n
 
 	SPI_freetuptable(SPI_tuptable);
 
+	if (query_has_minus_one && topo->be_data->batch_pivot_active && topo->be_data->batch_pivot_topo == topo &&
+	    *numelems > 0 && (fields & LWT_COL_EDGE_EDGE_ID))
+	{
+		/* Reject any unlabelled edge introduced by a trigger mid-batch rather
+		 * than folding unrelated caller-owned edges into batch face resolution. */
+		for (i = 0; i < *numelems; ++i)
+		{
+			bool found = false;
+			if (!topo->be_data->batch_owned_edges ||
+			    !hash_search(topo->be_data->batch_owned_edges, &edges[i].edge_id, HASH_FIND, &found))
+			{
+				LWT_ELEMID foreign_id = edges[i].edge_id;
+				pfree(edges);
+				*numelems = UINT64_MAX;
+				cberror(topo->be_data,
+					"Cannot use batch face resolution: unlabelled edge %" LWTFMT_ELEMID
+					" was not created by this batch",
+					foreign_id);
+				return NULL;
+			}
+		}
+	}
+
 	return edges;
 }
 
@@ -1921,6 +2103,8 @@ cb_getFacesById(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *nu
 {
 	LWT_ISO_FACE *faces;
 	int spi_result;
+	static TopologyPlan plan = {.table = "face"};
+	const bool cached = *numelems == 2 && fields == LWT_COL_FACE_ALL;
 	StringInfoData sqldata;
 	StringInfo sql = &sqldata;
 	uint64_t i;
@@ -1931,17 +2115,14 @@ cb_getFacesById(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *nu
 	addFaceFields(sql, fields);
 	appendStringInfo(sql, " FROM %s.\"%sface\"", topo->quoted_name, topology_table_prefix(topo));
 	appendStringInfoString(sql, " WHERE face_id IN (");
-	// add all identifiers here
-	for (i = 0; i < *numelems; ++i)
-	{
-		appendStringInfo(sql, "%s%" LWTFMT_ELEMID, (i ? "," : ""), ids[i]);
-	}
+	append_id_list(sql, ids, *numelems, cached);
 	appendStringInfoString(sql, ")");
 
 	POSTGIS_DEBUGF(1, "cb_getFaceById query: %s", sql->data);
 	POSTGIS_DEBUGF(1, "data_changed is %d", topo->be_data->data_changed);
 
-	spi_result = SPI_execute(sql->data, !topo->be_data->data_changed, 0);
+	spi_result = cached ? execute_id_plan(topo, &plan, sql->data, ids, *numelems, !topo->be_data->data_changed, 0)
+			    : SPI_execute(sql->data, !topo->be_data->data_changed, 0);
 	MemoryContextSwitchTo(oldcontext); /* switch back */
 	if (spi_result != SPI_OK_SELECT)
 	{
@@ -1956,6 +2137,7 @@ cb_getFacesById(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *nu
 	*numelems = SPI_processed;
 	if (!SPI_processed)
 	{
+		SPI_freetuptable(SPI_tuptable);
 		return NULL;
 	}
 
@@ -3356,6 +3538,144 @@ cb_insertNodes(const LWT_BE_TOPOLOGY *topo, LWT_ISO_NODE *nodes, uint64_t numele
 	return 1;
 }
 
+typedef struct {
+	TopoStateGuard base;
+	bool previous_active;
+	bool previous_inserted;
+	const LWT_BE_TOPOLOGY *previous_topo;
+	HTAB *previous_owned_edges;
+	MemoryContext previous_owned_ctx;
+} BatchPivotGuard;
+
+static void
+batch_pivot_restore(TopoStateGuard *base)
+{
+	BatchPivotGuard *guard = (BatchPivotGuard *)base;
+
+	be_data.batch_pivot_active = guard->previous_active;
+	be_data.batch_pivot_inserted = guard->previous_inserted;
+	be_data.batch_pivot_topo = guard->previous_topo;
+	be_data.batch_owned_edges = guard->previous_owned_edges;
+	be_data.batch_owned_ctx = guard->previous_owned_ctx;
+}
+
+static void
+_record_batch_owned_edge(LWT_BE_DATA *bd, LWT_ELEMID edge_id)
+{
+	if (!bd->batch_owned_ctx)
+		return;
+	if (!bd->batch_owned_edges)
+	{
+		HASHCTL ctl = {0};
+		ctl.keysize = sizeof(LWT_ELEMID);
+		ctl.entrysize = sizeof(LWT_ELEMID);
+		ctl.hcxt = bd->batch_owned_ctx;
+		bd->batch_owned_edges =
+		    hash_create("Topology batch owned edges", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	hash_search(bd->batch_owned_edges, &edge_id, HASH_ENTER, NULL);
+}
+
+static bool
+_can_use_batch_pivot_face(const LWT_BE_TOPOLOGY *topo)
+{
+	Oid nsp_oid;
+	Oid face_oid;
+	Oid edge_oid;
+	Oid userid;
+
+	if (!topo || !topo->name)
+		return false;
+	nsp_oid = get_namespace_oid(topo->name, true);
+	if (!OidIsValid(nsp_oid))
+		return false;
+	face_oid = get_relname_relid("face", nsp_oid);
+	if (!OidIsValid(face_oid))
+		return false;
+	edge_oid = get_relname_relid("edge_data", nsp_oid);
+	if (!OidIsValid(edge_oid))
+		return false;
+	userid = GetUserId();
+	return pg_class_aclcheck(face_oid, userid, ACL_SELECT) == ACLCHECK_OK &&
+	       pg_class_aclcheck(face_oid, userid, ACL_INSERT) == ACLCHECK_OK &&
+	       pg_class_aclcheck(face_oid, userid, ACL_DELETE) == ACLCHECK_OK &&
+	       pg_class_aclcheck(edge_oid, userid, ACL_SELECT) == ACLCHECK_OK &&
+	       pg_class_aclcheck(edge_oid, userid, ACL_UPDATE) == ACLCHECK_OK;
+}
+
+static bool
+_check_batch_pivot(const LWT_BE_TOPOLOGY *topo, bool read_only, bool *occupied)
+{
+	MemoryContext oldcontext = CurrentMemoryContext;
+	char *sql = psprintf(
+	    "SELECT 1 FROM %s.face WHERE face_id = -1 "
+	    "UNION ALL SELECT 1 FROM %s.edge_data WHERE left_face = -1 OR right_face = -1",
+	    topo->quoted_name,
+	    topo->quoted_name);
+	int spi_result = SPI_execute(sql, read_only, 1);
+
+	MemoryContextSwitchTo(oldcontext);
+	pfree(sql);
+	if (spi_result != SPI_OK_SELECT)
+		return false;
+	*occupied = SPI_processed > 0;
+	SPI_freetuptable(SPI_tuptable);
+	return true;
+}
+
+static bool
+_has_preexisting_pivot_or_unlabelled(const LWT_BE_TOPOLOGY *topo)
+{
+	bool occupied;
+
+	/* Fall back to incremental mode if preflight state cannot be read. */
+	return !_check_batch_pivot(topo, !topo->be_data->data_changed, &occupied) || occupied;
+}
+
+static bool
+_ensure_batch_pivot_face(const LWT_BE_TOPOLOGY *topo)
+{
+	MemoryContext oldcontext = CurrentMemoryContext;
+	StringInfoData sql;
+	int spi_result;
+	bool occupied;
+
+	if (!topo->be_data->batch_pivot_active || topo->be_data->batch_pivot_topo != topo ||
+	    topo->be_data->batch_pivot_inserted)
+		return true;
+
+	/* Use a fresh snapshot to see changes made by triggers since preflight. */
+	if (!_check_batch_pivot(topo, false, &occupied))
+	{
+		cberror(topo->be_data, "Failed checking topology batch pivot state");
+		return false;
+	}
+	if (occupied)
+	{
+		/* Preflight verified no -1 face or unlabelled edges existed. If a
+		 * trigger introduced them mid-batch, reject rather than silently
+		 * disabling the pivot guard and sweeping up unrelated edges. */
+		cberror(topo->be_data,
+			"Cannot use batch face resolution: face -1 or unlabelled edges appeared after preflight");
+		return false;
+	}
+
+	initStringInfo(&sql);
+	appendStringInfo(&sql, "INSERT INTO %s.face(face_id) VALUES (-1)", topo->quoted_name);
+	spi_result = SPI_execute(sql.data, false, 0);
+	MemoryContextSwitchTo(oldcontext);
+	if (spi_result != SPI_OK_INSERT || SPI_processed != 1)
+	{
+		pfree(sql.data);
+		cberror(topo->be_data, "Failed creating temporary batch pivot face");
+		return false;
+	}
+	topo->be_data->data_changed = true;
+	topo->be_data->batch_pivot_inserted = true;
+	pfree(sql.data);
+	return true;
+}
+
 static int
 cb_insertEdges(const LWT_BE_TOPOLOGY *topo, LWT_ISO_EDGE *edges, uint64_t numelems)
 {
@@ -3368,6 +3688,20 @@ cb_insertEdges(const LWT_BE_TOPOLOGY *topo, LWT_ISO_EDGE *edges, uint64_t numele
 
 	if (topology_write_rejected(topo))
 		return -1;
+
+	if (topo->be_data->batch_pivot_active && topo->be_data->batch_pivot_topo == topo &&
+	    !topo->be_data->batch_pivot_inserted)
+	{
+		for (i = 0; i < numelems; ++i)
+		{
+			if (edges[i].face_left == -1 || edges[i].face_right == -1)
+			{
+				if (!_ensure_batch_pivot_face(topo))
+					return -1;
+				break;
+			}
+		}
+	}
 
 	initStringInfo(sql);
 	/* NOTE: we insert into "edge", on which an insert rule is defined */
@@ -3418,6 +3752,15 @@ cb_insertEdges(const LWT_BE_TOPOLOGY *topo, LWT_ISO_EDGE *edges, uint64_t numele
 			if (edges[i].edge_id != -1)
 				continue;
 			fillEdgeFields(&edges[i], SPI_tuptable->vals[i], SPI_tuptable->tupdesc, LWT_COL_EDGE_EDGE_ID);
+		}
+	}
+
+	if (topo->be_data->batch_pivot_active && topo->be_data->batch_pivot_topo == topo)
+	{
+		for (i = 0; i < numelems; ++i)
+		{
+			if (edges[i].face_left == -1 || edges[i].face_right == -1)
+				_record_batch_owned_edge(topo->be_data, edges[i].edge_id);
 		}
 	}
 
@@ -3512,6 +3855,15 @@ cb_updateEdges(const LWT_BE_TOPOLOGY *topo,
 	if (topology_write_rejected(topo))
 		return -1;
 
+	if (topo->be_data->batch_pivot_active && topo->be_data->batch_pivot_topo == topo &&
+	    !topo->be_data->batch_pivot_inserted &&
+	    (((upd_fields & LWT_COL_EDGE_FACE_LEFT) && upd_edge->face_left == -1) ||
+	     ((upd_fields & LWT_COL_EDGE_FACE_RIGHT) && upd_edge->face_right == -1)))
+	{
+		if (!_ensure_batch_pivot_face(topo))
+			return -1;
+	}
+
 	initStringInfo(sql);
 	appendStringInfo(sql, "UPDATE %s.edge_data SET ", topo->quoted_name);
 	addEdgeUpdate(sql, upd_edge, upd_fields, 1, updSet);
@@ -3541,7 +3893,14 @@ cb_updateEdges(const LWT_BE_TOPOLOGY *topo,
 	pfree(sqldata.data);
 
 	if (SPI_processed)
+	{
 		topo->be_data->data_changed = true;
+		if (topo->be_data->batch_pivot_active && topo->be_data->batch_pivot_topo == topo && sel_edge &&
+		    sel_fields == LWT_COL_EDGE_EDGE_ID &&
+		    (((upd_fields & LWT_COL_EDGE_FACE_LEFT) && upd_edge->face_left == -1) ||
+		     ((upd_fields & LWT_COL_EDGE_FACE_RIGHT) && upd_edge->face_right == -1)))
+			_record_batch_owned_edge(topo->be_data, sel_edge->edge_id);
+	}
 
 	POSTGIS_DEBUGF(1, "cb_updateEdges: update query processed " UINT64_FORMAT " rows", SPI_processed);
 
@@ -3556,36 +3915,18 @@ cb_updateEdges(const LWT_BE_TOPOLOGY *topo,
 static bool
 cb_updateMergedFaceEdges(const LWT_BE_TOPOLOGY *topo, LWT_ELEMID old_face, LWT_ELEMID new_face)
 {
-	MemoryContext oldcontext = CurrentMemoryContext;
-	Oid types[2] = {INT8OID, INT8OID};
-	Datum values[2] = {Int64GetDatum(old_face), Int64GetDatum(new_face)};
-	char *sql;
-	int spi_result;
+	static TopologyPlan plan = {.table = "edge_data"};
+	const LWT_ELEMID ids[] = {old_face, new_face};
+	const char *sql =
+	    "UPDATE %s.edge_data SET "
+	    "left_face = CASE WHEN left_face = $1 THEN $2 ELSE left_face END, "
+	    "right_face = CASE WHEN right_face = $1 THEN $2 ELSE right_face END "
+	    "WHERE left_face = $1 OR right_face = $1";
 
 	if (split_tracker_reject_reentrant(topo))
 		return false;
 
-	sql = psprintf(
-	    "UPDATE %s.edge_data SET "
-	    "left_face = CASE WHEN left_face = $1 THEN $2 ELSE left_face END, "
-	    "right_face = CASE WHEN right_face = $1 THEN $2 ELSE right_face END "
-	    "WHERE left_face = $1 OR right_face = $1",
-	    topo->quoted_name);
-	POSTGIS_DEBUGF(1, "cb_updateMergedFaceEdges query: %s", sql);
-
-	spi_result = SPI_execute_with_args(sql, lengthof(types), types, values, NULL, false, 0);
-	MemoryContextSwitchTo(oldcontext);
-	if (spi_result != SPI_OK_UPDATE)
-	{
-		cberror(topo->be_data, "unexpected return (%d) from query execution: %s", spi_result, sql);
-		pfree(sql);
-		return false;
-	}
-	pfree(sql);
-
-	if (SPI_processed)
-		topo->be_data->data_changed = true;
-	return true;
+	return write_by_id(topo, &plan, sql, ids, lengthof(ids), SPI_OK_UPDATE) >= 0;
 }
 
 static int
@@ -3604,6 +3945,17 @@ cb_updateNodes(const LWT_BE_TOPOLOGY *topo,
 
 	if (topology_write_rejected(topo))
 		return -1;
+
+	if (sel_node && !exc_node && sel_fields == LWT_COL_NODE_CONTAINING_FACE &&
+	    upd_fields == LWT_COL_NODE_CONTAINING_FACE && sel_node->containing_face != -1 &&
+	    upd_node->containing_face != -1)
+	{
+		static TopologyPlan plan = {.table = "node"};
+		const LWT_ELEMID ids[] = {sel_node->containing_face, upd_node->containing_face};
+		const char *query = "UPDATE %s.node SET containing_face = $2 WHERE containing_face = $1";
+
+		return write_by_id(topo, &plan, query, ids, lengthof(ids), SPI_OK_UPDATE);
+	}
 
 	initStringInfo(sql);
 	appendStringInfo(sql, "UPDATE %s.node SET ", topo->quoted_name);
@@ -3723,7 +4075,6 @@ static uint64_t
 cb_updateFacesById(const LWT_BE_TOPOLOGY *topo, const LWT_ISO_FACE *faces, uint64_t numfaces)
 {
 	MemoryContext oldcontext = CurrentMemoryContext;
-	uint64_t i;
 	int spi_result;
 	StringInfoData sqldata;
 	StringInfo sql = &sqldata;
@@ -3732,26 +4083,42 @@ cb_updateFacesById(const LWT_BE_TOPOLOGY *topo, const LWT_ISO_FACE *faces, uint6
 		return UINT64_MAX;
 
 	initStringInfo(sql);
-	appendStringInfoString(sql, "WITH newfaces(id,mbr) AS ( VALUES ");
-	for (i = 0; i < numfaces; ++i)
+	if (numfaces == 1 && (topo->usesLargeIDs || (faces->face_id >= INT32_MIN && faces->face_id <= INT32_MAX)))
 	{
-		const LWT_ISO_FACE *face = &(faces[i]);
-		char *hexbox = _box2d_to_hexwkb(face->mbr, topo->srid);
+		static TopologyPlan plan = {.table = "face"};
+		LWGEOM *line = _box2d_to_lwgeom(faces->mbr, topo->srid);
+		GSERIALIZED *geom = geometry_serialize(line);
+		Oid types[] = {topo->usesLargeIDs ? INT8OID : INT4OID, topo->geometryOID};
+		Datum values[] = {topo->usesLargeIDs ? Int64GetDatum(faces->face_id) : Int32GetDatum(faces->face_id),
+				  PointerGetDatum(geom)};
 
-		if (i)
-			appendStringInfoChar(sql, ',');
-
-		appendStringInfo(sql, "(%" LWTFMT_ELEMID ", ST_Envelope('%s'::geometry))", face->face_id, hexbox);
-		lwfree(hexbox);
+		lwgeom_free(line);
+		appendStringInfo(sql, "UPDATE %s.face SET mbr = ST_Envelope($2) WHERE face_id = $1", topo->quoted_name);
+		spi_result = execute_topology_plan(topo, &plan, sql->data, lengthof(types), types, values, false, 0);
+		pfree(geom);
 	}
-	appendStringInfo(sql,
-			 ") UPDATE %s.face o SET mbr = i.mbr "
-			 "FROM newfaces i WHERE o.face_id = i.id",
-			 topo->quoted_name);
+	else
+	{
+		appendStringInfoString(sql, "WITH newfaces(id,mbr) AS ( VALUES ");
+		for (uint64_t i = 0; i < numfaces; ++i)
+		{
+			const LWT_ISO_FACE *face = &(faces[i]);
+			char *hexbox = _box2d_to_hexwkb(face->mbr, topo->srid);
 
-	POSTGIS_DEBUGF(1, "cb_updateFacesById query: %s", sql->data);
+			if (i)
+				appendStringInfoChar(sql, ',');
 
-	spi_result = SPI_execute(sql->data, false, 0);
+			appendStringInfo(
+			    sql, "(%" LWTFMT_ELEMID ", ST_Envelope('%s'::geometry))", face->face_id, hexbox);
+			lwfree(hexbox);
+		}
+		appendStringInfo(sql,
+				 ") UPDATE %s.face o SET mbr = i.mbr "
+				 "FROM newfaces i WHERE o.face_id = i.id",
+				 topo->quoted_name);
+
+		spi_result = SPI_execute(sql->data, false, 0);
+	}
 	MemoryContextSwitchTo(oldcontext); /* switch back */
 	if (spi_result != SPI_OK_UPDATE)
 	{
@@ -3792,6 +4159,62 @@ cb_updateEdgesById(const LWT_BE_TOPOLOGY *topo, const LWT_ISO_EDGE *edges, uint6
 
 	if (!numedges)
 		return 0;
+
+	if (topo->be_data->batch_pivot_active && topo->be_data->batch_pivot_topo == topo &&
+	    (fields & (LWT_COL_EDGE_FACE_LEFT | LWT_COL_EDGE_FACE_RIGHT)))
+	{
+		bool needs_pivot = false;
+		for (i = 0; i < numedges; ++i)
+		{
+			if (((fields & LWT_COL_EDGE_FACE_LEFT) && edges[i].face_left == -1) ||
+			    ((fields & LWT_COL_EDGE_FACE_RIGHT) && edges[i].face_right == -1))
+			{
+				needs_pivot = true;
+				break;
+			}
+		}
+		if (needs_pivot)
+		{
+			if (!topo->be_data->batch_pivot_inserted && !_ensure_batch_pivot_face(topo))
+				return -1;
+			for (i = 0; i < numedges; ++i)
+			{
+				if (((fields & LWT_COL_EDGE_FACE_LEFT) && edges[i].face_left == -1) ||
+				    ((fields & LWT_COL_EDGE_FACE_RIGHT) && edges[i].face_right == -1))
+					_record_batch_owned_edge(topo->be_data, edges[i].edge_id);
+			}
+		}
+	}
+
+	/* A removal normally rewires one predecessor per direction. */
+	if (numedges == 1 && fields == LWT_COL_EDGE_NEXT_LEFT)
+	{
+		static TopologyPlan plan = {.table = "edge_data"};
+		const LWT_ELEMID ids[] = {edges->edge_id, edges->next_left};
+		const char *query =
+		    "UPDATE %s.edge_data SET next_left_edge = $2, abs_next_left_edge = abs($2) WHERE edge_id = $1";
+
+		return write_by_id(topo, &plan, query, ids, lengthof(ids), SPI_OK_UPDATE);
+	}
+	if (numedges == 1 && fields == LWT_COL_EDGE_NEXT_RIGHT)
+	{
+		static TopologyPlan plan = {.table = "edge_data"};
+		const LWT_ELEMID ids[] = {edges->edge_id, edges->next_right};
+		const char *query =
+		    "UPDATE %s.edge_data SET next_right_edge = $2, abs_next_right_edge = abs($2) WHERE edge_id = $1";
+
+		return write_by_id(topo, &plan, query, ids, lengthof(ids), SPI_OK_UPDATE);
+	}
+	if (numedges == 1 && fields == (LWT_COL_EDGE_NEXT_LEFT | LWT_COL_EDGE_NEXT_RIGHT))
+	{
+		static TopologyPlan plan = {.table = "edge_data"};
+		const LWT_ELEMID ids[] = {edges->edge_id, edges->next_left, edges->next_right};
+		const char *query =
+		    "UPDATE %s.edge_data SET next_left_edge = $2, abs_next_left_edge = abs($2), "
+		    "next_right_edge = $3, abs_next_right_edge = abs($3) WHERE edge_id = $1";
+
+		return write_by_id(topo, &plan, query, ids, lengthof(ids), SPI_OK_UPDATE);
+	}
 
 	/* A split can give both sides of a dangling edge the same new face.
 	 * Keep that batch on the array path as well as the one-sided ones. */
@@ -3976,6 +4399,14 @@ cb_deleteEdges(const LWT_BE_TOPOLOGY *topo, const LWT_ISO_EDGE *sel_edge, int se
 
 	if (topology_write_rejected(topo))
 		return -1;
+
+	if (sel_fields == LWT_COL_EDGE_EDGE_ID)
+	{
+		static TopologyPlan plan = {.table = "edge_data"};
+		const char *query = "DELETE FROM %s.edge_data WHERE edge_id = $1";
+
+		return write_by_id(topo, &plan, query, &sel_edge->edge_id, 1, SPI_OK_DELETE);
+	}
 
 	initStringInfo(sql);
 	appendStringInfo(sql, "DELETE FROM %s.edge_data WHERE ", topo->quoted_name);
@@ -4507,153 +4938,96 @@ cb_updateTopoGeomFaceSplit(const LWT_BE_TOPOLOGY *topo,
 	return 1;
 }
 
+/* Cache only the lookup plan. Layer membership can change even between the
+ * preflight and the heal (for example, in an edge trigger). */
+static bool
+topology_has_layer(const LWT_BE_TOPOLOGY *topo, int type)
+{
+	static SPIPlanPtr plan;
+	MemoryContext oldcontext = CurrentMemoryContext;
+	const char *sql =
+	    "SELECT 1 FROM topology.layer WHERE topology_id = $1 AND level = 0 "
+	    "AND feature_type IN ($2, 4)";
+	Oid types[] = {INT4OID, INT4OID};
+	Datum values[] = {Int32GetDatum(topo->id), Int32GetDatum(type)};
+	int result;
+	bool found;
+
+	if (!prepare_kept_plan(&plan, sql, lengthof(types), types, topo->be_data))
+		lwpgerror("%s", cb_lastErrorMessage(topo->be_data));
+	result = SPI_execute_plan(plan, values, NULL, !topo->be_data->data_changed, 1);
+	MemoryContextSwitchTo(oldcontext);
+	if (result != SPI_OK_SELECT)
+		lwpgerror("unexpected return (%d) from query execution: %s", result, sql);
+	found = SPI_processed != 0;
+	SPI_freetuptable(SPI_tuptable);
+	return found;
+}
+
+/* Leave the first blocking feature in SPI_tuptable for the error message. */
+static bool
+remedge_reference(const LWT_BE_TOPOLOGY *topo,
+		  TopologyPlan *slot,
+		  const char *query,
+		  const LWT_ELEMID *ids,
+		  uint32_t nids)
+{
+	char *sql = psprintf(query, topo->quoted_name, topo->id);
+	int result = execute_id_plan(topo, slot, sql, ids, nids, !topo->be_data->data_changed, 1);
+
+	if (result != SPI_OK_SELECT)
+		lwpgerror("unexpected return (%d) from query execution: %s", result, sql);
+	pfree(sql);
+	if (SPI_processed)
+		return true;
+	SPI_freetuptable(SPI_tuptable);
+	return false;
+}
+
 static int
 cb_checkTopoGeomRemEdge(const LWT_BE_TOPOLOGY *topo, LWT_ELEMID rem_edge, LWT_ELEMID face_left, LWT_ELEMID face_right)
 {
-	MemoryContext oldcontext = CurrentMemoryContext;
-	int spi_result;
-	StringInfoData sqldata;
-	StringInfo sql = &sqldata;
-	const char *tg_id, *layer_id;
-	const char *schema_name, *table_name, *col_name;
+	static TopologyPlan edges = {.table = "relation"};
+	static TopologyPlan faces = {.table = "relation"};
+	const LWT_ELEMID ids[] = {face_left, face_right};
+	const char *edge_sql =
+	    "SELECT r.topogeo_id, r.layer_id, l.schema_name, l.table_name, l.feature_column "
+	    "FROM topology.layer l JOIN %s.relation r ON l.layer_id = r.layer_id "
+	    "WHERE l.level = 0 AND l.feature_type IN (2,4) AND l.topology_id = %d "
+	    "AND r.element_type = 2 AND r.element_id IN ($1, -$1)";
+	/* Healing is possible only if a feature uses both faces or neither. */
+	const char *face_sql =
+	    "SELECT r.topogeo_id, r.layer_id, l.schema_name, l.table_name, l.feature_column "
+	    "FROM topology.layer l JOIN %s.relation r ON l.layer_id = r.layer_id "
+	    "WHERE l.level = 0 AND l.feature_type IN (3,4) AND l.topology_id = %d "
+	    "AND r.element_type = 3 AND r.element_id IN ($1, $2) "
+	    "GROUP BY r.topogeo_id, r.layer_id, l.schema_name, l.table_name, l.feature_column "
+	    "HAVING min(r.element_id) = max(r.element_id)";
 	HeapTuple row;
-	TupleDesc tdesc;
+	TupleDesc desc;
+	char *action;
 
-	POSTGIS_DEBUG(1, "cb_checkTopoGeomRemEdge enter ");
+	if (topology_has_layer(topo, 2) && remedge_reference(topo, &edges, edge_sql, &rem_edge, 1))
+		action = psprintf("dropping edge %" LWTFMT_ELEMID, rem_edge);
+	else if (face_left != face_right && topology_has_layer(topo, 3) &&
+		 remedge_reference(topo, &faces, face_sql, ids, lengthof(ids)))
+		action = psprintf("healing faces %" LWTFMT_ELEMID " and %" LWTFMT_ELEMID, face_right, face_left);
+	else
+		return 1;
 
-	initStringInfo(sql);
-	appendStringInfo(sql,
-			 "SELECT r.topogeo_id, r.layer_id, "
-			 "l.schema_name, l.table_name, l.feature_column FROM "
-			 "topology.layer l INNER JOIN %s.relation r "
-			 "ON (l.layer_id = r.layer_id) WHERE l.level = 0 AND "
-			 "l.feature_type IN ( 2, 4 ) AND l.topology_id = %d"
-			 " AND r.element_type = 2 AND r.element_id IN (%" LWTFMT_ELEMID ", -%" LWTFMT_ELEMID ")",
-			 topo->quoted_name,
-			 topo->id,
-			 rem_edge,
-			 rem_edge);
-
-	POSTGIS_DEBUGF(1, "cb_checkTopoGeomRemEdge query 1: %s", sql->data);
-
-	spi_result = SPI_execute(sql->data, !topo->be_data->data_changed, 0);
-	MemoryContextSwitchTo(oldcontext); /* switch back */
-	if (spi_result != SPI_OK_SELECT)
-	{
-		cberror(topo->be_data, "unexpected return (%d) from query execution: %s", spi_result, sql->data);
-		pfree(sqldata.data);
-		return 0;
-	}
-
-	if (SPI_processed)
-	{
-		row = SPI_tuptable->vals[0];
-		tdesc = SPI_tuptable->tupdesc;
-
-		tg_id = SPI_getvalue(row, tdesc, 1);
-		layer_id = SPI_getvalue(row, tdesc, 2);
-		schema_name = SPI_getvalue(row, tdesc, 3);
-		table_name = SPI_getvalue(row, tdesc, 4);
-		col_name = SPI_getvalue(row, tdesc, 5);
-
-		SPI_freetuptable(SPI_tuptable);
-
-		{
-			char edge_id[LWT_BE_INT64_BUFSIZE];
-
-			cberror(topo->be_data,
-				"TopoGeom %s in layer %s "
-				"(%s.%s.%s) cannot be represented "
-				"dropping edge %s",
-				tg_id,
-				layer_id,
-				schema_name,
-				table_name,
-				col_name,
-				lwt_be_int64_to_str(rem_edge, edge_id));
-		}
-		return 0;
-	}
-
-	if (face_left != face_right)
-	{
-		POSTGIS_DEBUGF(1,
-			       "Deletion of edge %" LWTFMT_ELEMID " joins faces %" LWTFMT_ELEMID " and %" LWTFMT_ELEMID,
-			       rem_edge,
-			       face_left,
-			       face_right);
-		/*
-		  check if any topo_geom is defined only by one of the
-		  joined faces. In such case there would be no way to adapt
-		  the definition in case of healing, so we'd have to bail out
-		*/
-		initStringInfo(sql);
-		appendStringInfo(sql,
-				 "SELECT t.* FROM ( SELECT r.topogeo_id::int8, "
-				 "r.layer_id, l.schema_name, l.table_name, l.feature_column, "
-				 "array_agg(r.element_id::int8) as elems FROM topology.layer l "
-				 " INNER JOIN %s.relation r ON (l.layer_id = r.layer_id) "
-				 "WHERE l.level = 0 and l.feature_type IN (3, 4) "
-				 "AND l.topology_id = %d"
-				 " AND r.element_type = 3 AND r.element_id::int8 = ANY (ARRAY[%" LWTFMT_ELEMID
-				 ",%" LWTFMT_ELEMID
-				 "]::int8[]) group by r.topogeo_id, r.layer_id, l.schema_name, "
-				 "l.table_name, l.feature_column ) t WHERE NOT t.elems @> ARRAY[%" LWTFMT_ELEMID
-				 ",%" LWTFMT_ELEMID "]::int8[]",
-
-				 topo->quoted_name,
-				 topo->id,
-				 face_left,
-				 face_right,
-				 face_left,
-				 face_right);
-
-		POSTGIS_DEBUGF(1, "cb_checkTopoGeomRemEdge query 2: %s", sql->data);
-		spi_result = SPI_execute(sql->data, !topo->be_data->data_changed, 0);
-		MemoryContextSwitchTo(oldcontext); /* switch back */
-
-		if (spi_result != SPI_OK_SELECT)
-		{
-			cberror(
-			    topo->be_data, "unexpected return (%d) from query execution: %s", spi_result, sql->data);
-			pfree(sqldata.data);
-			return 0;
-		}
-
-		if (SPI_processed)
-		{
-			row = SPI_tuptable->vals[0];
-			tdesc = SPI_tuptable->tupdesc;
-
-			tg_id = SPI_getvalue(row, tdesc, 1);
-			layer_id = SPI_getvalue(row, tdesc, 2);
-			schema_name = SPI_getvalue(row, tdesc, 3);
-			table_name = SPI_getvalue(row, tdesc, 4);
-			col_name = SPI_getvalue(row, tdesc, 5);
-
-			SPI_freetuptable(SPI_tuptable);
-
-			{
-				char face_left_id[LWT_BE_INT64_BUFSIZE];
-				char face_right_id[LWT_BE_INT64_BUFSIZE];
-
-				cberror(topo->be_data,
-					"TopoGeom %s in layer %s "
-					"(%s.%s.%s) cannot be represented "
-					"healing faces %s and %s",
-					tg_id,
-					layer_id,
-					schema_name,
-					table_name,
-					col_name,
-					lwt_be_int64_to_str(face_right, face_right_id),
-					lwt_be_int64_to_str(face_left, face_left_id));
-			}
-			return 0;
-		}
-	}
-
-	return 1;
+	row = SPI_tuptable->vals[0];
+	desc = SPI_tuptable->tupdesc;
+	cberror(topo->be_data,
+		"TopoGeom %s in layer %s (%s.%s.%s) cannot be represented %s",
+		SPI_getvalue(row, desc, 1),
+		SPI_getvalue(row, desc, 2),
+		SPI_getvalue(row, desc, 3),
+		SPI_getvalue(row, desc, 4),
+		SPI_getvalue(row, desc, 5),
+		action);
+	pfree(action);
+	SPI_freetuptable(SPI_tuptable);
+	return 0;
 }
 
 static int
@@ -4677,7 +5051,7 @@ cb_checkTopoGeomRemIsoEdge(const LWT_BE_TOPOLOGY *topo, LWT_ELEMID rem_edge)
 			 "topology.layer l INNER JOIN %s.relation r "
 			 "ON (l.layer_id = r.layer_id) WHERE l.level = 0 AND "
 			 "l.feature_type IN ( 2, 4 ) AND l.topology_id = %d"
-			 " AND r.element_type = 2 AND r.element_id IN (%" LWTFMT_ELEMID ", %" LWTFMT_ELEMID ")",
+			 " AND r.element_type = 2 AND r.element_id IN (%" LWTFMT_ELEMID ", -%" LWTFMT_ELEMID ")",
 			 topo->quoted_name,
 			 topo->id,
 			 rem_edge,
@@ -4750,7 +5124,7 @@ cb_checkTopoGeomRemNode(const LWT_BE_TOPOLOGY *topo, LWT_ELEMID rem_node, LWT_EL
 			 " INNER JOIN %s.relation r ON (l.layer_id = r.layer_id) "
 			 "WHERE l.level = 0 and l.feature_type in ( 2, 4 ) "
 			 "AND l.topology_id = %d"
-			 " AND r.element_type = 2 AND r.element_id::int8 = ANY (ARRAY[%" LWTFMT_ELEMID
+			 " AND r.element_type = 2 AND r.element_id = ANY (ARRAY[%" LWTFMT_ELEMID
 			 ", -%" LWTFMT_ELEMID ", %" LWTFMT_ELEMID ", -%" LWTFMT_ELEMID
 			 "]::int8[]) group by r.topogeo_id, r.layer_id, l.schema_name, "
 			 "l.table_name, l.feature_column ) t WHERE NOT t.elems @> ARRAY[%" LWTFMT_ELEMID
@@ -4950,109 +5324,34 @@ cb_checkTopoGeomRemIsoNode(const LWT_BE_TOPOLOGY *topo, LWT_ELEMID rem_node)
 static int
 cb_updateTopoGeomFaceHeal(const LWT_BE_TOPOLOGY *topo, LWT_ELEMID face1, LWT_ELEMID face2, LWT_ELEMID newface)
 {
-	MemoryContext oldcontext = CurrentMemoryContext;
-	int spi_result;
-	StringInfoData sqldata;
-	StringInfo sql = &sqldata;
+	static TopologyPlan remove = {.table = "relation"};
+	static TopologyPlan replace = {.table = "relation"};
+	const LWT_ELEMID retired = newface == face1 ? face2 : face1;
+	const char *sql;
 
 	if (topology_write_rejected(topo))
 		return 0;
+	if (retired == newface || !topology_has_layer(topo, 3))
+		return 1;
 
-	POSTGIS_DEBUG(1, "cb_updateTopoGeomFaceHeal enter ");
-
-	/* delete oldfaces (not equal to newface) from the
-	 * set of primitives defining the TopoGeometries found before */
-
-	if (newface == face1 || newface == face2)
+	/* Both old faces occur together. Keep the surviving reference, or
+	 * replace the second face when a new face was created. */
+	sql =
+	    "DELETE FROM %s.relation r USING topology.layer l "
+	    "WHERE l.level = 0 AND l.feature_type IN (3,4) AND l.topology_id = %d "
+	    "AND l.layer_id = r.layer_id AND r.element_type = 3 AND r.element_id = $1";
+	if (write_by_id(topo, &remove, sql, &retired, 1, SPI_OK_DELETE) < 0)
+		return 0;
+	if (newface != face1 && newface != face2)
 	{
-		initStringInfo(sql);
-		/* this query can be optimized */
-		appendStringInfo(sql,
-				 "DELETE FROM %s.relation r "
-				 "USING topology.layer l WHERE l.level = 0"
-				 " AND l.feature_type IN (3,4)"
-				 " AND l.topology_id = %d AND l.layer_id = r.layer_id "
-				 " AND r.element_type = 3"
-				 " AND r.element_id IN ( %" LWTFMT_ELEMID ",%" LWTFMT_ELEMID
-				 ")"
-				 " AND r.element_id != %" LWTFMT_ELEMID,
-				 topo->quoted_name,
-				 topo->id,
-				 face1,
-				 face2,
-				 newface);
-		POSTGIS_DEBUGF(1, "cb_updateTopoGeomFaceHeal query: %s", sql->data);
-
-		spi_result = SPI_execute(sql->data, false, 0);
-		MemoryContextSwitchTo(oldcontext); /* switch back */
-		if (spi_result != SPI_OK_DELETE)
-		{
-			cberror(
-			    topo->be_data, "unexpected return (%d) from query execution: %s", spi_result, sql->data);
-			pfree(sqldata.data);
+		const LWT_ELEMID ids[] = {face2, newface};
+		sql =
+		    "UPDATE %s.relation r SET element_id = $2 FROM topology.layer l "
+		    "WHERE l.level = 0 AND l.feature_type IN (3,4) AND l.topology_id = %d "
+		    "AND l.layer_id = r.layer_id AND r.element_type = 3 AND r.element_id = $1";
+		if (write_by_id(topo, &replace, sql, ids, lengthof(ids), SPI_OK_UPDATE) < 0)
 			return 0;
-		}
-		if (SPI_processed)
-			topo->be_data->data_changed = true;
 	}
-	else
-	{
-		initStringInfo(sql);
-		/* delete face1 */
-		appendStringInfo(sql,
-				 "DELETE FROM %s.relation r "
-				 "USING topology.layer l WHERE l.level = 0"
-				 " AND l.feature_type IN (3,4)"
-				 " AND l.topology_id = %d AND l.layer_id = r.layer_id "
-				 " AND r.element_type = 3"
-				 " AND r.element_id = %" LWTFMT_ELEMID,
-				 topo->quoted_name,
-				 topo->id,
-				 face1);
-		POSTGIS_DEBUGF(1, "cb_updateTopoGeomFaceHeal query 1: %s", sql->data);
-
-		spi_result = SPI_execute(sql->data, false, 0);
-		MemoryContextSwitchTo(oldcontext); /* switch back */
-		if (spi_result != SPI_OK_DELETE)
-		{
-			cberror(
-			    topo->be_data, "unexpected return (%d) from query execution: %s", spi_result, sql->data);
-			pfree(sqldata.data);
-			return 0;
-		}
-		if (SPI_processed)
-			topo->be_data->data_changed = true;
-
-		initStringInfo(sql);
-		/* update face2 to newface */
-		appendStringInfo(sql,
-				 "UPDATE %s.relation r "
-				 "SET element_id = %" LWTFMT_ELEMID
-				 " FROM topology.layer l "
-				 "WHERE l.level = 0 AND l.feature_type IN (3,4)"
-				 " AND l.topology_id = %d"
-				 " AND l.layer_id = r.layer_id"
-				 " AND r.element_type = 3"
-				 " AND r.element_id = %" LWTFMT_ELEMID,
-				 topo->quoted_name,
-				 newface,
-				 topo->id,
-				 face2);
-		POSTGIS_DEBUGF(1, "cb_updateTopoGeomFaceHeal query 2: %s", sql->data);
-
-		spi_result = SPI_execute(sql->data, false, 0);
-		MemoryContextSwitchTo(oldcontext); /* switch back */
-		if (spi_result != SPI_OK_UPDATE)
-		{
-			cberror(
-			    topo->be_data, "unexpected return (%d) from query execution: %s", spi_result, sql->data);
-			pfree(sqldata.data);
-			return 0;
-		}
-		if (SPI_processed)
-			topo->be_data->data_changed = true;
-	}
-
 	return 1;
 }
 
@@ -5481,6 +5780,8 @@ cb_computeFaceMBR(const LWT_BE_TOPOLOGY *topo, LWT_ELEMID face)
 static int
 cb_deleteFacesById(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t numelems)
 {
+	static TopologyPlan plans[] = {{.table = "face"}, {.table = "face"}};
+	const bool cached = numelems == 1 || numelems == 2;
 	MemoryContext oldcontext = CurrentMemoryContext;
 	int spi_result;
 	StringInfoData sqldata;
@@ -5491,15 +5792,13 @@ cb_deleteFacesById(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t 
 
 	initStringInfo(sql);
 	appendStringInfo(sql, "DELETE FROM %s.face WHERE face_id IN (", topo->quoted_name);
-	for (uint64_t i = 0; i < numelems; ++i)
-	{
-		appendStringInfo(sql, "%s%" LWTFMT_ELEMID, (i ? "," : ""), ids[i]);
-	}
+	append_id_list(sql, ids, numelems, cached);
 	appendStringInfoString(sql, ")");
 
 	POSTGIS_DEBUGF(1, "cb_deleteFacesById query: %s", sql->data);
 
-	spi_result = SPI_execute(sql->data, false, 0);
+	spi_result = cached ? execute_id_plan(topo, &plans[numelems - 1], sql->data, ids, numelems, false, 0)
+			    : SPI_execute(sql->data, false, 0);
 	MemoryContextSwitchTo(oldcontext); /* switch back */
 	if (spi_result != SPI_OK_DELETE)
 	{
@@ -5671,8 +5970,17 @@ cb_getEdgeWithinBox2D(const LWT_BE_TOPOLOGY *topo, const GBOX *box, uint64_t *nu
 
 	if (box)
 	{
+		char *schema = get_namespace_name(postgis_oid(POSTGISNSPOID));
+		const char *ident;
+
+		if (!schema)
+			lwpgerror("Cannot determine PostGIS schema");
+		ident = quote_identifier(schema);
 		hexbox = _box2d_to_hexwkb(box, topo->srid);
-		appendStringInfo(sql, " WHERE geom && '%s'::geometry", hexbox);
+		appendStringInfo(sql, " WHERE geom OPERATOR(%s.&&) '%s'::%s.geometry", ident, hexbox, ident);
+		if (ident != schema)
+			pfree(unconstify(char *, ident));
+		pfree(schema);
 		lwfree(hexbox);
 	}
 
@@ -5704,6 +6012,7 @@ cb_getEdgeWithinBox2D(const LWT_BE_TOPOLOGY *topo, const GBOX *box, uint64_t *nu
 	*numelems = SPI_processed;
 	if (!SPI_processed)
 	{
+		SPI_freetuptable(SPI_tuptable);
 		return NULL;
 	}
 
@@ -5719,6 +6028,14 @@ cb_getEdgeWithinBox2D(const LWT_BE_TOPOLOGY *topo, const GBOX *box, uint64_t *nu
 			SPI_freetuptable(SPI_tuptable);
 			POSTGIS_DEBUGF(1, "cb_getEdgeWithinBox2D: exists ? " UINT64_FORMAT, *numelems);
 		}
+		return NULL;
+	}
+
+	if (*numelems > MaxAllocSize / sizeof(*edges))
+	{
+		SPI_freetuptable(SPI_tuptable);
+		cberror(topo->be_data, "Too many topology edges in working extent (" UINT64_FORMAT ")", *numelems);
+		*numelems = UINT64_MAX;
 		return NULL;
 	}
 
@@ -5914,6 +6231,21 @@ subxact_callback(SubXactEvent event, SubTransactionId mySubid, SubTransactionId 
 	}
 }
 
+static lwinterrupt_callback *prev_topo_interrupt_callback = NULL;
+
+static void
+topology_interrupt_callback(void)
+{
+#ifdef WIN32
+	if (UNBLOCKED_SIGNAL_QUEUE())
+		pgwin32_dispatch_queued_signals();
+#endif
+	if (QueryCancelPending || ProcDiePending)
+		lwgeom_request_interrupt();
+	else
+		lwgeom_cancel_interrupt();
+}
+
 /*
  * Module load callback
  */
@@ -5928,6 +6260,7 @@ _PG_init(void)
 	 * NOTE: they may be already in place!
 	 */
 	pg_install_lwgeom_handlers();
+	prev_topo_interrupt_callback = lwgeom_register_interrupt_callback(topology_interrupt_callback);
 
 	/* Switch to the top memory context so that the backend interface
 	 * is valid for the whole backend lifetime */
@@ -5967,6 +6300,7 @@ _PG_fini(void)
 
 	UnregisterSubXactCallback(subxact_callback, &be_data);
 	UnregisterXactCallback(xact_callback, &be_data);
+	lwgeom_register_interrupt_callback(prev_topo_interrupt_callback);
 	lwt_FreeBackendIface(be_iface);
 }
 
@@ -6448,6 +6782,23 @@ Datum
 ST_GetFaceGeometry(PG_FUNCTION_ARGS)
 { return _topology_face_geom_op(fcinfo, be_iface, lwt_GetFaceGeometry, "lwt_GetFaceGeometry"); }
 
+/* Keep the snapshot that selected a face even if a previous write set
+ * be_data.data_changed and would otherwise make SPI take new snapshots. */
+static Datum
+topo_read_face(PG_FUNCTION_ARGS, LWGEOM *(*op)(LWT_TOPOLOGY *, LWT_ELEMID), const char *op_name)
+{
+	LWT_BE_DATA data = {0};
+	LWT_BE_IFACE reader = {.data = &data, .cb = &be_callbacks};
+
+	return _topology_face_geom_op(fcinfo, &reader, op, op_name);
+}
+
+Datum ST_GetFaceGeometryReadOnly(PG_FUNCTION_ARGS);
+PG_FUNCTION_INFO_V1(ST_GetFaceGeometryReadOnly);
+Datum
+ST_GetFaceGeometryReadOnly(PG_FUNCTION_ARGS)
+{ return topo_read_face(fcinfo, lwt_GetFaceGeometry, "lwt_GetFaceGeometry"); }
+
 /* GetFaceExteriorRing(atopology, aface) */
 Datum GetFaceExteriorRing(PG_FUNCTION_ARGS);
 PG_FUNCTION_INFO_V1(GetFaceExteriorRing);
@@ -6467,14 +6818,7 @@ Datum PointOnFaceReadOnly(PG_FUNCTION_ARGS);
 PG_FUNCTION_INFO_V1(PointOnFaceReadOnly);
 Datum
 PointOnFaceReadOnly(PG_FUNCTION_ARGS)
-{
-	/* A previous write may have set be_data.data_changed, causing SPI to
-	 * take new snapshots. Use local read-only state for this lookup. */
-	LWT_BE_DATA data = {0};
-	LWT_BE_IFACE reader = {.data = &data, .cb = &be_callbacks};
-
-	return _topology_face_geom_op(fcinfo, &reader, lwt_GetFacePoint, "lwt_GetFacePoint");
-}
+{ return topo_read_face(fcinfo, lwt_GetFacePoint, "lwt_GetFacePoint"); }
 
 typedef struct FACEEDGESSTATE {
 	LWT_ELEMID *elems;
@@ -8574,11 +8918,95 @@ TopoGeo_LoadGeometry_impl(FunctionCallInfo fcinfo, bool topology_record)
 	/* Nothing to do if the input is empty */
 	if (gserialized_is_empty(geom) != LW_TRUE)
 	{
+		bool inserted_pivot = false;
+		bool allow_batch = false;
+		BatchPivotGuard *pivot_guard = NULL;
 		lwgeom = lwgeom_from_gserialized(geom);
+
+		/* Arm lazy pivot creation only when the caller holds the privileges
+		 * needed for pivot face -1 and batch edge updates, and no caller-managed
+		 * face -1 or unlabelled edges exist before the batch starts. Keeping
+		 * the guard unarmed on fallback lets incremental loading split
+		 * pre-existing unlabelled edges normally. */
+		if (_lwt_CountLoadGeometryLinework(lwgeom, 2) >= 2 && _can_use_batch_pivot_face(topo->be_topo) &&
+		    !_has_preexisting_pivot_or_unlabelled(topo->be_topo))
+		{
+			allow_batch = true;
+			pivot_guard = palloc(sizeof(*pivot_guard));
+			pivot_guard->previous_active = be_data.batch_pivot_active;
+			pivot_guard->previous_inserted = be_data.batch_pivot_inserted;
+			pivot_guard->previous_topo = be_data.batch_pivot_topo;
+			pivot_guard->previous_owned_edges = be_data.batch_owned_edges;
+			pivot_guard->previous_owned_ctx = be_data.batch_owned_ctx;
+			topo_state_guard_push(&pivot_guard->base, CurrentMemoryContext, batch_pivot_restore);
+			be_data.batch_pivot_active = true;
+			be_data.batch_pivot_inserted = false;
+			be_data.batch_pivot_topo = topo->be_topo;
+			be_data.batch_owned_edges = NULL;
+			be_data.batch_owned_ctx = CurrentMemoryContext;
+		}
+
 		POSTGIS_DEBUG(1, "Calling lwt_LoadGeometry");
-		lwt_LoadGeometry(topo, lwgeom, tol);
+		_lwt_LoadGeometryWithBatch(topo, lwgeom, tol, allow_batch);
 		POSTGIS_DEBUG(1, "lwt_LoadGeometry returned");
 		lwgeom_free(lwgeom);
+
+		if (pivot_guard)
+		{
+			LWT_ELEMID minus_one = -1;
+			uint64_t n = 1;
+			LWT_ISO_EDGE *foreign;
+
+			inserted_pivot = be_data.batch_pivot_inserted;
+			/* Re-check unlabelled edge ownership and unexpected pivot face -1
+			 * after trailing points (and reused-only lines) so a trigger
+			 * injecting either late in the call cannot exit with
+			 * inserted_pivot=false undetected. */
+			foreign = cb_getEdgeByFace(topo->be_topo, &minus_one, &n, LWT_COL_EDGE_EDGE_ID, NULL);
+			if (foreign)
+				pfree(foreign);
+			if (n == UINT64_MAX)
+			{
+				char errmsg[MAXERRLEN];
+				strlcpy(errmsg, be_data.lastErrorMsg, sizeof(errmsg));
+				topo_state_guard_finish(&pivot_guard->base);
+				PG_FREE_IF_COPY(geom, 1);
+				lwt_FreeTopology(topo);
+				SPI_finish();
+				lwpgerror("%s", errmsg);
+				PG_RETURN_NULL();
+			}
+			if (!inserted_pivot && _has_preexisting_pivot_or_unlabelled(topo->be_topo))
+			{
+				topo_state_guard_finish(&pivot_guard->base);
+				PG_FREE_IF_COPY(geom, 1);
+				lwt_FreeTopology(topo);
+				SPI_finish();
+				lwpgerror(
+				    "Cannot use batch face resolution: face -1 or unlabelled edges appeared "
+				    "after preflight");
+				PG_RETURN_NULL();
+			}
+			topo_state_guard_finish(&pivot_guard->base);
+		}
+
+		if (inserted_pivot)
+		{
+			StringInfoData sql;
+			int spi_result;
+			initStringInfo(&sql);
+			appendStringInfo(&sql, "DELETE FROM %s.face WHERE face_id = -1", topo->be_topo->quoted_name);
+			spi_result = SPI_execute(sql.data, false, 0);
+			pfree(sql.data);
+			if (spi_result != SPI_OK_DELETE || SPI_processed != 1)
+			{
+				PG_FREE_IF_COPY(geom, 1);
+				lwt_FreeTopology(topo);
+				SPI_finish();
+				lwpgerror("Failed removing temporary batch pivot face");
+				PG_RETURN_NULL();
+			}
+		}
 	}
 
 	PG_FREE_IF_COPY(geom, 1);
@@ -8603,6 +9031,66 @@ PG_FUNCTION_INFO_V1(TopoGeo_LoadGeometryTopology);
 Datum
 TopoGeo_LoadGeometryTopology(PG_FUNCTION_ARGS)
 { return TopoGeo_LoadGeometry_impl(fcinfo, true); }
+
+/* TopoSnap(topology_name, geom, snap_tolerance, removal_tolerance, recursive) */
+Datum TopoSnap(PG_FUNCTION_ARGS);
+PG_FUNCTION_INFO_V1(TopoSnap);
+Datum
+TopoSnap(PG_FUNCTION_ARGS)
+{
+	/* A writer's data_changed flag would give this STABLE function a new snapshot. */
+	LWT_BE_DATA data = {.topoLoadFailMessageFlavor = 1};
+	LWT_BE_IFACE iface = {.data = &data, .cb = &be_callbacks};
+	double snap = PG_GETARG_FLOAT8(2);
+	double removal = PG_GETARG_FLOAT8(3);
+	MemoryContext caller = CurrentMemoryContext;
+	MemoryContext spicontext;
+	LWT_TOPOLOGY *topo;
+	GSERIALIZED *geom;
+	LWGEOM *input, *snapped;
+	char *name;
+
+	if (!_lwt_IsValidTopoSnapTolerance(snap) || !_lwt_IsValidTopoSnapTolerance(removal))
+		lwpgerror("Tolerance must be -1 or >=0");
+
+	geom = PG_GETARG_GSERIALIZED_P(1);
+	if (SPI_connect() != SPI_OK_CONNECT)
+		lwpgerror("Could not connect to SPI");
+
+	name = TextDatumGetCString(PG_GETARG_DATUM(0));
+	topo = lwt_LoadTopology(&iface, name);
+	pfree(name);
+	if (!load_topology_for_geom_check(topo, geom, NULL))
+	{
+		PG_FREE_IF_COPY(geom, 1);
+		PG_RETURN_NULL();
+	}
+	if (gserialized_is_empty(geom))
+	{
+		lwt_FreeTopology(topo);
+		SPI_finish();
+		PG_RETURN_POINTER(geom);
+	}
+
+	input = lwgeom_from_gserialized(geom);
+	snapped = lwt_TopoSnap(topo, input, snap, removal, PG_GETARG_BOOL(4));
+	lwgeom_free(input);
+	PG_FREE_IF_COPY(geom, 1);
+	lwt_FreeTopology(topo);
+	if (!snapped)
+	{
+		SPI_finish();
+		CHECK_FOR_INTERRUPTS();
+		PG_RETURN_NULL();
+	}
+
+	spicontext = MemoryContextSwitchTo(caller);
+	geom = geometry_serialize(snapped);
+	MemoryContextSwitchTo(spicontext);
+	lwgeom_free(snapped);
+	SPI_finish();
+	PG_RETURN_POINTER(geom);
+}
 
 /*  TopoRingIsCCW(areal geometry) */
 Datum TopoRingIsCCW(PG_FUNCTION_ARGS);
@@ -10105,9 +10593,9 @@ topo_bbox_prepare_plan(const char *sql, int nargs, Oid *argtypes)
 }
 
 static void
-topo_bbox_exec_select(SPIPlanPtr plan, Datum *values, int limit, const char *err_ctx, bool read_only)
+topo_bbox_exec_select(SPIPlanPtr plan, Datum *values, int limit, const char *err_ctx)
 {
-	int rc = SPI_execute_plan(plan, values, NULL, read_only, limit);
+	int rc = SPI_execute_plan(plan, values, NULL, true, limit);
 	if (rc != SPI_OK_SELECT)
 		topo_spi_error("Unexpected return (%d) %s", rc, err_ctx);
 }
@@ -10141,7 +10629,7 @@ topo_geom_extract_info(HeapTupleHeader tg, TopoGeomInfo *out)
  * all topo_bbox_validate_meta() / topo_bbox_get_topo_idx() calls complete.
  */
 static uint32_t
-topo_bbox_get_topo_idx(TopoBBoxCache *cache, int32 topology_id, bool read_only)
+topo_bbox_get_topo_idx(TopoBBoxCache *cache, int32 topology_id)
 {
 	uint32_t idx = 0;
 	bool found = false;
@@ -10173,7 +10661,7 @@ topo_bbox_get_topo_idx(TopoBBoxCache *cache, int32 topology_id, bool read_only)
 	}
 
 	values[0] = Int32GetDatum(topology_id);
-	topo_bbox_exec_select(cache->topo_plan, values, 1, "looking up topology", read_only);
+	topo_bbox_exec_select(cache->topo_plan, values, 1, "looking up topology");
 	if (SPI_processed == 0)
 	{
 		SPI_freetuptable(SPI_tuptable);
@@ -10228,7 +10716,7 @@ topo_bbox_get_topo_idx(TopoBBoxCache *cache, int32 topology_id, bool read_only)
 		MemoryContextSwitchTo(oldcontext);
 	}
 
-	entry->srid = DatumGetInt32(srid_datum);
+	entry->srid = Max(DatumGetInt32(srid_datum), SRID_UNKNOWN);
 	entry->valid = true;
 
 	pfree(name);
@@ -10241,8 +10729,7 @@ topo_bbox_fetch_layer_row(TopoBBoxCache *cache,
 			  int32 topology_id,
 			  int32 layer_id,
 			  int32 *level_out,
-			  int32 *child_id_out,
-			  bool read_only)
+			  int32 *child_id_out)
 {
 	Datum values[2];
 	Datum dat;
@@ -10257,7 +10744,7 @@ topo_bbox_fetch_layer_row(TopoBBoxCache *cache,
 
 	values[0] = Int32GetDatum(topology_id);
 	values[1] = Int32GetDatum(layer_id);
-	topo_bbox_exec_select(cache->layer_plan, values, 1, "looking up topology layer", read_only);
+	topo_bbox_exec_select(cache->layer_plan, values, 1, "looking up topology layer");
 	if (SPI_processed == 0)
 	{
 		SPI_freetuptable(SPI_tuptable);
@@ -10273,7 +10760,7 @@ topo_bbox_fetch_layer_row(TopoBBoxCache *cache,
 }
 
 static int32
-topo_bbox_validate_layer(TopoBBoxCache *cache, uint32_t topo_idx, int32 layer_id, bool read_only)
+topo_bbox_validate_layer(TopoBBoxCache *cache, uint32_t topo_idx, int32 layer_id)
 {
 	TopoBBoxTopoEntry *topo = &cache->topos[topo_idx];
 	TopoBBoxLayerEntry *lentry = NULL;
@@ -10296,7 +10783,7 @@ topo_bbox_validate_layer(TopoBBoxCache *cache, uint32_t topo_idx, int32 layer_id
 	if (lentry && lentry->valid)
 		return lentry->level;
 
-	if (!topo_bbox_fetch_layer_row(cache, topo->topology_id, layer_id, &level, &child_id, read_only))
+	if (!topo_bbox_fetch_layer_row(cache, topo->topology_id, layer_id, &level, &child_id))
 		topo_spi_error("Could not find TopoGeometry layer %d in topology %d", layer_id, topo->topology_id);
 
 	cur_layer = layer_id;
@@ -10311,8 +10798,8 @@ topo_bbox_validate_layer(TopoBBoxCache *cache, uint32_t topo_idx, int32 layer_id
 			topo_spi_error("Hierarchical layer cycle detected in topology %d at layer %d",
 				       topo->topology_id,
 				       cur_layer);
-		if (cur_child < 0 || !topo_bbox_fetch_layer_row(
-					 cache, topo->topology_id, cur_child, &next_level, &next_child, read_only))
+		if (cur_child < 0 ||
+		    !topo_bbox_fetch_layer_row(cache, topo->topology_id, cur_child, &next_level, &next_child))
 			topo_spi_error("Invalid layer %d in topology %d (unexistent child layer %d)",
 				       cur_layer,
 				       topo->topology_id,
@@ -10408,7 +10895,6 @@ topo_bbox_accumulate_face_edges(TopoBBoxTopoEntry *topo,
 				int64 face_id,
 				GBOX *acc,
 				bool *has_box,
-				bool read_only,
 				bool exact)
 {
 	Datum values[1];
@@ -10429,7 +10915,7 @@ topo_bbox_accumulate_face_edges(TopoBBoxTopoEntry *topo,
 	}
 
 	values[0] = Int64GetDatum(face_id);
-	topo_bbox_exec_select(topo->face_edges_plan, values, 0, "executing face edge fallback query", read_only);
+	topo_bbox_exec_select(topo->face_edges_plan, values, 0, "executing face edge fallback query");
 
 	tuptable = SPI_tuptable;
 	nrows = SPI_processed;
@@ -10536,14 +11022,10 @@ topo_bbox_get_query_plan(TopoBBoxTopoEntry *topo, int32 level, int32 tg_type)
  * subsequent lookups may repalloc(cache->topos).
  */
 static void
-topo_bbox_validate_meta(TopoBBoxCache *cache,
-			const TopoGeomInfo *info,
-			uint32_t *topo_idx_out,
-			int32 *level_out,
-			bool read_only)
+topo_bbox_validate_meta(TopoBBoxCache *cache, const TopoGeomInfo *info, uint32_t *topo_idx_out, int32 *level_out)
 {
-	uint32_t topo_idx = topo_bbox_get_topo_idx(cache, info->topology_id, read_only);
-	int32 level = topo_bbox_validate_layer(cache, topo_idx, info->layer_id, read_only);
+	uint32_t topo_idx = topo_bbox_get_topo_idx(cache, info->topology_id);
+	int32 level = topo_bbox_validate_layer(cache, topo_idx, info->layer_id);
 
 	if (info->type < 1 || info->type > 4)
 		topo_spi_error("Invalid TopoGeometries (unknown type %d)", info->type);
@@ -10558,7 +11040,6 @@ topo_bbox_compute_from_meta(TopoBBoxCache *cache,
 			    int32 level,
 			    const TopoGeomInfo *info,
 			    GBOX *box_out,
-			    bool read_only,
 			    bool exact)
 {
 	TopoBBoxTopoEntry *topo = &cache->topos[topo_idx];
@@ -10568,7 +11049,7 @@ topo_bbox_compute_from_meta(TopoBBoxCache *cache,
 	uint64 nrows;
 	bool has_box = false;
 
-	topo_bbox_exec_select(plan, values, 0, "executing topology bbox query", read_only);
+	topo_bbox_exec_select(plan, values, 0, "executing topology bbox query");
 
 	tuptable = SPI_tuptable;
 	nrows = SPI_processed;
@@ -10595,7 +11076,7 @@ topo_bbox_compute_from_meta(TopoBBoxCache *cache,
 				topo_bbox_merge_geom_datum(mbr_datum, box_out, &has_box, exact);
 			else if (!face_isnull)
 				topo_bbox_accumulate_face_edges(
-				    topo, DatumGetInt64(face_datum), box_out, &has_box, read_only, exact);
+				    topo, tuple_get_int64(tuptable->tupdesc, 1, face_datum), box_out, &has_box, exact);
 		}
 	}
 	else
@@ -10613,7 +11094,7 @@ topo_bbox_compute_from_meta(TopoBBoxCache *cache,
 				topo_bbox_merge_geom_datum(geom_datum, box_out, &has_box, exact);
 			else if (!type_isnull && !id_isnull && DatumGetInt32(type_datum) == 3)
 				topo_bbox_accumulate_face_edges(
-				    topo, DatumGetInt64(id_datum), box_out, &has_box, read_only, exact);
+				    topo, tuple_get_int64(tuptable->tupdesc, 2, id_datum), box_out, &has_box, exact);
 		}
 	}
 
@@ -10660,18 +11141,61 @@ topo_bbox_to_lwgeom(const GBOX *box, int32_t srid)
 	}
 }
 
-/*
- * Compute a conservative 2D bounding box geometry for a TopoGeometry.
- * Applies gbox_float_round to use conservative float bounds, matching the
- * geometry && bounding-box comparison, so the returned box can be
- * slightly wider than exact ST_Envelope(tg::geometry); it is conservative
- * for && overlap tests rather than an exact extent.
- */
-Datum TopoGeometry_bbox(PG_FUNCTION_ARGS);
-PG_FUNCTION_INFO_V1(TopoGeometry_bbox);
-Datum
-TopoGeometry_bbox(PG_FUNCTION_ARGS)
+/* A row policy can depend on search_path or change between the index
+ * probe and the predicate. Require unrestricted reads on both sides. */
+static bool
+topo_index_readable(Oid relid)
 {
+	return OidIsValid(relid) && pg_class_aclcheck(relid, GetUserId(), ACL_SELECT) == ACLCHECK_OK &&
+	       check_enable_rls(relid, InvalidOid, true) == RLS_NONE;
+}
+
+static bool
+topo_index_sources(PlannerInfo *root, const char *toponame)
+{
+	const char *catalogs[] = {"topology", "layer", NULL};
+	const char *primitives[] = {"node", "edge_data", "face", "relation", NULL};
+	const char **tables = toponame ? primitives : catalogs;
+	Oid schema;
+
+	if (toponame && strlen(toponame) >= NAMEDATALEN)
+		return false;
+	schema = get_namespace_oid(toponame ? toponame : "topology", true);
+	if (!OidIsValid(schema) || !DatumGetBool(DirectFunctionCall3(has_schema_privilege_id_id,
+								     ObjectIdGetDatum(GetUserId()),
+								     ObjectIdGetDatum(schema),
+								     CStringGetTextDatum("USAGE"))))
+		return false;
+	for (; *tables; tables++)
+	{
+		Oid table = get_relname_relid(*tables, schema);
+		if (!topo_index_readable(table))
+			return false;
+		if (root)
+			root->glob->relationOids = list_append_unique_oid(root->glob->relationOids, table);
+	}
+	return true;
+}
+
+static const GBOX topo_index_world = {.xmin = -FLT_MAX, .ymin = -FLT_MAX, .xmax = FLT_MAX, .ymax = FLT_MAX};
+
+typedef enum
+{
+	TOPO_BBOX_STATS,
+	TOPO_BBOX_PREDICATE,
+	TOPO_BBOX_INDEX,
+	TOPO_BBOX_ENVELOPE
+} TopoBBoxUse;
+
+/*
+ * Read all primitives on the caller's snapshot. Statistics need NULL for
+ * empty features, while predicates need their SRID even for an empty box.
+ */
+static Datum
+topo_bbox_geometry(FunctionCallInfo fcinfo, TopoBBoxUse use)
+{
+	const bool exact = use == TOPO_BBOX_ENVELOPE;
+	const bool null_on_empty = use == TOPO_BBOX_STATS;
 	HeapTupleHeader tg = PG_GETARG_HEAPTUPLEHEADER(0);
 	MemoryContext oldcontext = CurrentMemoryContext;
 	TopoBBoxCache *cache;
@@ -10689,8 +11213,8 @@ TopoGeometry_bbox(PG_FUNCTION_ARGS)
 	 * leaving the other three fields null. Ignore this legacy placeholder
 	 * when ANALYZE evaluates the bounding box on an upgraded layer.
 	 */
-	if ((tg->t_infomask & HEAP_HASNULL) && !att_isnull(0, tg->t_bits) && att_isnull(1, tg->t_bits) &&
-	    att_isnull(2, tg->t_bits) && att_isnull(3, tg->t_bits))
+	if (null_on_empty && (tg->t_infomask & HEAP_HASNULL) && !att_isnull(0, tg->t_bits) &&
+	    att_isnull(1, tg->t_bits) && att_isnull(2, tg->t_bits) && att_isnull(3, tg->t_bits))
 	{
 		bool isnull;
 		if (DatumGetInt32(GetAttributeByNum(tg, 1, &isnull)) > 0)
@@ -10705,17 +11229,31 @@ TopoGeometry_bbox(PG_FUNCTION_ARGS)
 
 	topo_geom_extract_info(tg, &info);
 	cache = topo_bbox_get_cache(fcinfo);
-	topo_bbox_validate_meta(cache, &info, &topo_idx, &level, false);
-	has_box = topo_bbox_compute_from_meta(cache, topo_idx, level, &info, &box, false, false);
+	topo_bbox_validate_meta(cache, &info, &topo_idx, &level);
+	if (use == TOPO_BBOX_INDEX && !topo_index_sources(NULL, cache->topos[topo_idx].name))
+	{
+		box = topo_index_world;
+		has_box = true;
+	}
+	else
+		has_box = topo_bbox_compute_from_meta(cache, topo_idx, level, &info, &box, exact);
 
-	if (!has_box)
+	if (!has_box && null_on_empty)
 	{
 		SPI_finish();
 		PG_RETURN_NULL();
 	}
 
-	gbox_float_round(&box);
-	lwgeom = topo_bbox_to_lwgeom(&box, cache->topos[topo_idx].srid);
+	if (has_box)
+	{
+		if (!exact)
+			gbox_float_round(&box);
+		lwgeom = topo_bbox_to_lwgeom(&box, cache->topos[topo_idx].srid);
+	}
+	else
+		lwgeom = lwcollection_as_lwgeom(
+		    lwcollection_construct_empty(COLLECTIONTYPE, cache->topos[topo_idx].srid, 0, 0));
+
 	spicontext = MemoryContextSwitchTo(oldcontext);
 	result = geometry_serialize(lwgeom);
 	MemoryContextSwitchTo(spicontext);
@@ -10725,54 +11263,49 @@ TopoGeometry_bbox(PG_FUNCTION_ARGS)
 	PG_RETURN_POINTER(result);
 }
 
-/*
- * Compute the 2D bounding box geometry for a TopoGeometry directly from
- * topology primitives (node.geom, edge_data.geom, face.mbr with edge fallback)
- * without converting the TopoGeometry to geometry.
- */
+/* Conservative float bounds for statistics. */
+Datum TopoGeometry_bbox(PG_FUNCTION_ARGS);
+PG_FUNCTION_INFO_V1(TopoGeometry_bbox);
+Datum
+TopoGeometry_bbox(PG_FUNCTION_ARGS)
+{ return topo_bbox_geometry(fcinfo, TOPO_BBOX_STATS); }
+
+Datum TopoGeometry_predicate_bbox(PG_FUNCTION_ARGS);
+PG_FUNCTION_INFO_V1(TopoGeometry_predicate_bbox);
+Datum
+TopoGeometry_predicate_bbox(PG_FUNCTION_ARGS)
+{ return topo_bbox_geometry(fcinfo, TOPO_BBOX_PREDICATE); }
+
+/* A fixed scan key needs a read-only transaction snapshot. A cursor
+ * can outlive a read-only savepoint in a writable transaction. */
+static bool
+topo_index_snapshot_safe(void)
+{ return XactReadOnly && IsolationUsesXactSnapshot() && !IsSubTransaction(); }
+
+Datum TopoGeometry_index_bbox(PG_FUNCTION_ARGS);
+PG_FUNCTION_INFO_V1(TopoGeometry_index_bbox);
+Datum
+TopoGeometry_index_bbox(PG_FUNCTION_ARGS)
+{
+	LWGEOM *geom;
+	GSERIALIZED *result;
+
+	if (topo_index_snapshot_safe() && topo_index_sources(NULL, NULL))
+		return topo_bbox_geometry(fcinfo, TOPO_BBOX_INDEX);
+
+	/* A prepared plan can outlive the transaction that built it.
+	 * Recheck the entire index if the snapshot guarantee is gone. */
+	geom = topo_bbox_to_lwgeom(&topo_index_world, SRID_UNKNOWN);
+	result = geometry_serialize(geom);
+	lwgeom_free(geom);
+	PG_RETURN_POINTER(result);
+}
+
 Datum TopoGeometry_envelope(PG_FUNCTION_ARGS);
 PG_FUNCTION_INFO_V1(TopoGeometry_envelope);
 Datum
 TopoGeometry_envelope(PG_FUNCTION_ARGS)
-{
-	HeapTupleHeader tg = PG_GETARG_HEAPTUPLEHEADER(0);
-	MemoryContext oldcontext = CurrentMemoryContext;
-	TopoBBoxCache *cache;
-	TopoGeomInfo info;
-	uint32_t topo_idx = 0;
-	int32 level = 0;
-	GBOX box;
-	bool has_box;
-	int32_t srid;
-	GSERIALIZED *result;
-	LWGEOM *lwgeom;
-	MemoryContext spicontext;
-
-	if (SPI_connect() != SPI_OK_CONNECT)
-	{
-		lwpgerror("Could not connect to SPI manager");
-		PG_RETURN_NULL();
-	}
-
-	topo_geom_extract_info(tg, &info);
-	cache = topo_bbox_get_cache(fcinfo);
-	topo_bbox_validate_meta(cache, &info, &topo_idx, &level, true);
-	srid = cache->topos[topo_idx].srid;
-	has_box = topo_bbox_compute_from_meta(cache, topo_idx, level, &info, &box, true, true);
-
-	if (has_box)
-		lwgeom = topo_bbox_to_lwgeom(&box, srid);
-	else
-		lwgeom = lwcollection_as_lwgeom(lwcollection_construct_empty(COLLECTIONTYPE, srid, 0, 0));
-
-	spicontext = MemoryContextSwitchTo(oldcontext);
-	result = geometry_serialize(lwgeom);
-	MemoryContextSwitchTo(spicontext);
-	lwgeom_free(lwgeom);
-
-	SPI_finish();
-	PG_RETURN_POINTER(result);
-}
+{ return topo_bbox_geometry(fcinfo, TOPO_BBOX_ENVELOPE); }
 
 /* Result columns: kind, edge_id, old_face, new_face, left_face, right_face, role, reason, mbr */
 #define RP_NCOLS 9
@@ -10998,7 +11531,7 @@ TopoGeometry_overlaps(PG_FUNCTION_ARGS)
 	topo_geom_extract_info(tg2, &info2);
 	cache = topo_bbox_get_cache(fcinfo);
 
-	topo_bbox_validate_meta(cache, &info1, &topo1_idx, &level1, false);
+	topo_bbox_validate_meta(cache, &info1, &topo1_idx, &level1);
 	same_tg = (info1.topology_id == info2.topology_id && info1.layer_id == info2.layer_id && info1.id == info2.id &&
 		   info1.type == info2.type);
 	if (same_tg)
@@ -11008,10 +11541,10 @@ TopoGeometry_overlaps(PG_FUNCTION_ARGS)
 	}
 	else
 	{
-		topo_bbox_validate_meta(cache, &info2, &topo2_idx, &level2, false);
+		topo_bbox_validate_meta(cache, &info2, &topo2_idx, &level2);
 	}
 
-	has_box1 = topo_bbox_compute_from_meta(cache, topo1_idx, level1, &info1, &box1, false, false);
+	has_box1 = topo_bbox_compute_from_meta(cache, topo1_idx, level1, &info1, &box1, false);
 	if (!has_box1)
 	{
 		SPI_finish();
@@ -11024,7 +11557,7 @@ TopoGeometry_overlaps(PG_FUNCTION_ARGS)
 		PG_RETURN_BOOL(true);
 	}
 
-	has_box2 = topo_bbox_compute_from_meta(cache, topo2_idx, level2, &info2, &box2, false, false);
+	has_box2 = topo_bbox_compute_from_meta(cache, topo2_idx, level2, &info2, &box2, false);
 	SPI_finish();
 
 	if (!has_box2)
@@ -11033,6 +11566,317 @@ TopoGeometry_overlaps(PG_FUNCTION_ARGS)
 	gbox_float_round(&box1);
 	gbox_float_round(&box2);
 	PG_RETURN_BOOL(gbox_overlaps_2d(&box1, &box2) == LW_TRUE);
+}
+
+/*
+ * Look up candidates at scan time, never at index build time. A feature's
+ * box can span a gap between primitives. Check multipart extents too, and
+ * keep parents with multiple children even when none hits individually.
+ */
+Datum TopoGeometry_index_topogeoms(PG_FUNCTION_ARGS);
+PG_FUNCTION_INFO_V1(TopoGeometry_index_topogeoms);
+Datum
+TopoGeometry_index_topogeoms(PG_FUNCTION_ARGS)
+{
+	int32_t topology_id = PG_GETARG_INT32(0);
+	int32_t layer_id = PG_GETARG_INT32(1);
+	GSERIALIZED *box = PG_GETARG_GSERIALIZED_P(2);
+	Oid types[] = {INT4OID, INT4OID, get_fn_expr_argtype(fcinfo->flinfo, 2)};
+	Datum values[] = {Int32GetDatum(topology_id), Int32GetDatum(layer_id), PointerGetDatum(box)};
+	TopoBBoxCache *cache;
+	TopoBBoxTopoEntry *topo;
+	uint32_t idx;
+	char *query;
+	Datum result;
+	bool isnull;
+
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "Could not connect to SPI");
+	cache = topo_bbox_get_cache(fcinfo);
+	idx = topo_bbox_get_topo_idx(cache, topology_id);
+	topo_bbox_validate_layer(cache, idx, layer_id);
+	topo = &cache->topos[idx];
+	if (strlen(topo->name) >= NAMEDATALEN)
+		topo_spi_error("Invalid metadata for topology %d in topology.topology", topology_id);
+
+	if (!topo_index_snapshot_safe() || topo->srid != gserialized_get_srid(box) ||
+	    !topo_index_sources(NULL, topo->name))
+	{
+		/* A prepared plan can outlive its snapshot. Recheck every key,
+		 * including empty features with no relation rows. This also leaves
+		 * SRID checks to ST_Intersects (&& ignores the SRID). */
+		const char *lookup =
+		    "SELECT format('SELECT ARRAY(SELECT DISTINCT %I FROM %I.%I)',"
+		    " feature_column, schema_name, table_name) FROM topology.layer"
+		    " WHERE topology_id = $1 AND layer_id = $2"
+		    " AND greatest(octet_length(schema_name), octet_length(table_name),"
+		    " octet_length(feature_column)) <= current_setting('max_identifier_length')::integer";
+		if (SPI_execute_with_args(lookup, 2, types, values, NULL, true, 1) != SPI_OK_SELECT || !SPI_processed)
+			topo_spi_error("Invalid layer %d in topology %d", layer_id, topology_id);
+		query = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
+	}
+	else if (gserialized_is_empty(box))
+	{
+		SPI_finish();
+		PG_FREE_IF_COPY(box, 2);
+		PG_RETURN_ARRAYTYPE_P(
+		    construct_empty_array(get_element_type(get_func_rettype(fcinfo->flinfo->fn_oid))));
+	}
+	else
+	{
+		/* Inline primitives so GiST can satisfy both && and IS NULL.
+		 * A NULL face box falls back to its boundary in the recheck.
+		 * Expand both edge signs to keep relation.element_id indexable.
+		 * Count members in layer key order before fetching multipart boxes. */
+		query = psprintf(
+		    "WITH RECURSIVE layers AS ("
+		    " SELECT layer_id, child_id, level, feature_type FROM topology.layer"
+		    " WHERE topology_id = $1 AND layer_id = $2"
+		    " UNION"
+		    " SELECT l.layer_id, l.child_id, l.level, l.feature_type"
+		    " FROM layers p JOIN topology.layer l ON l.layer_id = p.child_id"
+		    " WHERE l.topology_id = $1 AND p.level > 0"
+		    "), primitives(kind, id, geom) AS NOT MATERIALIZED ("
+		    " SELECT 1, node_id, geom FROM %1$s.node"
+		    " WHERE (SELECT feature_type FROM layers WHERE level = 0) IN (1, 4)"
+		    " UNION ALL"
+		    " SELECT 2, e.id, geom FROM %1$s.edge_data"
+		    " CROSS JOIN LATERAL (VALUES (edge_id), (-edge_id)) e(id)"
+		    " WHERE (SELECT feature_type FROM layers WHERE level = 0) IN (2, 4)"
+		    " UNION ALL"
+		    " SELECT 3, face_id, mbr FROM %1$s.face WHERE face_id <> 0"
+		    " AND (SELECT feature_type FROM layers WHERE level = 0) IN (3, 4)"
+		    "), multipart AS ("
+		    " SELECT l.layer_id, l.level, m.* FROM layers l"
+		    " CROSS JOIN LATERAL ("
+		    "  SELECT topogeo_id, element_type, element_id, count(*) OVER (PARTITION BY topogeo_id) AS n"
+		    "  FROM %1$s.relation WHERE layer_id = l.layer_id"
+		    " ) m"
+		    "), hits(layer_id, topogeo_id) AS ("
+		    " SELECT r.layer_id, r.topogeo_id FROM primitives p"
+		    " JOIN %1$s.relation r ON r.element_id = p.id AND r.element_type = p.kind"
+		    " JOIN layers l ON l.layer_id = r.layer_id AND l.level = 0"
+		    " WHERE p.geom && $3 OR p.geom IS NULL"
+		    " UNION"
+		    " SELECT m.layer_id, m.topogeo_id FROM multipart m"
+		    " LEFT JOIN primitives p ON p.kind = m.element_type AND p.id = m.element_id AND m.level = 0"
+		    " WHERE m.n > 1"
+		    " GROUP BY m.layer_id, m.topogeo_id, m.level"
+		    " HAVING m.level > 0 OR ST_Extent(p.geom, false)::geometry && $3"
+		    " UNION"
+		    " SELECT r.layer_id, r.topogeo_id FROM hits h"
+		    " JOIN layers l ON l.level > 0 AND l.child_id = h.layer_id"
+		    " JOIN %1$s.relation r ON r.layer_id = l.layer_id AND r.element_id = h.topogeo_id AND r.element_type = h.layer_id"
+		    ") SELECT ARRAY(SELECT ROW($1, $2, topogeo_id, feature_type)::topology.TopoGeometry"
+		    " FROM hits JOIN layers USING (layer_id) WHERE layer_id = $2)",
+		    topo->quoted_name);
+	}
+
+	if (SPI_execute_with_args(query, 3, types, values, NULL, true, 1) != SPI_OK_SELECT || SPI_processed != 1 ||
+	    SPI_gettypeid(SPI_tuptable->tupdesc, 1) != get_func_rettype(fcinfo->flinfo->fn_oid))
+		topo_spi_error("Could not read candidates for layer %d in topology %d", layer_id, topology_id);
+	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+	result = SPI_datumTransfer(result, false, -1);
+	SPI_finish();
+	PG_FREE_IF_COPY(box, 2);
+	PG_RETURN_DATUM(result);
+}
+
+/* A registration can outlive a dropped table. Require the validated
+ * AddTopoGeometryColumn check on the actual indexed column as well. */
+static bool
+topo_index_check(const char *definition, const Var *key, Datum *fields)
+{
+	const AttrNumber numbers[] = {1, 2, 4};
+	List *clauses = make_ands_implicit(stringToNode(definition));
+	if (list_length(clauses) != lengthof(numbers))
+		return false;
+	for (uint32_t i = 0; i < lengthof(numbers); i++)
+	{
+		FieldSelect *field = makeNode(FieldSelect);
+		Const *value = makeConst(INT4OID, -1, InvalidOid, sizeof(int32_t), fields[i], false, true);
+		field->arg = (Expr *)makeVar(1, key->varattno, key->vartype, -1, InvalidOid, 0);
+		field->fieldnum = numbers[i];
+		field->resulttype = INT4OID;
+		field->resulttypmod = -1;
+		if (!equal(
+			list_nth(clauses, i),
+			make_opclause(
+			    Int4EqualOperator, BOOLOID, false, (Expr *)field, (Expr *)value, InvalidOid, InvalidOid)))
+			return false;
+	}
+	return true;
+}
+
+/* Resolve a partition's own layer or a registration inherited from its
+ * partitioned parent. A cached lookup by layer ID relies on the trigger
+ * that prevents a registration from being reassigned to another table. */
+static bool
+topo_index_layer(SupportRequestIndexCondition *req, Var *key, Datum *fields)
+{
+	Oid relid = planner_rt_fetch(req->index->rel->relid, req->root)->relid;
+	Oid types[] = {REGCLASSOID, INT2OID};
+	Datum args[] = {ObjectIdGetDatum(relid), Int16GetDatum(key->varattno)};
+	char schema[NAMEDATALEN];
+	const char *sql =
+	    "SELECT l.topology_id, l.layer_id, l.feature_type, t.name, c.oid, k.conbin"
+	    " FROM topology.layer l JOIN topology.topology t ON t.id = l.topology_id"
+	    " JOIN pg_namespace n ON n.nspname::text = l.schema_name COLLATE \"C\""
+	    " JOIN pg_class c ON c.relnamespace = n.oid AND c.relname::text = l.table_name COLLATE \"C\""
+	    " JOIN pg_attribute a ON a.attrelid = $1 AND a.attnum = $2"
+	    " JOIN pg_constraint k ON k.conrelid = $1 AND k.contype = 'c' AND k.convalidated AND k.conkey = ARRAY[$2]"
+	    " WHERE l.feature_column = a.attname::text COLLATE \"C\" AND t.srid IS NOT NULL"
+	    " AND has_schema_privilege(c.relnamespace, 'USAGE')"
+	    " AND EXISTS (SELECT FROM pg_trigger WHERE tgrelid = 'topology.layer'::regclass"
+	    " AND tgname = 'layer_integrity_checks' AND tgenabled IN ('O', 'A'))"
+	    " AND (c.oid = $1 OR c.oid IN (SELECT pg_partition_ancestors($1)))";
+	bool found = false;
+
+	if (!topo_index_readable(relid) || !topo_index_sources(req->root, NULL))
+		return false;
+	if (SPI_connect() != SPI_OK_CONNECT)
+		return false;
+	if (SPI_execute_with_args(sql, 2, types, args, NULL, true, 0) == SPI_OK_SELECT)
+	{
+		TupleDesc desc = SPI_tuptable->tupdesc;
+		for (uint64_t i = 0; i < SPI_processed && !found; i++)
+		{
+			HeapTuple row = SPI_tuptable->vals[i];
+			char *name = SPI_getvalue(row, desc, 4);
+			bool isnull;
+			for (uint32_t j = 0; j < 3; j++)
+				fields[j] = SPI_getbinval(row, desc, j + 1, &isnull);
+			if (!name || strlen(name) >= NAMEDATALEN ||
+			    !topo_index_check(SPI_getvalue(row, desc, 6), key, fields))
+				continue;
+			strlcpy(schema, name, sizeof(schema));
+			found = topo_index_readable(DatumGetObjectId(SPI_getbinval(row, desc, 5, &isnull)));
+		}
+	}
+	SPI_finish();
+	if (!found)
+		return false;
+
+	/* Replan when the snapshot horizon advances or permissions change.
+	 * The scan still checks its own snapshot in _index_topogeoms. */
+	req->root->glob->transientPlan = true;
+	req->root->glob->dependsOnRole = true;
+	return topo_index_sources(req->root, schema);
+}
+
+static Expr *
+topo_index_condition(SupportRequestIndexCondition *req, Node *key, Expr *box)
+{
+	Oid types[] = {INT4OID, INT4OID, exprType((Node *)box)};
+	Oid arraytype = get_array_type(exprType(key));
+	Oid fn;
+	Datum fields[3];
+	List *args = NIL;
+	Expr *candidates;
+	RowExpr *legacy;
+	ScalarArrayOpExpr *any;
+
+	if (req->index->relam != BTREE_AM_OID || !IsA(key, Var) ||
+	    ((Var *)key)->varattno != req->index->indexkeys[req->indexcol] ||
+	    get_opfamily_member(req->opfamily, RECORDOID, RECORDOID, BTEqualStrategyNumber) != RECORD_EQ_OP)
+		return NULL;
+	fn = LookupFuncName(list_make2(makeString("topology"), makeString("_index_topogeoms")), 3, types, true);
+	if (!OidIsValid(fn) || get_func_rettype(fn) != arraytype || !topo_index_layer(req, (Var *)key, fields))
+		return NULL;
+
+	for (uint32_t i = 0; i < 2; i++)
+		args = lappend(args, makeConst(INT4OID, -1, InvalidOid, sizeof(int32_t), fields[i], false, true));
+	candidates =
+	    (Expr *)makeFuncExpr(fn, arraytype, lappend(args, box), InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+
+	/* Old pgtopo_import placeholders pass the CHECK but have no relation
+	 * rows. Probe their key so the original predicate still diagnoses them. */
+	legacy = makeNode(RowExpr);
+	legacy->row_typeid = exprType(key);
+	legacy->row_format = COERCE_EXPLICIT_CAST;
+	legacy->args = list_make4(linitial(args),
+				  makeNullConst(INT4OID, -1, InvalidOid),
+				  makeNullConst(INT8OID, -1, InvalidOid),
+				  makeNullConst(INT4OID, -1, InvalidOid));
+	legacy->location = -1;
+	candidates = (Expr *)makeFuncExpr(
+	    F_ARRAY_APPEND, arraytype, list_make2(candidates, legacy), InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+	any = makeNode(ScalarArrayOpExpr);
+	any->opno = RECORD_EQ_OP;
+	any->opfuncid = get_opcode(any->opno);
+	any->useOr = true;
+	any->args = list_make2(key, candidates);
+	any->location = -1;
+	return (Expr *)any;
+}
+
+/* Derive a spatial index condition on geometry or a B-tree probe on
+ * TopoGeometry, in either argument order, for both && and ST_Intersects. */
+Datum TopoGeometry_index_supportfn(PG_FUNCTION_ARGS);
+PG_FUNCTION_INFO_V1(TopoGeometry_index_supportfn);
+Datum
+TopoGeometry_index_supportfn(PG_FUNCTION_ARGS)
+{
+	SupportRequestIndexCondition *req = (SupportRequestIndexCondition *)PG_GETARG_POINTER(0);
+	List *args;
+	Node *key, *other;
+	Oid geomtype, othertype;
+	Expr *box, *condition;
+
+	if (!IsA(req, SupportRequestIndexCondition) || !topo_index_snapshot_safe())
+		PG_RETURN_POINTER(NULL);
+
+	if (is_funcclause(req->node))
+		args = ((FuncExpr *)req->node)->args;
+	else if (is_opclause(req->node))
+		args = ((OpExpr *)req->node)->args;
+	else
+		PG_RETURN_POINTER(NULL);
+	if (list_length(args) != 2 || req->indexarg < 0 || req->indexarg > 1)
+		PG_RETURN_POINTER(NULL);
+
+	key = list_nth(args, req->indexarg);
+	other = list_nth(args, 1 - req->indexarg);
+	/* The recheck repeats the argument. A correlated SubPlan can hide a
+	 * volatile expression from is_pseudo_constant_for_index(). */
+	if (contain_subplans(other) || !is_pseudo_constant_for_index(req->root, other, req->index))
+		PG_RETURN_POINTER(NULL);
+
+	postgis_initialize_cache();
+	geomtype = postgis_oid(GEOMETRYOID);
+	othertype = exprType(other);
+	box = (Expr *)other;
+	if (othertype != geomtype)
+	{
+		Oid bboxfn =
+		    LookupFuncName(list_make2(makeString("topology"), makeString("_index_bbox")), 1, &othertype, true);
+		if (!OidIsValid(bboxfn) || get_func_rettype(bboxfn) != geomtype)
+			PG_RETURN_POINTER(NULL);
+		box = (Expr *)makeFuncExpr(
+		    bboxfn, geomtype, list_make1(other), InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+	}
+
+	if (exprType(key) == geomtype)
+	{
+		/* Require the actual 2D geometry operator, not just a strategy number. */
+		Oid overlap = get_opfamily_member(req->opfamily, geomtype, geomtype, RTOverlapStrategyNumber);
+		if (!OidIsValid(overlap) ||
+		    overlap != OpernameGetOprid(list_make2(makeString(get_namespace_name(postgis_oid(POSTGISNSPOID))),
+							   makeString("&&")),
+						geomtype,
+						geomtype))
+			PG_RETURN_POINTER(NULL);
+		condition = make_opclause(overlap, BOOLOID, false, (Expr *)key, box, InvalidOid, InvalidOid);
+	}
+	else
+	{
+		condition = topo_index_condition(req, key, box);
+		if (!condition)
+			PG_RETURN_POINTER(NULL);
+	}
+
+	req->lossy = true;
+	PG_RETURN_POINTER(list_make1(condition));
 }
 
 #if POSTGIS_GEOS_VERSION >= 31500

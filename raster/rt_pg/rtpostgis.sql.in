@@ -490,6 +490,53 @@ CREATE OR REPLACE FUNCTION st_addband(
 	AS $$ SELECT @extschema@.ST_AddBand($1, $4, $2, $3, $5) $$
 	LANGUAGE 'sql' IMMUTABLE PARALLEL SAFE;
 
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_RastFromArray(
+	vals double precision[][], ref raster,
+	pixeltype text DEFAULT '64BF', nodataval double precision DEFAULT NULL
+)
+	RETURNS raster
+	AS $$
+	DECLARE
+		result @extschema@.raster;
+	BEGIN
+		IF vals IS NULL OR ref IS NULL THEN
+			RETURN NULL;
+		END IF;
+		IF array_ndims(vals) IS DISTINCT FROM 2 THEN
+			RAISE EXCEPTION 'ST_RastFromArray: vals must be a nonempty two-dimensional array';
+		END IF;
+		IF array_length(vals, 1) <> @extschema@.ST_Height(ref) OR
+		   array_length(vals, 2) <> @extschema@.ST_Width(ref) THEN
+			RAISE EXCEPTION 'ST_RastFromArray: array dimensions must match the height and width of the reference raster';
+		END IF;
+
+		-- Without a marker ST_SetValues writes NULL as the pixel type's minimum.
+		-- Keep unnest in the SELECT list to avoid materializing the entire grid.
+		IF nodataval IS NULL AND EXISTS (
+			SELECT FROM (SELECT unnest(vals) AS val) AS pixels WHERE val IS NULL
+		) THEN
+			RAISE EXCEPTION 'ST_RastFromArray: nodataval is required for NULL array elements';
+		END IF;
+
+		result := @extschema@.ST_SetValues(
+			@extschema@.ST_AddBand(@extschema@.ST_MakeEmptyRaster(ref), pixeltype, 0, nodataval),
+			1, 1, 1, vals);
+
+		-- Reject markers whose clamped or FLT_EPSILON NODATA mask hides valid inputs.
+		IF nodataval IS NOT NULL AND EXISTS (
+			SELECT FROM unnest(vals) WITH ORDINALITY AS src(val, ord)
+			JOIN unnest(@extschema@.ST_DumpValues(result, 1)) WITH ORDINALITY AS dst(val, ord)
+			  USING (ord)
+			WHERE (src.val IS NULL OR src.val = nodataval) IS DISTINCT FROM (dst.val IS NULL)
+		) THEN
+			RAISE EXCEPTION 'ST_RastFromArray: nodataval % collides with array elements', nodataval;
+		END IF;
+
+		RETURN result;
+	END;
+	$$ LANGUAGE 'plpgsql' IMMUTABLE PARALLEL SAFE;
+
 -----------------------------------------------------------------------
 -- Constructor ST_Band
 -----------------------------------------------------------------------
@@ -679,6 +726,23 @@ CREATE OR REPLACE FUNCTION _st_summarystats_transfn(
 -- Changed: 2.4.0 marked parallel safe
 -- Changed: 3.8.0 support parallel aggregation
 CREATE AGGREGATE st_summarystatsagg(raster, int, boolean) (
+	SFUNC = _st_summarystats_transfn,
+	STYPE = internal,
+	parallel = safe,
+	COMBINEFUNC = _st_summarystats_combinefn,
+	SERIALFUNC = _st_summarystats_serialfn,
+	DESERIALFUNC = _st_summarystats_deserialfn,
+	FINALFUNC = _st_summarystats_finalfn
+);
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _st_summarystats_transfn(internal, raster)
+	RETURNS internal
+	AS 'MODULE_PATHNAME', 'RASTER_summaryStats_transfn'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE AGGREGATE st_summarystatsagg(raster) (
 	SFUNC = _st_summarystats_transfn,
 	STYPE = internal,
 	parallel = safe,
@@ -943,6 +1007,21 @@ CREATE OR REPLACE FUNCTION _st_countagg_transfn(
 -- Changed: Mark parallel safe
 -- Changed: 3.8.0 support parallel aggregation
 CREATE AGGREGATE st_countagg(raster, boolean) (
+	SFUNC = _st_countagg_transfn,
+	STYPE = agg_count,
+	parallel = safe,
+	COMBINEFUNC = _st_countagg_combinefn,
+	FINALFUNC = _st_countagg_finalfn
+);
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _st_countagg_transfn(agg_count, raster)
+	RETURNS agg_count
+	AS $$ SELECT @extschema@.__st_countagg_transfn($1, $2) $$
+	LANGUAGE 'sql' IMMUTABLE PARALLEL SAFE;
+
+-- Availability: 3.8.0
+CREATE AGGREGATE st_countagg(raster) (
 	SFUNC = _st_countagg_transfn,
 	STYPE = agg_count,
 	parallel = safe,
@@ -3520,155 +3599,23 @@ CREATE OR REPLACE FUNCTION _st_convertarray4ma(value double precision[][])
 	END;
 	$$ LANGUAGE 'plpgsql' IMMUTABLE STRICT PARALLEL SAFE;
 
+-- Changed: 3.8.0 - implemented in C
 CREATE OR REPLACE FUNCTION st_max4ma(value double precision[][][], pos integer[][], VARIADIC userargs text[] DEFAULT NULL)
 	RETURNS double precision
-	AS $$
-	DECLARE
-		_value double precision[][][];
-		max double precision;
-		x int;
-		y int;
-		z int;
-		ndims int;
-	BEGIN
-		max := '-Infinity'::double precision;
+	AS 'MODULE_PATHNAME', 'RASTER_max4ma'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
 
-		ndims := array_ndims(value);
-		-- add a third dimension if 2-dimension
-		IF ndims = 2 THEN
-			_value := @extschema@._ST_convertarray4ma(value);
-		ELSEIF ndims != 3 THEN
-			RAISE EXCEPTION 'First parameter of function must be a 3-dimension array';
-		ELSE
-			_value := value;
-		END IF;
-
-		-- raster
-		FOR z IN array_lower(_value, 1)..array_upper(_value, 1) LOOP
-			-- row
-			FOR y IN array_lower(_value, 2)..array_upper(_value, 2) LOOP
-				-- column
-				FOR x IN array_lower(_value, 3)..array_upper(_value, 3) LOOP
-					IF _value[z][y][x] IS NULL THEN
-						IF array_length(userargs, 1) > 0 THEN
-							_value[z][y][x] = userargs[array_lower(userargs, 1)]::double precision;
-						ELSE
-							CONTINUE;
-						END IF;
-					END IF;
-
-					IF _value[z][y][x] > max THEN
-						max := _value[z][y][x];
-					END IF;
-				END LOOP;
-			END LOOP;
-		END LOOP;
-
-		IF max = '-Infinity'::double precision THEN
-			RETURN NULL;
-		END IF;
-
-		RETURN max;
-	END;
-	$$ LANGUAGE 'plpgsql' IMMUTABLE PARALLEL SAFE;
-
+-- Changed: 3.8.0 - implemented in C
 CREATE OR REPLACE FUNCTION st_min4ma(value double precision[][][], pos integer[][], VARIADIC userargs text[] DEFAULT NULL)
 	RETURNS double precision
-	AS $$
-	DECLARE
-		_value double precision[][][];
-		min double precision;
-		x int;
-		y int;
-		z int;
-		ndims int;
-	BEGIN
-		min := 'Infinity'::double precision;
+	AS 'MODULE_PATHNAME', 'RASTER_min4ma'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
 
-		ndims := array_ndims(value);
-		-- add a third dimension if 2-dimension
-		IF ndims = 2 THEN
-			_value := @extschema@._ST_convertarray4ma(value);
-		ELSEIF ndims != 3 THEN
-			RAISE EXCEPTION 'First parameter of function must be a 3-dimension array';
-		ELSE
-			_value := value;
-		END IF;
-
-		-- raster
-		FOR z IN array_lower(_value, 1)..array_upper(_value, 1) LOOP
-			-- row
-			FOR y IN array_lower(_value, 2)..array_upper(_value, 2) LOOP
-				-- column
-				FOR x IN array_lower(_value, 3)..array_upper(_value, 3) LOOP
-					IF _value[z][y][x] IS NULL THEN
-						IF array_length(userargs, 1) > 0 THEN
-							_value[z][y][x] = userargs[array_lower(userargs, 1)]::double precision;
-						ELSE
-							CONTINUE;
-						END IF;
-					END IF;
-
-					IF _value[z][y][x] < min THEN
-						min := _value[z][y][x];
-					END IF;
-				END LOOP;
-			END LOOP;
-		END LOOP;
-
-		IF min = 'Infinity'::double precision THEN
-			RETURN NULL;
-		END IF;
-
-		RETURN min;
-	END;
-	$$ LANGUAGE 'plpgsql' IMMUTABLE PARALLEL SAFE;
-
+-- Changed: 3.8.0 - implemented in C
 CREATE OR REPLACE FUNCTION st_sum4ma(value double precision[][][], pos integer[][], VARIADIC userargs text[] DEFAULT NULL)
 	RETURNS double precision
-	AS $$
-	DECLARE
-		_value double precision[][][];
-		sum double precision;
-		x int;
-		y int;
-		z int;
-		ndims int;
-	BEGIN
-		sum := 0;
-
-		ndims := array_ndims(value);
-		-- add a third dimension if 2-dimension
-		IF ndims = 2 THEN
-			_value := @extschema@._ST_convertarray4ma(value);
-		ELSEIF ndims != 3 THEN
-			RAISE EXCEPTION 'First parameter of function must be a 3-dimension array';
-		ELSE
-			_value := value;
-		END IF;
-
-		-- raster
-		FOR z IN array_lower(_value, 1)..array_upper(_value, 1) LOOP
-			-- row
-			FOR y IN array_lower(_value, 2)..array_upper(_value, 2) LOOP
-				-- column
-				FOR x IN array_lower(_value, 3)..array_upper(_value, 3) LOOP
-					IF _value[z][y][x] IS NULL THEN
-						IF array_length(userargs, 1) > 0 THEN
-							_value[z][y][x] = userargs[array_lower(userargs, 1)]::double precision;
-						ELSE
-							CONTINUE;
-						END IF;
-					END IF;
-
-					sum := sum + _value[z][y][x];
-				END LOOP;
-			END LOOP;
-		END LOOP;
-
-		RETURN sum;
-	END;
-	$$ LANGUAGE 'plpgsql' IMMUTABLE PARALLEL SAFE;
+	AS 'MODULE_PATHNAME', 'RASTER_sum4ma_3d'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
 
 -- Availability: 3.8.0
 CREATE OR REPLACE FUNCTION st_convolution(
@@ -3712,125 +3659,29 @@ CREATE OR REPLACE FUNCTION ST_Blur(
 	AS 'MODULE_PATHNAME', 'RASTER_blur'
 	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE _COST_HIGH;
 
+-- Changed: 3.8.0 - implemented in C
 CREATE OR REPLACE FUNCTION st_mean4ma(value double precision[][][], pos integer[][], VARIADIC userargs text[] DEFAULT NULL)
 	RETURNS double precision
-	AS $$
-	DECLARE
-		_value double precision[][][];
-		sum double precision;
-		count int;
-		x int;
-		y int;
-		z int;
-		ndims int;
-	BEGIN
-		sum := 0;
-		count := 0;
+	AS 'MODULE_PATHNAME', 'RASTER_mean4ma'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
 
-		ndims := array_ndims(value);
-		-- add a third dimension if 2-dimension
-		IF ndims = 2 THEN
-			_value := @extschema@._ST_convertarray4ma(value);
-		ELSEIF ndims != 3 THEN
-			RAISE EXCEPTION 'First parameter of function must be a 3-dimension array';
-		ELSE
-			_value := value;
-		END IF;
-
-		-- raster
-		FOR z IN array_lower(_value, 1)..array_upper(_value, 1) LOOP
-			-- row
-			FOR y IN array_lower(_value, 2)..array_upper(_value, 2) LOOP
-				-- column
-				FOR x IN array_lower(_value, 3)..array_upper(_value, 3) LOOP
-					IF _value[z][y][x] IS NULL THEN
-						IF array_length(userargs, 1) > 0 THEN
-							_value[z][y][x] = userargs[array_lower(userargs, 1)]::double precision;
-						ELSE
-							CONTINUE;
-						END IF;
-					END IF;
-
-					sum := sum + _value[z][y][x];
-					count := count + 1;
-				END LOOP;
-			END LOOP;
-		END LOOP;
-
-		IF count < 1 THEN
-			RETURN NULL;
-		END IF;
-
-		RETURN sum / count::double precision;
-	END;
-	$$ LANGUAGE 'plpgsql' IMMUTABLE PARALLEL SAFE;
-
+-- Changed: 3.8.0 - implemented in C
 CREATE OR REPLACE FUNCTION st_range4ma(value double precision[][][], pos integer[][], VARIADIC userargs text[] DEFAULT NULL)
 	RETURNS double precision
-	AS $$
-	DECLARE
-		_value double precision[][][];
-		min double precision;
-		max double precision;
-		x int;
-		y int;
-		z int;
-		ndims int;
-	BEGIN
-		min := 'Infinity'::double precision;
-		max := '-Infinity'::double precision;
+	AS 'MODULE_PATHNAME', 'RASTER_range4ma'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
 
-		ndims := array_ndims(value);
-		-- add a third dimension if 2-dimension
-		IF ndims = 2 THEN
-			_value := @extschema@._ST_convertarray4ma(value);
-		ELSEIF ndims != 3 THEN
-			RAISE EXCEPTION 'First parameter of function must be a 3-dimension array';
-		ELSE
-			_value := value;
-		END IF;
-
-		-- raster
-		FOR z IN array_lower(_value, 1)..array_upper(_value, 1) LOOP
-			-- row
-			FOR y IN array_lower(_value, 2)..array_upper(_value, 2) LOOP
-				-- column
-				FOR x IN array_lower(_value, 3)..array_upper(_value, 3) LOOP
-					IF _value[z][y][x] IS NULL THEN
-						IF array_length(userargs, 1) > 0 THEN
-							_value[z][y][x] = userargs[array_lower(userargs, 1)]::double precision;
-						ELSE
-							CONTINUE;
-						END IF;
-					END IF;
-
-					IF _value[z][y][x] < min THEN
-						min := _value[z][y][x];
-					END IF;
-					IF _value[z][y][x] > max THEN
-						max := _value[z][y][x];
-					END IF;
-				END LOOP;
-			END LOOP;
-		END LOOP;
-
-		IF max = '-Infinity'::double precision OR min = 'Infinity'::double precision THEN
-			RETURN NULL;
-		END IF;
-
-		RETURN max - min;
-	END;
-	$$ LANGUAGE 'plpgsql' IMMUTABLE PARALLEL SAFE;
-
+-- Changed: 3.8.0 - implemented in C
 CREATE OR REPLACE FUNCTION st_distinct4ma(value double precision[][][], pos integer[][], VARIADIC userargs text[] DEFAULT NULL)
 	RETURNS double precision
-	AS $$ SELECT COUNT(DISTINCT unnest)::double precision FROM unnest($1) $$
-	LANGUAGE 'sql' IMMUTABLE PARALLEL SAFE;
+	AS 'MODULE_PATHNAME', 'RASTER_distinct4ma'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
 
+-- Changed: 3.8.0 - implemented in C
 CREATE OR REPLACE FUNCTION st_stddev4ma(value double precision[][][], pos integer[][], VARIADIC userargs text[] DEFAULT NULL)
 	RETURNS double precision
-	AS $$ SELECT stddev(unnest) FROM unnest($1) $$
-	LANGUAGE 'sql' IMMUTABLE PARALLEL SAFE;
+	AS 'MODULE_PATHNAME', 'RASTER_stddev4ma'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
 
 -----------------------------------------------------------------------
 -- Focal-statistics mask helpers
@@ -6324,17 +6175,9 @@ CREATE OR REPLACE FUNCTION ST_SetValues(
 	newvalue double precision,
 	keepnodata boolean DEFAULT FALSE
 )
-	RETURNS raster AS
-	$$
-	BEGIN
-		IF width <= 0 OR height <= 0 THEN
-			RAISE EXCEPTION 'Values for width and height must be greater than zero';
-			RETURN NULL;
-		END IF;
-		RETURN @extschema@._ST_setvalues($1, 1, $2, $3, array_fill($6, ARRAY[$5, $4]::int[]), NULL, FALSE, NULL, $7);
-	END;
-	$$
-	LANGUAGE 'plpgsql' IMMUTABLE PARALLEL SAFE;
+	RETURNS raster
+	AS $$ SELECT @extschema@.ST_SetValues($1, 1, $2, $3, $4, $5, $6, $7) $$
+	LANGUAGE 'sql' IMMUTABLE PARALLEL SAFE;
 
 -- cannot be STRICT as newvalue can be NULL
 CREATE OR REPLACE FUNCTION ST_SetValues(
@@ -7581,9 +7424,8 @@ CREATE OR REPLACE FUNCTION st_iscoveragetile(rast raster, coverage raster, tilew
 		_rastmeta record;
 		_covmeta record;
 		cr record;
-		max integer[];
-		tile integer[];
-		edge integer[];
+		is_right boolean;
+		is_bottom boolean;
 	BEGIN
 		IF NOT @extschema@.ST_SameAlignment(rast, coverage) THEN
 			RAISE NOTICE 'Raster and coverage are not aligned';
@@ -7614,70 +7456,30 @@ CREATE OR REPLACE FUNCTION st_iscoveragetile(rast raster, coverage raster, tilew
 			RETURN FALSE;
 		END IF;
 
-		-- max # of tiles on X and Y for coverage
-		max[0] := ceil(_covmeta.width::double precision / tilewidth::double precision)::integer;
-		max[1] := ceil(_covmeta.height::double precision / tileheight::double precision)::integer;
-
-		-- tile # of rast in coverage
-		tile[0] := (cr.columnx / tilewidth) + 1;
-		tile[1] := (cr.rowy / tileheight) + 1;
-
-		-- inner tile
-		IF tile[0] < max[0] AND tile[1] < max[1] THEN
-			IF
-				(_rastmeta.width != tilewidth) OR
-				(_rastmeta.height != tileheight)
-			THEN
-				RAISE NOTICE 'Raster width/height is invalid for interior tile of coverage';
-				RETURN FALSE;
-			ELSE
-				RETURN TRUE;
-			END IF;
+		-- Full tiles, including padded tiles on the boundary, are valid.
+		IF _rastmeta.width = tilewidth AND _rastmeta.height = tileheight THEN
+			RETURN TRUE;
 		END IF;
 
-		-- edge tile
-
-		-- edge tile may have same size as inner tile
-		IF
-			(_rastmeta.width = tilewidth) AND
-			(_rastmeta.height = tileheight)
+		-- The grid origin is one-based. Only the last column or row may be clipped.
+		IF _rastmeta.width = least(tilewidth, _covmeta.width - cr.columnx + 1)
+			AND _rastmeta.height = least(tileheight, _covmeta.height - cr.rowy + 1)
 		THEN
 			RETURN TRUE;
 		END IF;
 
-		-- get edge tile width and height
-		edge[0] := _covmeta.width - ((max[0] - 1) * tilewidth);
-		edge[1] := _covmeta.height - ((max[1] - 1) * tileheight);
-
-		-- edge tile not of expected tile size
-		-- right and bottom
-		IF tile[0] = max[0] AND tile[1] = max[1] THEN
-			IF
-				_rastmeta.width != edge[0] OR
-				_rastmeta.height != edge[1]
-			THEN
-				RAISE NOTICE 'Raster width/height is invalid for right-most AND bottom-most tile of coverage';
-				RETURN FALSE;
-			END IF;
-		ELSEIF tile[0] = max[0] THEN
-			IF
-				_rastmeta.width != edge[0] OR
-				_rastmeta.height != tileheight
-			THEN
-				RAISE NOTICE 'Raster width/height is invalid for right-most tile of coverage';
-				RETURN FALSE;
-			END IF;
+		is_right := _covmeta.width - cr.columnx + 1 <= tilewidth;
+		is_bottom := _covmeta.height - cr.rowy + 1 <= tileheight;
+		IF is_right AND is_bottom THEN
+			RAISE NOTICE 'Raster width/height is invalid for right-most AND bottom-most tile of coverage';
+		ELSIF is_right THEN
+			RAISE NOTICE 'Raster width/height is invalid for right-most tile of coverage';
+		ELSIF is_bottom THEN
+			RAISE NOTICE 'Raster width/height is invalid for bottom-most tile of coverage';
 		ELSE
-			IF
-				_rastmeta.width != tilewidth OR
-				_rastmeta.height != edge[1]
-			THEN
-				RAISE NOTICE 'Raster width/height is invalid for bottom-most tile of coverage';
-				RETURN FALSE;
-			END IF;
+			RAISE NOTICE 'Raster width/height is invalid for interior tile of coverage';
 		END IF;
-
-		RETURN TRUE;
+		RETURN FALSE;
 	END;
 	$$ LANGUAGE 'plpgsql' IMMUTABLE STRICT PARALLEL SAFE;
 
@@ -8329,47 +8131,21 @@ CREATE OR REPLACE FUNCTION st_union(rast1 raster, rast2 raster)
 
 -----------------------------------------------------------------------
 -- ST_AsRasterAgg aggregate
-----------------------------------------------------------------------{
+-----------------------------------------------------------------------
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION _st_asrasteragg_transfn(internal, geometry, double precision, raster, text, double precision, text, boolean)
+	RETURNS internal
+	AS 'MODULE_PATHNAME', 'RASTER_asRasterAgg_transfn'
+	LANGUAGE 'c' IMMUTABLE PARALLEL SAFE;
 
 -- Availability: 3.6.0
-CREATE OR REPLACE FUNCTION _ST_AsRasterAgg_transfn(staterast raster, geom geometry, val float8, rast raster, pixeltype text, nodataval float8, uniontype text, touched boolean)
-RETURNS raster AS $BODY$
-DECLARE
-  tmprast RASTER;
-BEGIN
-  tmprast := @extschema@.ST_AsRaster(geom, rast,
-    pixeltype => pixeltype,
-    value => val,
-    nodataval => nodataval,
-    touched => touched
-  );
-
-  IF staterast IS NULL THEN
-    staterast = tmprast;
-  ELSE
-    SELECT @extschema@.ST_Union(r, uniontype)
-    FROM ( VALUES (staterast), (tmprast) ) AS foo(r)
-    INTO staterast;
-  END IF;
-
-  RETURN staterast;
-END;
-$BODY$ LANGUAGE 'plpgsql';
-
--- Availability: 3.6.0
-CREATE OR REPLACE FUNCTION _ST_AsRasterAgg_finalfn(rast raster)
-RETURNS raster AS $BODY$
-BEGIN
-	RETURN rast;
-END;
-$BODY$ LANGUAGE 'plpgsql';
-
--- Availability: 3.6.0
-CREATE AGGREGATE ST_AsRasterAgg(geom geometry, val float8, ref raster, pixeltype text, nodataval float8, uniontype text, touched boolean) (
-	SFUNC = _ST_AsRasterAgg_transfn,
-	STYPE = raster,
+-- Changed: 3.8.0 reuse ST_Union accumulator state
+CREATE AGGREGATE st_asrasteragg(geom geometry, val float8, ref raster, pixeltype text, nodataval float8, uniontype text, touched boolean) (
+	SFUNC = _st_asrasteragg_transfn,
+	STYPE = internal,
 	parallel = safe,
-	FINALFUNC = _ST_AsRasterAgg_finalfn
+	FINALFUNC = _st_union_finalfn
 );
 
 -----------------------------------------------------------------------
@@ -8401,10 +8177,45 @@ CREATE OR REPLACE FUNCTION st_clip(
 )
 	RETURNS raster
  	AS $$
+	DECLARE
+		numbands integer;
+		selected integer[];
+		selected_count integer := 0;
+		idx integer;
 	BEGIN
 		-- short-cut if geometry's extent fully contains raster's extent
-		IF (nodataval IS NULL OR array_length(nodataval, 1) < 1) AND @extschema@.ST_Contains(geom, @extschema@.ST_Envelope(rast)) THEN
-			RETURN rast;
+		IF nodataval IS NULL AND @extschema@.ST_Contains(geom, @extschema@.ST_Envelope(rast)) THEN
+			IF nband IS NULL THEN
+				RETURN rast;
+			END IF;
+
+			numbands := @extschema@.ST_NumBands(rast);
+			IF numbands = 0 OR @extschema@.ST_IsEmpty(rast) THEN
+				RETURN @extschema@._ST_Clip(rast, nband, geom, nodataval, crop, touched);
+			END IF;
+
+			-- Validate and collect explicit bands without rasterizing.
+			selected := ARRAY[]::integer[];
+			FOREACH idx IN ARRAY nband LOOP
+				IF idx IS NULL THEN
+					CONTINUE;
+				END IF;
+				IF idx < 1 OR idx > numbands THEN
+					RAISE NOTICE 'Band at index % not found in raster', idx;
+					RETURN NULL;
+				END IF;
+				IF selected_count >= 65535 THEN
+					RAISE EXCEPTION 'ST_Clip: Cannot select more than 65535 bands';
+				END IF;
+				selected := array_append(selected, idx);
+				selected_count := selected_count + 1;
+			END LOOP;
+
+			IF selected_count = 0 THEN
+				RETURN @extschema@.ST_MakeEmptyRaster(rast);
+			END IF;
+
+			RETURN @extschema@.ST_Band(rast, selected);
 		END IF;
 
 		RETURN @extschema@._ST_Clip(rast, nband, geom, nodataval, crop, touched);
@@ -10757,6 +10568,11 @@ BEGIN
   RAISE DEBUG 'Target coverage will have % x % tiles, each of approx size % x %', ncols, nlins, tw, th;
   RAISE DEBUG 'Target coverage will cover extent %', ext::box2d;
 
+  sql := 'SELECT count(*),  @extschema@.ST_Clip(  @extschema@.ST_Union(  @extschema@.ST_SnapToGrid(  @extschema@.ST_Rescale(  @extschema@.ST_Clip(' || quote_ident(col)
+      || ',  @extschema@.ST_Expand($3, greatest($1,$2))),$1, $2, $6), $4, $5, $1, $2)), COALESCE(@extschema@.ST_Intersection($3, @extschema@.ST_Expand($7, abs($1) / 2.0, abs($2) / 2.0)), $3)) g FROM ' || tab::text
+      || ' WHERE  @extschema@.ST_Intersects(' || quote_ident(col) || ', $3)';
+  --RAISE DEBUG 'SQL: %', sql;
+
   FOR tx IN 0..ncols-1 LOOP
     FOR ty IN 0..nlins-1 LOOP
       te := @extschema@.ST_MakeEnvelope(ipx + tx     *  tw  * sfx,
@@ -10766,10 +10582,6 @@ BEGIN
                              srid);
       --RAISE DEBUG 'sfx/sfy: %, %', sfx, sfy;
       --RAISE DEBUG 'tile extent %', te;
-      sql := 'SELECT count(*),  @extschema@.ST_Clip(  @extschema@.ST_Union(  @extschema@.ST_SnapToGrid(  @extschema@.ST_Rescale(  @extschema@.ST_Clip(' || quote_ident(col)
-          || ',  @extschema@.ST_Expand($3, greatest($1,$2))),$1, $2, $6), $4, $5, $1, $2)), COALESCE(@extschema@.ST_Intersection($3, @extschema@.ST_Expand($7, abs($1) / 2.0, abs($2) / 2.0)), $3)) g FROM ' || tab::text
-          || ' WHERE  @extschema@.ST_Intersects(' || quote_ident(col) || ', $3)';
-      --RAISE DEBUG 'SQL: %', sql;
       FOR rec IN EXECUTE sql USING sfx, sfy, te, ipx, ipy, algo, ext LOOP
         --RAISE DEBUG '% source tiles intersect target tile %,% with extent %', rec.count, tx, ty, te::@extschema@.box2d;
         IF rec.g IS NULL THEN
@@ -10798,6 +10610,7 @@ DECLARE
   sinfo RECORD; -- source info
   sql TEXT;
   ttab TEXT;
+  overview text;
 BEGIN
 
   -- 0. Check arguments, we need to ensure:
@@ -10831,8 +10644,8 @@ BEGIN
   --       lower-resolution table to start from
 
   ttab := 'o_' || factor || '_' || sinfo.tab;
-  sql := 'CREATE TABLE ' || quote_ident(sinfo.sch)
-      || '.' || quote_ident(ttab)
+  overview := format('%I.%I', sinfo.sch, ttab);
+  sql := 'CREATE TABLE ' || overview
       || ' AS SELECT @extschema@.ST_Retile($1, $2, $3, $4, $5, $6, $7, $8) '
       || quote_ident(col);
   EXECUTE sql USING tab, col, sinfo.ext,
@@ -10847,7 +10660,7 @@ BEGIN
                                  sinfo.sch, sinfo.tab, col, factor);
 
     -- return the schema as well as the table
-  RETURN sinfo.sch||'.'||ttab;
+  RETURN overview::regclass;
 END;
 $$ LANGUAGE 'plpgsql' VOLATILE STRICT;
 

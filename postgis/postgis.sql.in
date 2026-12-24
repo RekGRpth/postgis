@@ -5550,10 +5550,13 @@ CREATE OR REPLACE FUNCTION ST_CoverageEdges (geom geometry, edgetype integer def
 -- Availability: 2.3.0
 -- Changed: 3.2.0 added max_radius parameter
 -- Replaces ST_ClusterKMeans(geometry, integer) deprecated in 3.2.0
-CREATE OR REPLACE FUNCTION ST_ClusterKMeans(geom geometry, k integer, max_radius float8 default null)
+-- Changed: 3.8.0 to add optional weight argument
+-- Replaces ST_ClusterKMeans(geometry, integer, float8) deprecated in 3.8.0
+CREATE OR REPLACE FUNCTION ST_ClusterKMeans(
+	geom geometry, k integer, max_radius float8 DEFAULT NULL, weight float8 DEFAULT NULL)
 	RETURNS integer
 	AS 'MODULE_PATHNAME', 'ST_ClusterKMeans'
-	LANGUAGE 'c' VOLATILE STRICT WINDOW
+	LANGUAGE 'c' VOLATILE WINDOW
 	_COST_HIGH;
 
 -- Availability: 1.2.2
@@ -7984,6 +7987,22 @@ CREATE OR REPLACE FUNCTION ST_SquareGrid(size float8, bounds geometry, OUT geom 
 	LANGUAGE 'c' IMMUTABLE STRICT
 	PARALLEL SAFE
 	_COST_MEDIUM;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_HexagonCell(size float8, geom geometry)
+	RETURNS TABLE(i integer, j integer)
+	AS 'MODULE_PATHNAME', 'ST_HexagonCell'
+	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
+	ROWS 1
+	_COST_LOW;
+
+-- Availability: 3.8.0
+CREATE OR REPLACE FUNCTION ST_SquareCell(size float8, geom geometry)
+	RETURNS TABLE(i integer, j integer)
+	AS 'MODULE_PATHNAME', 'ST_SquareCell'
+	LANGUAGE 'c' IMMUTABLE STRICT PARALLEL SAFE
+	ROWS 1
+	_COST_LOW;
 
 
 -- moved to separate file cause its involved

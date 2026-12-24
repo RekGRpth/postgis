@@ -45,6 +45,7 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/addface.sql \
 	$(top_srcdir)/topology/test/regress/addnode.sql \
 	$(top_srcdir)/topology/test/regress/addtopogeometrycolumn.sql \
+	$(top_srcdir)/topology/test/regress/astopojsonagg.sql \
 	$(top_srcdir)/topology/test/regress/cleartopogeom.sql \
 	$(top_srcdir)/topology/test/regress/copytopology.sql \
 	$(top_srcdir)/topology/test/regress/createtopogeom.sql \
@@ -117,6 +118,7 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/topogeo_addlinestring_noding_failures.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addlinestring_face_sliver.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addlinestring_close_crossings.sql \
+	$(top_srcdir)/topology/test/regress/topogeo_addlinestring_crossing_plan.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_tiny_offsets.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addlinestring_projection.sql \
 	$(top_srcdir)/topology/test/regress/topogeo_addlinestring_robust.sql \
@@ -161,12 +163,14 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/topogeometry_envelope.sql \
 	$(top_srcdir)/topology/test/regress/topogeometry_extent.sql \
 	$(top_srcdir)/topology/test/regress/topogeometry_overlap.sql \
+	$(top_srcdir)/topology/test/regress/topogeometry_intersects.sql \
 	$(top_srcdir)/topology/test/regress/topogeometry_srid.sql \
 	$(top_srcdir)/topology/test/regress/topogeometry_type.sql \
 	$(top_srcdir)/topology/test/regress/topojson.sql \
 	$(top_srcdir)/topology/test/regress/topology_shadow.sql \
 	$(top_srcdir)/topology/test/regress/topology_error_location.sql \
 	$(top_srcdir)/topology/test/regress/topologysummary.sql \
+	$(top_srcdir)/topology/test/regress/toposnap.sql \
 	$(top_srcdir)/topology/test/regress/totaltopologysize.sql \
 	$(top_srcdir)/topology/test/regress/totopogeom.sql \
 	$(top_srcdir)/topology/test/regress/totopogeom_existing.sql \
@@ -181,6 +185,8 @@ TESTS += \
 	$(top_srcdir)/topology/test/regress/fix_topogeometry_columns.sql \
 	$(top_srcdir)/topology/test/regress/findvertexsegmentpairsbelowdistance.sql \
 	$(top_srcdir)/topology/test/regress/repairtopology_close_pairs.sql \
+	$(top_srcdir)/topology/test/regress/partitioned_topologies.sql \
+	$(top_srcdir)/topology/test/regress/topology_acl_profiles.sql \
 	$(top_srcdir)/topology/test/regress/shp2pgsql_topology \
 	$(top_srcdir)/topology/test/regress/shp2pgsql_topology_prepare \
 	$(top_srcdir)/topology/test/regress/shp2pgsql_topology_append \
