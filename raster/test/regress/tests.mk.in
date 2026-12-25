@@ -14,6 +14,8 @@ POSTGIS_GEOS_VERSION=@POSTGIS_GEOS_VERSION@
 POSTGIS_GDAL_VERSION=@POSTGIS_GDAL_VERSION@
 POSTGIS_PROJ_VERSION=@POSTGIS_PROJ_VERSION@
 INTERRUPTTESTS=@INTERRUPTTESTS@
+HAVE_FFMPEG=@HAVE_FFMPEG@
+HAVE_LIBJPEG=@HAVE_LIBJPEG@
 
 override RUNTESTFLAGS := $(RUNTESTFLAGS) --raster
 
@@ -82,6 +84,8 @@ RASTER_TEST_BANDPROPS = \
 	$(top_srcdir)/raster/test/regress/rt_setvalues_raster \
 	$(top_srcdir)/raster/test/regress/rt_draw \
 	$(top_srcdir)/raster/test/regress/rt_composite \
+	$(top_srcdir)/raster/test/regress/rt_dehaze \
+	$(top_srcdir)/raster/test/regress/rt_radnorm \
 	$(top_srcdir)/raster/test/regress/rt_summarystats \
 	$(top_srcdir)/raster/test/regress/rt_count \
 	$(top_srcdir)/raster/test/regress/rt_parallel_agg \
@@ -147,6 +151,10 @@ RASTER_TEST_MAPALGEBRA = \
 	$(top_srcdir)/raster/test/regress/rt_elevation_functions \
 	$(top_srcdir)/raster/test/regress/rt_castshadow \
 	$(top_srcdir)/raster/test/regress/rt_skyviewfactor \
+	$(top_srcdir)/raster/test/regress/rt_dequantize \
+	$(top_srcdir)/raster/test/regress/rt_orthorectify \
+	$(top_srcdir)/raster/test/regress/rt_correlate \
+	$(top_srcdir)/raster/test/regress/rt_camera \
 	$(top_srcdir)/raster/test/regress/rt_sharpen \
 	$(top_srcdir)/raster/test/regress/rt_colormap \
 	$(top_srcdir)/raster/test/regress/rt_grayscale
@@ -179,6 +187,7 @@ RASTER_TEST_LOADER = \
 	$(top_srcdir)/raster/test/regress/loader/OverviewNoPadding \
 	$(top_srcdir)/raster/test/regress/loader/SourceOverview \
 	$(top_srcdir)/raster/test/regress/loader/IfNotExists \
+	$(top_srcdir)/raster/test/regress/loader/IfNotExistsNoMetadata \
 	$(top_srcdir)/raster/test/regress/loader/LongOptions \
 	$(top_srcdir)/raster/test/regress/loader/LongMaintenance \
 	$(top_srcdir)/raster/test/regress/loader/OverviewAligned \
@@ -208,7 +217,15 @@ RASTER_TEST_LOADER = \
 	$(top_srcdir)/raster/test/regress/loader/Tiled8x8 \
 	$(top_srcdir)/raster/test/regress/loader/TiledAuto \
 	$(top_srcdir)/raster/test/regress/loader/TiledAutoSkipNoData \
-	$(top_srcdir)/raster/test/regress/loader/TiledAutoCopyn
+	$(top_srcdir)/raster/test/regress/loader/TiledAutoCopyn \
+	$(top_srcdir)/raster/test/regress/loader/BasicMetadata \
+	$(top_srcdir)/raster/test/regress/loader/BasicMetadataCopy \
+	$(top_srcdir)/raster/test/regress/loader/BasicMetadataQuoted \
+	$(top_srcdir)/raster/test/regress/loader/MetadataEscapes \
+	$(top_srcdir)/raster/test/regress/loader/MetadataMultiSource \
+	$(top_srcdir)/raster/test/regress/loader/MetadataSubdatasets \
+	$(top_srcdir)/raster/test/regress/loader/HdrGainMap32BF \
+	$(top_srcdir)/raster/test/regress/loader/HdrGainMap16BUI
 
 RASTER_TESTS := $(RASTER_TEST_FIRST) \
 	$(RASTER_TEST_METADATA) $(RASTER_TEST_IO) $(RASTER_TEST_BASIC_FUNC) \
@@ -258,6 +275,20 @@ endif
 ifeq ($(shell expr "$(POSTGIS_GDAL_VERSION)" ">=" 31100),1)
     TESTS += \
         $(top_srcdir)/raster/test/regress/loader/OverviewNoDataFloat16
+endif
+
+ifeq ($(HAVE_FFMPEG),yes)
+    TESTS += \
+        $(top_srcdir)/raster/test/regress/loader/MotionFrames
+endif
+
+ifeq ($(HAVE_LIBJPEG),yes)
+    TESTS += \
+        $(top_srcdir)/raster/test/regress/loader/JpegPocsDefault \
+        $(top_srcdir)/raster/test/regress/loader/JpegPocsFast \
+        $(top_srcdir)/raster/test/regress/loader/JpegPocsNoPocs \
+        $(top_srcdir)/raster/test/regress/loader/JpegPocs16BUI \
+        $(top_srcdir)/raster/test/regress/loader/JpegPocs32BF
 endif
 
 ifeq ($(shell expr "$(POSTGIS_GDAL_VERSION)" ">=" 31200),1)

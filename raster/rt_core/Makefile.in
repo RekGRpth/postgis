@@ -43,11 +43,17 @@ RT_OBJS = \
 	rt_mapalgebra.o \
 	rt_elevation.o \
 	rt_horizon.o \
+	rt_dequantize.o \
+	rt_ortho.o \
+	rt_correlate.o \
+	rt_camera.o \
 	rt_geometry.o \
 	rt_statistics.o \
 	rt_pixel.o \
 	rt_warp.o \
 	rt_composite.o \
+	rt_dehaze.o \
+	rt_radnorm.o \
 	rt_gdal.o \
 	rt_band.o \
 	rt_raster.o \

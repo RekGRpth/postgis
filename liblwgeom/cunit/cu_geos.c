@@ -814,19 +814,49 @@ mp_cancel_free_tracked(void)
 	mp_cancel_nallocs = 0;
 }
 
+static bool mp_cancel_aborted = false;
+
+/* Keep the loop counter and results in the caller, outside the frame
+ * restored by longjmp when the allocator aborts the conversion.
+ * Prevent inlining and tail-call elimination so Windows exception unwinding
+ * returns to an intact establisher frame. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static GEOSGeometry *
+mp_cancel_convert(const LWCOLLECTION *collection, int fail_at_alloc)
+{
+	GEOSGeometry *geos_g = NULL;
+
+	mp_cancel_alloc_calls = 0;
+	mp_cancel_nallocs = 0;
+	mp_cancel_unexpected_frees = 0;
+	mp_cancel_fail_at_alloc = fail_at_alloc;
+	mp_cancel_fail_with_null = 0;
+	mp_cancel_aborted = false;
+	if (setjmp(mp_cancel_jmp) == 0)
+	{
+		geos_g = lwmpoly_to_geos_checked(collection);
+		mp_cancel_fail_at_alloc = 0;
+		return geos_g;
+	}
+	mp_cancel_fail_at_alloc = 0;
+	mp_cancel_aborted = true;
+	return NULL;
+}
+
 static void
 test_lwmpoly_to_geos_checked_cancel(void)
 {
 	LWGEOM *g;
 	LWGEOM *g_empty;
 	LWGEOM *g_mixed_empty;
-	GEOSGeometry *volatile geos_g;
+	GEOSGeometry *geos_g;
 	lwallocator saved_alloc = lwalloc_var;
 	lwreallocator saved_realloc = lwrealloc_var;
 	lwfreeor saved_free = lwfree_var;
 	lwinterrupt_callback *saved_cb;
-	volatile int delay;
-	volatile int aborted;
+	int delay;
 
 	g = lwgeom_from_wkt(
 	    "MULTIPOLYGON("
@@ -855,23 +885,11 @@ test_lwmpoly_to_geos_checked_cancel(void)
 	CU_ASSERT_EQUAL(GEOSGetNumGeometries_r(lwgeom_geos_context(), geos_g), 2);
 	GEOSGeom_destroy_r(lwgeom_geos_context(), geos_g);
 
-	/* Exactly two up-front lwalloc() calls happen before GEOS creation.
-	 * Establish setjmp before arming longjmp so an unexpected third alloc
-	 * fails cleanly instead of jumping into an uninitialized jmp_buf. */
-	mp_cancel_alloc_calls = 0;
-	mp_cancel_nallocs = 0;
-	mp_cancel_unexpected_frees = 0;
-	mp_cancel_fail_at_alloc = 3;
-	mp_cancel_fail_with_null = 0;
-	aborted = 0;
-	geos_g = NULL;
+	/* Exactly two up-front lwalloc() calls happen before GEOS creation. */
 	lwgeom_set_handlers(mp_cancel_track_alloc, saved_realloc, mp_cancel_track_free, NULL, NULL);
-	if (setjmp(mp_cancel_jmp) == 0)
-		geos_g = lwmpoly_to_geos_checked(lwgeom_as_lwcollection(g));
-	else
-		aborted = 1;
+	geos_g = mp_cancel_convert(lwgeom_as_lwcollection(g), 3);
 	lwgeom_set_handlers(saved_alloc, saved_realloc, saved_free, NULL, NULL);
-	CU_ASSERT_EQUAL(aborted, 0);
+	CU_ASSERT_EQUAL(mp_cancel_aborted, false);
 	CU_ASSERT_EQUAL(mp_cancel_alloc_calls, 2);
 	CU_ASSERT_EQUAL(mp_cancel_nallocs, 0);
 	CU_ASSERT_EQUAL(mp_cancel_unexpected_frees, 0);
@@ -884,21 +902,11 @@ test_lwmpoly_to_geos_checked_cancel(void)
 	/* Longjmp on either up-front lwalloc() leaves zero native GEOS objects. */
 	for (delay = 1; delay <= 2; delay++)
 	{
-		mp_cancel_alloc_calls = 0;
-		mp_cancel_nallocs = 0;
-		mp_cancel_unexpected_frees = 0;
-		mp_cancel_fail_at_alloc = delay;
-		mp_cancel_fail_with_null = 0;
-		aborted = 0;
-		geos_g = NULL;
 		lwgeom_set_handlers(mp_cancel_track_alloc, saved_realloc, mp_cancel_track_free, NULL, NULL);
-		if (setjmp(mp_cancel_jmp) == 0)
-			geos_g = lwmpoly_to_geos_checked(lwgeom_as_lwcollection(g));
-		else
-			aborted = 1;
+		geos_g = mp_cancel_convert(lwgeom_as_lwcollection(g), delay);
 		lwgeom_set_handlers(saved_alloc, saved_realloc, saved_free, NULL, NULL);
 		/* Simulate PostgreSQL memory-context cleanup only when longjmp bypassed lwfree(). */
-		if (aborted)
+		if (mp_cancel_aborted)
 			mp_cancel_free_tracked();
 		else
 		{
@@ -909,7 +917,7 @@ test_lwmpoly_to_geos_checked_cancel(void)
 				GEOSGeom_destroy_r(lwgeom_geos_context(), geos_g);
 		}
 		CU_ASSERT_EQUAL(mp_cancel_unexpected_frees, 0);
-		CU_ASSERT_EQUAL(aborted, 1);
+		CU_ASSERT_EQUAL(mp_cancel_aborted, true);
 	}
 
 	/* Standalone NULL-returning allocator failure on either scratch array

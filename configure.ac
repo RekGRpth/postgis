@@ -181,6 +181,24 @@ AC_CHECK_FUNC(vasprintf, AC_DEFINE([HAVE_VASPRINTF]))
 AC_CHECK_FUNC(asprintf, AC_DEFINE([HAVE_ASPRINTF]))
 AC_FUNC_FSEEKO()
 
+dnl pgsql2shp needs a declared, linkable erase function. Some systems
+dnl declare explicit_bzero in strings.h, and macOS gates memset_s on Annex K.
+AC_CHECK_HEADERS([strings.h])
+m4_foreach_w([wipe_func], [explicit_bzero memset_explicit memset_s], [
+  AC_CHECK_DECL(wipe_func, [AC_CHECK_FUNCS(wipe_func)], [], [[
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+#ifndef __STDC_WANT_LIB_EXT1__
+#define __STDC_WANT_LIB_EXT1__ 1
+#endif
+#include <string.h>
+#ifdef HAVE_STRINGS_H
+#include <strings.h>
+#endif
+  ]])
+])
+
 dnl
 dnl MingW requires use of pwd -W to give proper Windows (not MingW) paths
 dnl for in-place regression tests
@@ -1781,6 +1799,147 @@ AC_SUBST([SHP2PGSQL_ZIP_CFLAGS])
 AC_SUBST([SHP2PGSQL_ZIP_LIBS])
 
 dnl ===========================================================================
+dnl Optional FFmpeg support for raster2pgsql video and --motion-frames import
+dnl ===========================================================================
+FFMPEG_CFLAGS=""
+FFMPEG_LIBS=""
+HAVE_FFMPEG=no
+AC_ARG_WITH([ffmpeg],
+	AS_HELP_STRING([--with-ffmpeg@<:@=yes|no|auto@:>@],
+		[Enable optional FFmpeg video and Motion Photo decoding in raster2pgsql (default: auto)]),
+	[], [with_ffmpeg=auto])
+if test "x$RASTER" = "xraster" && test "x$with_ffmpeg" != "xno"; then
+	PKG_CHECK_MODULES([FFMPEG], [libavformat >= 60.0.0 libavcodec >= 60.30.100 libavutil >= 59.5.100],
+		[HAVE_FFMPEG=yes],
+		[
+			if test "x$with_ffmpeg" = "xyes"; then
+				AC_MSG_ERROR([FFmpeg libraries (libavformat >= 60.0, libavcodec >= 60.30.100, libavutil >= 59.5.100) not found. Use --without-ffmpeg to build without video and --motion-frames support.])
+			fi
+			HAVE_FFMPEG=no
+			FFMPEG_CFLAGS=""
+			FFMPEG_LIBS=""
+		])
+elif test "x$with_ffmpeg" = "xyes" && test "x$RASTER" != "xraster"; then
+	AC_MSG_ERROR([--with-ffmpeg requires raster support])
+fi
+if test "x$HAVE_FFMPEG" = "xyes"; then
+	AC_DEFINE([HAVE_FFMPEG], [1], [Define to 1 if FFmpeg (libavformat, libavcodec, libavutil) is available for raster2pgsql])
+fi
+AC_SUBST([HAVE_FFMPEG])
+AC_SUBST([FFMPEG_CFLAGS])
+AC_SUBST([FFMPEG_LIBS])
+
+dnl ===========================================================================
+dnl Optional libjpeg support for raster2pgsql --jpeg-pocs
+dnl ===========================================================================
+LIBJPEG_CFLAGS=""
+LIBJPEG_LIBS=""
+HAVE_LIBJPEG=no
+AC_ARG_WITH([libjpeg],
+	AS_HELP_STRING([--with-libjpeg@<:@=yes|no|auto@:>@],
+		[Enable optional libjpeg DCT-POCS decoding in raster2pgsql (default: auto)]),
+	[], [with_libjpeg=auto])
+if test "x$RASTER" = "xraster" && test "x$with_libjpeg" != "xno"; then
+	PKG_CHECK_MODULES([LIBJPEG], [libjpeg],
+		[HAVE_LIBJPEG=yes],
+		[
+			HAVE_LIBJPEG=no
+			LIBJPEG_CFLAGS=""
+			LIBJPEG_LIBS=""
+			AC_CHECK_HEADER([jpeglib.h],
+				[
+					save_LIBS="$LIBS"
+					AC_CHECK_LIB([jpeg], [jpeg_read_coefficients],
+						[
+							HAVE_LIBJPEG=yes
+							LIBJPEG_LIBS="-ljpeg"
+						],
+						[HAVE_LIBJPEG=no])
+					LIBS="$save_LIBS"
+				],
+				[HAVE_LIBJPEG=no])
+		])
+	if test "x$with_libjpeg" = "xyes" && test "x$HAVE_LIBJPEG" != "xyes"; then
+		AC_MSG_ERROR([libjpeg (jpeglib.h / jpeg_read_coefficients) not found. Use --without-libjpeg to build without --jpeg-pocs support.])
+	fi
+elif test "x$with_libjpeg" = "xyes" && test "x$RASTER" != "xraster"; then
+	AC_MSG_ERROR([--with-libjpeg requires raster support])
+fi
+if test "x$HAVE_LIBJPEG" = "xyes"; then
+	AC_DEFINE([HAVE_LIBJPEG], [1], [Define to 1 if libjpeg is available for raster2pgsql --jpeg-pocs])
+fi
+AC_SUBST([HAVE_LIBJPEG])
+AC_SUBST([LIBJPEG_CFLAGS])
+AC_SUBST([LIBJPEG_LIBS])
+
+dnl ===========================================================================
+dnl Optional libheif support for raster2pgsql --hdr Apple HEIC gain-map decoding
+dnl ===========================================================================
+LIBHEIF_CFLAGS=""
+LIBHEIF_LIBS=""
+HAVE_LIBHEIF=no
+AC_ARG_WITH([libheif],
+	AS_HELP_STRING([--with-libheif@<:@=yes|no|auto@:>@],
+		[Enable optional libheif Apple HEIC HDR gain-map decoding in raster2pgsql (default: auto)]),
+	[], [with_libheif=auto])
+if test "x$RASTER" = "xraster" && test "x$with_libheif" != "xno"; then
+	PKG_CHECK_MODULES([LIBHEIF], [libheif >= 1.12.0],
+		[HAVE_LIBHEIF=yes],
+		[
+			if test "x$with_libheif" = "xyes"; then
+				AC_MSG_ERROR([libheif (>= 1.12.0) not found. Use --without-libheif to build without HEIC HDR gain-map support.])
+			fi
+			HAVE_LIBHEIF=no
+			LIBHEIF_CFLAGS=""
+			LIBHEIF_LIBS=""
+		])
+elif test "x$with_libheif" = "xyes" && test "x$RASTER" != "xraster"; then
+	AC_MSG_ERROR([--with-libheif requires raster support])
+fi
+if test "x$HAVE_LIBHEIF" = "xyes"; then
+	AC_DEFINE([HAVE_LIBHEIF], [1], [Define to 1 if libheif is available for raster2pgsql HEIC HDR decoding])
+fi
+AC_SUBST([HAVE_LIBHEIF])
+AC_SUBST([LIBHEIF_CFLAGS])
+AC_SUBST([LIBHEIF_LIBS])
+
+dnl ===========================================================================
+dnl Optional OpenMP support for raster2pgsql JPEG DCT-POCS solver
+dnl ===========================================================================
+OPENMP_CFLAGS=""
+HAVE_OPENMP=no
+AC_ARG_WITH([openmp],
+	AS_HELP_STRING([--with-openmp@<:@=yes|no|auto@:>@],
+		[Enable optional OpenMP parallelism in raster2pgsql JPEG DCT-POCS (default: auto)]),
+	[], [with_openmp=auto])
+if test "x$RASTER" = "xraster" && test "x$with_openmp" != "xno"; then
+	AC_OPENMP
+	if test "x$OPENMP_CFLAGS" != "x"; then
+		save_CFLAGS="$CFLAGS"
+		CFLAGS="$CFLAGS $OPENMP_CFLAGS"
+		AC_MSG_CHECKING([whether OpenMP links cleanly for raster2pgsql])
+		AC_LINK_IFELSE([
+			AC_LANG_PROGRAM([[#include <omp.h>]], [[return omp_get_max_threads() < 1;]])
+		], [
+			HAVE_OPENMP=yes
+			AC_MSG_RESULT([yes])
+		], [
+			HAVE_OPENMP=no
+			OPENMP_CFLAGS=""
+			AC_MSG_RESULT([no])
+		])
+		CFLAGS="$save_CFLAGS"
+	fi
+	if test "x$with_openmp" = "xyes" && test "x$HAVE_OPENMP" != "xyes"; then
+		AC_MSG_ERROR([OpenMP compiler/runtime support not found. Use --without-openmp to build without it.])
+	fi
+elif test "x$with_openmp" = "xyes" && test "x$RASTER" != "xraster"; then
+	AC_MSG_ERROR([--with-openmp requires raster support])
+fi
+AC_SUBST([HAVE_OPENMP])
+AC_SUBST([OPENMP_CFLAGS])
+
+dnl ===========================================================================
 dnl Deps folder
 dnl ===========================================================================
 
@@ -2085,6 +2244,7 @@ else
 fi
 if test "x$RASTER" = "xraster"; then
     AC_MSG_RESULT([  PostGIS Raster:                     enabled])
+    AC_MSG_RESULT([  OpenMP (raster2pgsql):              ${HAVE_OPENMP}])
 else
     AC_MSG_RESULT([  PostGIS Raster:                     disabled])
 

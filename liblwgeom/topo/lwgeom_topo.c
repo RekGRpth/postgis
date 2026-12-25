@@ -9947,8 +9947,21 @@ _lwt_RemEdge(LWT_TOPOLOGY *topo, LWT_ELEMID edge_id, int modFace)
 			newface.face_id = modFace ? floodface : -1;
 			/* Write the survivor even when its MBR is unchanged. A row lock alone
 			 * lets a REPEATABLE READ writer recompute it from pre-merge edges. */
-			int result =
-			    modFace ? lwt_be_updateFacesById(topo, &newface, 1) : lwt_be_insertFaces(topo, &newface, 1);
+			int result;
+			if (modFace)
+			{
+				uint64_t updated = lwt_be_updateFacesById(topo, &newface, 1);
+				if (updated == UINT64_MAX)
+					result = -1;
+				else if (updated > INT_MAX)
+					result = INT_MAX;
+				else
+					result = (int)updated;
+			}
+			else
+			{
+				result = lwt_be_insertFaces(topo, &newface, 1);
+			}
 			_lwt_release_faces(faces, nfaces);
 			if (result == -1)
 			{
@@ -12127,12 +12140,12 @@ _lwt_ApplySnapEdgeWithState(LWT_TOPOLOGY *topo,
 			 * The winding from old to snapped line identifies the face being swept
 			 * away, independently of the direction of either replacement. */
 			POINTARRAY *ring = _lwt_BuildOpenEdgeMotionRing(edge->geom, new_line);
-			double area = ring ? ptarray_signed_area(ring) : 0;
-			if (ring)
-				ptarray_free(ring);
-			collapsedFace = area < 0 ? edge->face_left : edge->face_right;
-			replacingFace = area < 0 ? edge->face_right : edge->face_left;
-			if (!area || !collapsedFace)
+			int sign;
+			bool valid = ptarray_signed_area_sign(ring, &sign);
+			ptarray_free(ring);
+			collapsedFace = sign < 0 ? edge->face_left : edge->face_right;
+			replacingFace = sign < 0 ? edge->face_right : edge->face_left;
+			if (!valid || !sign || !collapsedFace)
 			{
 				lwerror("Could not identify collapsed face of edge %" LWTFMT_ELEMID, edge->edge_id);
 				return -1;
@@ -14802,9 +14815,12 @@ _lwt_TryCrossingTargets(LWT_TOPOLOGY *topo,
 	LWT_ISO_EDGE *primary = NULL;
 	for (uint64_t i = 0; i < num; ++i)
 	{
-		if (edges[i].edge_id == crossed->edge_id &&
-		    ptarray_closest_segment_2d(edges[i].geom->points, source, NULL) == seg)
-			primary = &edges[i];
+		if (edges[i].edge_id == crossed->edge_id)
+		{
+			int closest_seg = ptarray_closest_segment_2d(edges[i].geom->points, source, NULL);
+			if (closest_seg >= 0 && (uint32_t)closest_seg == seg)
+				primary = &edges[i];
+		}
 	}
 	_lwt_release_edges(crossed, 1);
 	if (!primary)
@@ -14835,8 +14851,11 @@ _lwt_TryCrossingTargets(LWT_TOPOLOGY *topo,
 			});
 			uint32_t closest;
 			const POINT2D *p = &candidates[i].pt;
-			if ((i && p2d_same(p, &candidates[i - 1].pt)) ||
-			    ptarray_closest_segment_2d(edges[0].geom->points, p, NULL) != seg ||
+			int closest_seg;
+			if (i && p2d_same(p, &candidates[i - 1].pt))
+				continue;
+			closest_seg = ptarray_closest_segment_2d(edges[0].geom->points, p, NULL);
+			if (closest_seg < 0 || (uint32_t)closest_seg != seg ||
 			    !_lwt_ClosestSegmentWithinToleranceExact(edges[0].geom->points, p, tol, &closest) ||
 			    closest != seg || !_lwt_PointWithinToleranceAllEdges(edges + 1, nmove - 1, p, tol))
 				continue;
@@ -19586,7 +19605,8 @@ _lwt_SnapSegmentToVertices(const LWLINE *line, const LWT_ADDLINE_NEARBY_STATE *s
 				const POINT2D *p = dest[end];
 				double d = distance2d_pt_pt(src[end], v);
 				if (d < best[end] ||
-				    (d == best[end] && d < tol && (v->x < p->x || (v->x == p->x && v->y < p->y))))
+				    (d == best[end] && d < tol && p &&
+				     (v->x < p->x || (v->x == p->x && v->y < p->y))))
 				{
 					best[end] = d;
 					dest[end] = v;
@@ -20994,10 +21014,14 @@ _lwt_FaceIsCoveredByPreparedPoly(LWT_TOPOLOGY *topo,
 			GEOSGeom_destroy_r(lwgeom_geos_context(), fenv);
 			if (covers == 2)
 			{
-				snprintf(errbuf, errsz, "PreparedCovers error: %s", lwgeom_geos_errmsg);
-				return -1;
+				/* Fall back to PointOnSurface unless interrupted; older GEOS can
+				 * throw TopologyException on invalid polygons in the MBR fast path. */
+				LW_ON_INTERRUPT({
+					snprintf(errbuf, errsz, "PreparedCovers error: %s", lwgeom_geos_errmsg);
+					return -1;
+				});
 			}
-			if (covers)
+			else if (covers)
 				return 1;
 		}
 	}

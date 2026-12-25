@@ -64,6 +64,21 @@ GETTEXT_LDFLAGS = @GETTEXT_LDFLAGS@ @LIBINTL@
 ICONV_LDFLAGS=@ICONV_LDFLAGS@
 ICONV_CFLAGS=@ICONV_CFLAGS@
 
+# Optional FFmpeg flags (linked only into raster2pgsql, not postgis_raster.so)
+FFMPEG_CFLAGS=@FFMPEG_CFLAGS@
+FFMPEG_LIBS=@FFMPEG_LIBS@
+
+# Optional libjpeg flags (linked only into raster2pgsql, not postgis_raster.so)
+LIBJPEG_CFLAGS=@LIBJPEG_CFLAGS@
+LIBJPEG_LIBS=@LIBJPEG_LIBS@
+
+# Optional libheif flags (linked only into raster2pgsql, not postgis_raster.so)
+LIBHEIF_CFLAGS=@LIBHEIF_CFLAGS@
+LIBHEIF_LIBS=@LIBHEIF_LIBS@
+
+# Optional OpenMP flags (linked only into raster2pgsql, not postgis_raster.so)
+OPENMP_CFLAGS=@OPENMP_CFLAGS@
+
 CFLAGS = \
 	@CFLAGS@ @PICFLAGS@ \
 	$(RTCORE_CFLAGS) \
@@ -92,12 +107,24 @@ all: $(RASTER2PGSQL)
 rtloader_encoding.o: rtloader_encoding.c rtloader_encoding.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $<
 
-raster2pgsql.o: raster2pgsql.c raster2pgsql_cache.h rtloader_encoding.h ../../loader/loader_actions.h
+rtloader_json.o: rtloader_json.c rtloader_json.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $<
+
+rtloader_video.o: rtloader_video.c rtloader_video.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(FFMPEG_CFLAGS) -c $<
+
+rtloader_jpeg_pocs.o: rtloader_jpeg_pocs.c rtloader_jpeg_pocs.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIBJPEG_CFLAGS) $(OPENMP_CFLAGS) -c $<
+
+rtloader_hdr.o: rtloader_hdr.c rtloader_hdr.h rtloader_jpeg_pocs.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIBHEIF_CFLAGS) -c $<
+
+raster2pgsql.o: raster2pgsql.c raster2pgsql_cache.h rtloader_encoding.h rtloader_json.h rtloader_video.h rtloader_jpeg_pocs.h rtloader_hdr.h ../../loader/loader_actions.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $<
 
 
-$(RASTER2PGSQL): ../rt_core/librtcore.a raster2pgsql.o rtloader_encoding.o
-	$(LIBTOOL) --mode=link $(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
+$(RASTER2PGSQL): ../rt_core/librtcore.a raster2pgsql.o rtloader_encoding.o rtloader_json.o rtloader_video.o rtloader_jpeg_pocs.o rtloader_hdr.o
+	$(LIBTOOL) --mode=link $(CC) $(CFLAGS) $(OPENMP_CFLAGS) $^ $(LDFLAGS) $(FFMPEG_LIBS) $(LIBJPEG_LIBS) $(LIBHEIF_LIBS) -o $@
 
 installdir:
 	@mkdir -p $(DESTDIR)$(bindir)

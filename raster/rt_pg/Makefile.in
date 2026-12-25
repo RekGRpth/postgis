@@ -53,6 +53,10 @@ OBJS = \
 	rtpg_reclass.o \
 	rtpg_elevation.o \
 	rtpg_horizon.o \
+	rtpg_dequantize.o \
+	rtpg_ortho.o \
+	rtpg_correlate.o \
+	rtpg_camera.o \
 	rtpg_utility.o \
 	rtpg_inout.o \
 	rtpg_wkb.o \
@@ -61,6 +65,8 @@ OBJS = \
 	rtpg_band_properties.o \
 	rtpg_pixel.o \
 	rtpg_composite.o \
+	rtpg_dehaze.o \
+	rtpg_radnorm.o \
 	rtpg_create.o \
 	rtpg_gdal.o \
 	rtpg_anim.o \

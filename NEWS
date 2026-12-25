@@ -90,6 +90,51 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
  * New Features *
 
+ - GT-1712, [raster] Add ST_RadiometricNormalize(rast, ref, method, bands) for
+          per-band radiometric normalization using robust Huber-weighted
+          reduced major axis (RMA) regression, Welford mean/stddev matching, or
+          empirical CDF histogram matching over georeferenced spatial overlap
+          (Darafei Praliaskouski)
+ - GT-1710, [raster] Combine JPEG DCT-POCS base decoding with HDR gain-map
+          reconstruction in raster2pgsql when built with libjpeg (falling back
+          to GDAL + ST_Dequantize for --no-jpeg-pocs, HEIC, or without
+          libjpeg) (Darafei Praliaskouski)
+ - GT-1708, [raster] Enable DQT-constrained float DCT-POCS decoding (16BUI) by
+          default for in-db JPEGs in raster2pgsql when built with libjpeg;
+          tune to 6 luma / 16 chroma iterations with a lookup table for
+          faster decoding; add --no-jpeg-pocs and --fast
+          (Darafei Praliaskouski)
+ - GT-1707, [raster] Add optional raster2pgsql --jpeg-pocs[=16BUI|32BF] for
+          exact DQT-constrained float DCT-POCS decoding of 8-bit YCbCr and
+          grayscale JPEGs via optional libjpeg (--with-libjpeg[=yes|no|auto])
+          (Darafei Praliaskouski)
+ - GT-1705, [raster] Add ST_Dequantize to reconstruct smooth sub-code values
+          from integer rasters (8BUI, 16BSI, 16BUI, RGB/RGBA) using
+          deterministic fixed-point geodesic interpolation and two Jacobi
+          passes while preserving exact round-trip intervals and optional
+          protected masks (Darafei Praliaskouski)
+ - GT-1704, [raster] Import standalone video containers (MP4, MOV, MKV, WebM,
+          AVI, TS) and embedded Motion Photo / sibling Live Photo clips in
+          raster2pgsql with --motion-frames[=N], --frames=N, and --fps=<rate>
+          using optional libavformat/libavcodec/libavutil (configure
+          --with-ffmpeg[=yes|no|auto], auto-rotating by display matrix,
+          emitting <basename>#frame=<n> with -F) (Darafei Praliaskouski)
+ - GT-1713, [raster] Add native 32BF and 64BF linear-light HDR support to
+          ST_Dehaze with scale-invariant P95/P99 white_ref, unclipped >1.0
+          highlights, NaN/Inf/NODATA/scRGB preservation (Darafei Praliaskouski)
+ - GT-1697, [raster] Add ST_Dehaze for linear-light dark-channel veil removal
+          on 8BUI and 16BUI RGB/RGBA rasters (Darafei Praliaskouski)
+ - GT-1706, [raster] Auto-decode Ultra HDR, ISO 21496-1, Apple HDRGainMap JPEG,
+          and libheif HEIC HDR gain maps in raster2pgsql with ST_Dequantize
+          and Display P3 to linear sRGB by default; add --hdr[=32BF|16BUI],
+          --hdr-raw, --no-hdr, and --fast integration (Darafei Praliaskouski)
+ - GT-1696, [raster] Add ST_Correlate for masked subpixel normalized
+          cross-correlation between two raster bands with parabolic peak
+          refinement (Darafei Praliaskouski)
+ - GT-1694, [raster] Add MEDIAN and STDDEV union types to ST_Union for exact
+          per-pixel median compositing and O(1)-memory streaming population
+          standard deviation via Welford's algorithm with Chan's parallel
+          combine (Darafei Praliaskouski)
  - GT-1568, GT-184, [topology] Add topology.TopoSnap to snap geometries to
           topology edge vertices with optional vertex removal and bbox/segment
           pruning (Sandro Santilli, Darafei Praliaskouski)
@@ -108,6 +153,10 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
  - GT-1673, [raster] Create a raster on a reference grid with ST_RastFromArray.
           ST_SummaryStatsAgg(rast) and ST_CountAgg(rast) use band 1 and exclude
           NODATA pixels. (Darafei Praliaskouski)
+ - #2189, GT-1670, [raster] Add ST_CameraFromMetadata and ST_Orthorectify to
+          parse camera EXIF/XMP jsonb metadata (raster2pgsql -m, GT-1286) and
+          project photos onto a DSM with optional GSD and incidence angle
+          bands (Darafei Praliaskouski)
  - GT-1641, [raster] Add bound expression parameters (params record)
           with [p.<field>] placeholders across all expression-mode
           ST_MapAlgebra overloads (Darafei Praliaskouski)
@@ -123,9 +172,10 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           ST_MoonPosition (Earth SRIDs) for geometry, geography, and raster
           returning solar/lunar azimuth, altitude, and lunar illumination
           fraction (requires PROJ 8.1.0+) (Darafei Praliaskouski)
- - GT-1628, [raster] Add ST_Composite aggregate to composite aligned raster
-          layers in ORDER BY order with blend modes, opacity, and feathering
-          (Darafei Praliaskouski)
+ - GT-1628, GT-1695, [raster] Add ST_Composite aggregate to composite aligned
+          raster layers in ORDER BY order with blend modes, opacity, and
+          feathering, plus 'min_band' and 'max_band' quality-guided seam
+          compositing modes (Darafei Praliaskouski)
  - GT-1626, Add monospace option to ST_Letters for uniform tabular glyph spacing
           and opacity/antialias overloads to ST_Draw for translucent 4x4
           antialiased vector overlays (Darafei Praliaskouski)
@@ -144,6 +194,9 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
  - GT-1599, [raster] Add ST_CastShadow and ST_SkyViewFactor for horizon-based
           cast shadow and sky-view factor analysis on elevation rasters
           (Darafei Praliaskouski)
+ - GT-1698, [raster] Add ST_CameraRay and ST_SolveCamera for camera ray-to-DSM
+          3D intersection and Levenberg-Marquardt camera resection with radial
+          distortion k1 (Darafei Praliaskouski)
  - #2124, GT-1576, [topology] Let && and ST_Intersects use a B-tree on a
           registered TopoGeometry column with the existing spatial indexes
           on topology primitives (Darafei Praliaskouski)
@@ -315,6 +368,9 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
           fixed by Darafei Praliaskouski)
  - #1662, GT-1236, GH-1078, [raster] ST_RasterExtent bounds aligned tiles
           (reported by Pierre Racine; fixed by Darafei Praliaskouski)
+ - #2189, GT-1286, GH-1062, Save GDAL metadata as jsonb by default on table
+          create in raster2pgsql (-m renames; --no-metadata/--fast skip)
+          (reported by Regina Obe; fixed by Darafei Praliaskouski)
  - #1224, GT-408, [topology] Add ST_ValidateTopoGeo. Both validators check
           for mixed SRIDs, missing face 0, invalid nodes and faces, stale
           edge links, and overlapping or nested faces
@@ -482,6 +538,14 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Enhancements *
 
+ - GT-1715, [raster] Speed up raster2pgsql JPEG DCT-POCS and HDR decoding
+          by caching the decoded raster across overviews, skipping the unused
+          diagnostic FDCT pass in CLI mode, and adding optional OpenMP
+          parallelism (--with-openmp, raster2pgsql only)
+          (Darafei Praliaskouski)
+ - GT-1711, [raster] Support 32BF output for 3-band RGB and 4-band RGBA
+          (8BUI and 16BUI) rasters in ST_Dequantize, preserving original
+          code units and copying alpha verbatim (Darafei Praliaskouski)
  - #1260, GT-1575, [topology] Document and test native PostgreSQL
           three-role ACL profiles (reader, reuse-only feature editor, and
           NOINHERIT topology master) for protecting primitive tables
@@ -504,6 +568,10 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
  - #5083, [topology] Coalesce polygonizer edge left/right face updates into a
           single batch pass to halve face-label row updates during
           ST_CreateTopoGeo (Darafei Praliaskouski)
+ - GT-1586, Render visual manual figures as vector PDFs with 600 DPI raster
+          fallback and 2x2 animation storyboards, and add real Maui and Minsk
+          animation examples for ST_AsAPNG and ST_AsWebP
+          (Darafei Praliaskouski)
  - #4048, Add geography overload for postgis_srs_search and fix CRS area
           sorting element size (Darafei Praliaskouski)
  - GT-1333, Opt-in manual builds run examples on a temporary PostgreSQL
@@ -627,6 +695,9 @@ than 3.6 these three functions need VSICURL for every /vsi path other than
 
 * Bug Fixes *
 
+ - GT-1709, [raster] Fix range-guided ST_Dehaze under-dehazing and far-range
+          magenta cast by adding a shared-extinction Beer-Lambert fit fallback
+          and per-channel shadow/highlight clamping (Darafei Praliaskouski)
  - #5786, GT-1693, [topology] Validate rounded crossing targets before
           moving edges in TopoGeo_AddLineString and preserve exact
           endpoints at explicit zero tolerance (reported by Lars Aksel

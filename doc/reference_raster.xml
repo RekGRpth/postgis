@@ -11355,35 +11355,111 @@ FROM dummy_rast WHERE rid=2;
                     and finite geotransform.</para>
                 <para>Requires GDAL 3.12.0 or higher and the GDAL <code>PNG</code> driver to be enabled via
                     <varname>postgis.gdal_enabled_drivers</varname> (for example,
-                    <code>SET postgis.gdal_enabled_drivers = 'PNG';</code>).</para>
+                    <code>SET postgis.gdal_enabled_drivers = 'PNG';</code>; examples that load GeoTIFF
+                    fixtures also require <code>GTiff</code>, such as
+                    <code>SET postgis.gdal_enabled_drivers = 'PNG GTiff';</code>).</para>
                 <para role="availability" conformance="3.8.0">Availability: 3.8.0.
                     Requires GDAL 3.12.0 or higher and the GDAL PNG driver enabled in
                     <varname>postgis.gdal_enabled_drivers</varname>.</para>
             </refsection>
             <refsection>
                 <title>Examples</title>
-                <para>Generate a 12-frame smooth propagating concentric thermal wave inside a
-                    circular mask, leaving pixels outside the circle as transparent NoData.</para>
-                <programlisting language="sql">WITH grid AS (
-    SELECT ST_AddBand(ST_MakeEmptyRaster(160, 120, 0, 120, 1), '32BF'::text, 0, -9999) AS rast
-), frames AS (
-    SELECT frame,
+                <para>Animate late-Quaternary sea-level rise (-120 m to 0 m) and fall back toward -114 m
+                    across the entire island of Maui (the four storyboard panels show -120 m, -64 m, 0 m,
+                    and -114 m), showing the exposed Maui Nui shelf and Molokini crater as water rises
+                    to modern sea level and recedes again,
+                    compositing elevation hypsometry, <xref linkend="RT_ST_HillShade"/>, bathymetric tinting,
+                    and an antialiased HUD built with <xref linkend="ST_Letters"/> and <xref linkend="RT_ST_ResampleToGrid"/>
+                    via per-channel N-raster <xref linkend="RT_ST_MapAlgebra_expr"/> compositing (requires the
+                    <literal>PNG</literal> and <literal>GTiff</literal> GDAL drivers).
+                    Source elevation data: NOAA NCEI CUDEM 1/9 and 1/3 arc-second bathymetric-topographic DEM for Maui merged with GEBCO 2023 offshore bathymetry (Public Domain).</para>
+                <programlisting language="sql"><![CDATA[
+WITH dem AS MATERIALIZED (
+    -- Downsample the 1500x1000 Maui topobathy GeoTIFF to 480x320.
+    SELECT ST_Resize(:visual_fixture_maui_topobathy, 480, 320, 'Bilinear') AS rast
+), base AS MATERIALIZED (
+    -- Compute terrain hillshade, hypsometric color ramp, and 1x/3x HUD grids.
+    SELECT d.rast AS dem,
+           ST_HillShade(d.rast, 1, '32BF', 315, 36, 1.0, 0.38) AS hs,
            ST_ColorMap(
-               ST_MapAlgebra(
-                   grid.rast, 1, '32BF',
-                   'CASE WHEN ([rast.x] - 80.5)^2 + ([rast.y] - 60.5)^2 BETWEEN 0 AND 54^2 ' ||
-                   'THEN 100.0 + 100.0 * cos(sqrt(([rast.x] - 80.5)^2 + ([rast.y] - 60.5)^2) / 4.5 - [p.phase]) ' ||
-                   'ELSE NULL END',
-                   params => p
-               ),
-               1, 'fire'
-           ) AS rast
-    FROM grid, generate_series(0, 11) AS frame,
-         LATERAL (SELECT frame * pi() / 6.0 AS phase) p
+               d.rast, 1,
+               '4000 202 184 166 255
+                2300 158 118  96 255
+                1550 182 146  96 255
+                 850 146 156  88 255
+                 250  88 144  76 255
+                   1  52 114  66 255
+                   0 196 184 148 255
+                 -60 172 162 132 255
+                -140 144 138 116 255
+               -4000  96 102 108 255'
+           ) AS land,
+           ST_MakeEmptyRaster(136, 28, ST_UpperLeftX(d.rast) + 8 * ST_ScaleX(d.rast),
+                              ST_UpperLeftY(d.rast) + 8 * ST_ScaleY(d.rast),
+                              ST_ScaleX(d.rast), ST_ScaleY(d.rast), 0, 0, ST_SRID(d.rast)) AS g1,
+           ST_MakeEmptyRaster(408, 84, ST_UpperLeftX(d.rast) + 8 * ST_ScaleX(d.rast),
+                              ST_UpperLeftY(d.rast) + 8 * ST_ScaleY(d.rast),
+                              ST_ScaleX(d.rast) / 3.0, ST_ScaleY(d.rast) / 3.0, 0, 0, ST_SRID(d.rast)) AS g3
+    FROM dem d
+), shaded AS MATERIALIZED (
+    -- Precompute hillshaded land and attenuated seafloor RGB layers per band.
+    SELECT dem, g1, g3,
+           ST_AddBand(NULL::raster, ARRAY(
+               SELECT ST_MapAlgebra(ARRAY[ROW(land, ch.b), ROW(hs, 1)]::rastbandarg[], '32BF',
+                   '[rast1] * (0.28 + 0.88 * COALESCE([rast2], 0.72))',
+                   'FIRST',
+                   '[rast1] * (0.28 + 0.88 * COALESCE([rast2], 0.72))')
+               FROM (VALUES (1), (2), (3)) AS ch(b) ORDER BY ch.b
+           ), 1) AS land_lit,
+           ST_AddBand(NULL::raster, ARRAY(
+               SELECT ST_MapAlgebra(ARRAY[ROW(land, ch.b), ROW(hs, 1)]::rastbandarg[], '32BF',
+                   format('[rast1] * (0.28 + 0.88 * (0.72 + (COALESCE([rast2], 0.72) - 0.72) * 0.18)) * %s + %s', ch.wt, ch.ws),
+                   'FIRST',
+                   format('[rast1] * (0.28 + 0.88 * (0.72 + (COALESCE([rast2], 0.72) - 0.72) * 0.18)) * %s + %s', ch.wt, ch.ws))
+               FROM (VALUES (1, 0.16, 74.0), (2, 0.18, 168.0), (3, 0.18, 184.0)) AS ch(b, wt, ws) ORDER BY ch.b
+           ), 1) AS sea_lit
+    FROM base
+), levels AS (
+    -- Sweep sea level from -120 m (LGM) up to 0 m and back toward -114 m.
+    SELECT f,
+           round((CASE WHEN f <= 23 THEN -60.0 - 60.0 * cos(pi() * f / 23.0) ELSE -60.0 + 60.0 * cos(pi() * (f - 23.0) / 14.0) END)::numeric, 0) AS sea_m
+    FROM generate_series(0, 35) AS f
+), hud AS MATERIALIZED (
+    -- Rasterize 3x supersampled sea-level label and downsample to an antialiased alpha mask.
+    SELECT l.f, l.sea_m,
+           ST_SetBandNoDataValue(ST_ResampleToGrid(ST_SetBandNoDataValue(ST_AsRaster(
+               ST_SetSRID(ST_Translate(ST_Scale(ST_Letters(
+                   CASE WHEN l.sea_m = 0 THEN 'MAUI 0M' ELSE format('MAUI %sM', l.sea_m) END),
+                   0.18 * ST_ScaleX(b.g1), 0.18 * abs(ST_ScaleY(b.g1))),
+                   ST_UpperLeftX(b.g1) + 5 * ST_ScaleX(b.g1), ST_UpperLeftY(b.g1) - 21 * abs(ST_ScaleY(b.g1))),
+                   ST_SRID(b.g1)),
+               b.g3, '8BUI', 255, 0), NULL), b.g1, 'Average'), NULL) AS mask
+    FROM levels l CROSS JOIN base b
+), frames AS (
+    -- Composite land, depth-attenuated water column, and translucent HUD badge per channel.
+    SELECT h.f,
+           ST_AddBand(NULL::raster, ARRAY(
+               SELECT ST_SetBandNoDataValue(ST_MapAlgebra(
+                   ARRAY[ROW(s.land_lit, ch.b), ROW(s.sea_lit, ch.b), ROW(s.dem, 1), ROW(h.mask, 1)]::rastbandarg[],
+                   '8BUI',
+                   format('GREATEST(1, LEAST(255, round(((%s) * 0.32 + 8.0) * (1.0 - [rast4] / 255.0) + 252.0 * ([rast4] / 255.0))))', expr.px),
+                   'FIRST',
+                   format('GREATEST(1, LEAST(255, round(%s)))', expr.px)
+               ), NULL)
+               FROM (VALUES (1, 10.0), (2, 40.0), (3, 84.0)) AS ch(b, wd)
+               CROSS JOIN LATERAL (
+                   SELECT format('CASE WHEN [rast3] > %s THEN [rast1] ELSE %s + ([rast2] - %s) * exp(-(%s - [rast3]) / 260.0) END',
+                                 h.sea_m, ch.wd, ch.wd, h.sea_m) AS px
+               ) AS expr
+               ORDER BY ch.b
+           ), 1) AS rast
+    FROM hud h CROSS JOIN shaded s
 )
-SELECT ST_AsAPNG(rast, 100 ORDER BY frame) AS animation
-FROM frames;</programlisting>
-                <screen xml:id="visual-st-asapng-wave" role="visual-primary">Animated PNG image, 160 x 120 pixels</screen>
+-- Encode the 36 ordered RGB frames as an animated PNG at 95 ms per frame.
+SELECT ST_AsAPNG(rast, 95, ARRAY['ZLEVEL=3'] ORDER BY f) AS animation
+FROM frames;
+]]></programlisting>
+                <screen xml:id="visual-st-asapng-maui-sealevel" role="visual-primary">Animated PNG image, 480 x 320 pixels</screen>
             </refsection>
             <refsection>
                 <title>See Also</title>
@@ -11435,7 +11511,9 @@ FROM frames;</programlisting>
                     and 16383 pixels. WebP does not store georeferencing.</para>
                 <para>Requires the GDAL <code>WEBP</code> driver to be enabled via
                     <varname>postgis.gdal_enabled_drivers</varname> (for example,
-                    <code>SET postgis.gdal_enabled_drivers = 'WEBP';</code>).</para>
+                    <code>SET postgis.gdal_enabled_drivers = 'WEBP';</code>; examples that load GeoTIFF
+                    fixtures also require <code>GTiff</code>, such as
+                    <code>SET postgis.gdal_enabled_drivers = 'WEBP GTiff';</code>).</para>
                 <para role="availability" conformance="3.8.0">Availability: 3.8.0.
                     Requires GDAL compiled with WEBP support and enabled in <varname>postgis.gdal_enabled_drivers</varname>.</para>
             </refsection>
@@ -11459,32 +11537,76 @@ SELECT ST_AsWebP(ST_Resize(rast, 300, 100),
                  CASE WHEN day = 3 THEN 1200 ELSE 500 END
                  ORDER BY day) AS animation
 FROM frames;</programlisting>
-                <para>Generate a 12-frame smooth propagating concentric thermal wave inside a
-                    circular mask, leaving pixels outside the circle as transparent NoData.</para>
-                <programlisting language="sql">WITH grid AS (
-    SELECT ST_AddBand(ST_MakeEmptyRaster(160, 120, 0, 120, 1), '32BF'::text, 0, -9999) AS rast
+                <para>Animate daylight cast shadows (06:00 to 19:00 on the June 21 solstice, UTC+3) across an urban block in Minsk
+                    from an aligned DSM and RGB orthophoto using <xref linkend="RT_ST_SunPosition"/>, <xref linkend="RT_ST_CastShadow"/>, <xref linkend="RT_ST_HillShade"/>,
+                    per-channel N-raster <xref linkend="RT_ST_MapAlgebra_expr"/> compositing, and lossy <literal>QUALITY=80</literal> WebP compression
+                    (requires the <literal>WEBP</literal> and <literal>GTiff</literal> GDAL drivers).
+                    Source elevation model and imagery: 24 cm DSM and RGB orthophoto (resampled from 6.5 cm Pix4D UAV survey) of Minsk (Komarovka) contributed by Darafei Praliaskouski (CC0 / Public Domain).</para>
+                <programlisting language="sql" role="requires-proj-8.1"><![CDATA[
+WITH raw AS MATERIALIZED (
+    -- Downsample 1500x1000 (24 cm) urban DSM and RGB orthophoto fixtures to 480x320.
+    SELECT ST_Resize(:visual_fixture_urban_dsm, 480, 320, 'Bilinear') AS dsm,
+           ST_Resize(:visual_fixture_urban_ortho, 480, 320, 'Bilinear') AS ortho
+), scene AS MATERIALIZED (
+    -- Define the 1x and 3x supersampled grids for the top-left clock HUD badge.
+    SELECT r.dsm,
+           r.ortho,
+           ST_MakeEmptyRaster(116, 28, ST_UpperLeftX(r.dsm) + 8 * ST_ScaleX(r.dsm),
+                              ST_UpperLeftY(r.dsm) + 8 * ST_ScaleY(r.dsm),
+                              ST_ScaleX(r.dsm), ST_ScaleY(r.dsm),
+                              0, 0, ST_SRID(r.dsm)) AS g1,
+           ST_MakeEmptyRaster(348, 84, ST_UpperLeftX(r.dsm) + 8 * ST_ScaleX(r.dsm),
+                              ST_UpperLeftY(r.dsm) + 8 * ST_ScaleY(r.dsm),
+                              ST_ScaleX(r.dsm) / 3.0, ST_ScaleY(r.dsm) / 3.0,
+                              0, 0, ST_SRID(r.dsm)) AS g3
+    FROM raw r
+), lit AS MATERIALIZED (
+    -- Compute 45 sun positions, slope hillshade, cast shadows, and antialiased HUD masks.
+    SELECT f,
+           exp(-1.0 * power((GREATEST(8.0, sun.altitude) - 12.0) / 14.0, 2)) AS warm_w,
+           ST_HillShade(sc.dsm, 1, '32BF', sun.azimuth, GREATEST(8.0, sun.altitude), 1.0, 1.0) AS hs,
+           ST_CastShadow(sc.dsm, 1, '32BF', sun.azimuth, GREATEST(8.0, sun.altitude), 1.0, 1.0, 1.5, 60.0) AS sh,
+           ST_SetBandNoDataValue(ST_ResampleToGrid(ST_SetBandNoDataValue(ST_AsRaster(
+               ST_SetSRID(ST_Translate(ST_Scale(ST_Letters(
+                   to_char(t.ts AT TIME ZONE 'Europe/Minsk', 'HH24:MI') || ' ' ||
+                   (ARRAY['N','NE','E','SE','S','SW','W','NW','N'])[1 + floor((sun.azimuth + 22.5) / 45.0)::int]),
+                   0.18 * ST_ScaleX(sc.g1), 0.18 * abs(ST_ScaleY(sc.g1))),
+                   ST_UpperLeftX(sc.g1) + 5 * ST_ScaleX(sc.g1), ST_UpperLeftY(sc.g1) - 21 * abs(ST_ScaleY(sc.g1))),
+                   ST_SRID(sc.g1)),
+               sc.g3, '8BUI', 255, 0), NULL), sc.g1, 'Average'), NULL) AS hud
+    FROM scene sc, generate_series(0, 44) AS f,
+         LATERAL (SELECT '2025-06-21 06:00+03'::timestamptz + (f * 780.0 / 44.0) * interval '1 minute' AS ts) t,
+         LATERAL ST_SunPosition(sc.dsm, t.ts) AS sun
 ), frames AS (
-    SELECT frame,
-           ST_ColorMap(
-               ST_MapAlgebra(
-                   grid.rast, 1, '32BF',
-                   'CASE WHEN ([rast.x] - 80.5)^2 + ([rast.y] - 60.5)^2 BETWEEN 0 AND 54^2 ' ||
-                   'THEN 100.0 + 100.0 * cos(sqrt(([rast.x] - 80.5)^2 + ([rast.y] - 60.5)^2) / 4.5 - [p.phase]) ' ||
-                   'ELSE NULL END',
-                   params => p
-               ),
-               1, 'fire'
-           ) AS rast
-    FROM grid, generate_series(0, 11) AS frame,
-         LATERAL (SELECT frame * pi() / 6.0 AS phase) p
+    -- Blend cool sky ambient, warm direct sunlight, cast shadows, and HUD badge per RGB band.
+    SELECT l.f,
+           ST_AddBand(NULL::raster, ARRAY(
+               SELECT ST_SetBandNoDataValue(ST_MapAlgebra(
+                   ARRAY[ROW(sc.ortho, ch.b), ROW(l.hs, 1), ROW(l.sh, 1), ROW(l.hud, 1)]::rastbandarg[],
+                   '8BUI',
+                   format('GREATEST(1, LEAST(255, round(((%s) * 0.32 + 8.0) * (1.0 - [rast4] / 255.0) + 252.0 * ([rast4] / 255.0))))', expr.px),
+                   'FIRST',
+                   format('GREATEST(1, LEAST(255, round(%s)))', expr.px)
+               ), NULL)
+               FROM (VALUES (1, 0.38, -0.04, 0.66, 0.16), (2, 0.41, -0.06, 0.64, 0.02), (3, 0.50, -0.04, 0.56, -0.16)) AS ch(b, a0, aw, s0, sw)
+               CROSS JOIN LATERAL (
+                   SELECT format('[rast1] * (%s + %s * COALESCE([rast2], 0.85) * COALESCE([rast3], 1.0))',
+                                 ch.a0 + ch.aw * l.warm_w, ch.s0 + ch.sw * l.warm_w) AS px
+               ) AS expr
+               ORDER BY ch.b
+           ), 1) AS rast
+    FROM lit l CROSS JOIN scene sc
 )
-SELECT ST_AsWebP(rast, 100 ORDER BY frame) AS animation
-FROM frames;</programlisting>
-                <screen xml:id="visual-st-aswebp-wave" role="visual-primary">Animated WebP image, 160 x 120 pixels</screen>
+-- Encode the 45 ordered RGB frames as lossy animated WebP at 100 ms per frame.
+SELECT ST_AsWebP(rast, 100, ARRAY['LOSSLESS=NO', 'QUALITY=80', 'METHOD=0'] ORDER BY f) AS animation
+FROM frames;
+]]></programlisting>
+                <screen xml:id="visual-st-aswebp-komarovka-solar" role="visual-primary">Animated WebP image, 480 x 320 pixels</screen>
             </refsection>
             <refsection>
                 <title>See Also</title>
-                <para><xref linkend="RT_ST_AsAPNG"/>, <xref linkend="RT_ST_ColorMap"/>,
+                <para><xref linkend="RT_ST_AsAPNG"/>, <xref linkend="RT_ST_SunPosition"/>,
+                    <xref linkend="RT_ST_CastShadow"/>, <xref linkend="RT_ST_ColorMap"/>,
                     <xref linkend="RT_ST_MapAlgebra_expr"/>, <xref linkend="RT_ST_Resize"/>,
                     <xref linkend="RT_ST_AsGDALRaster"/>,
                     <xref linkend="RT_Raster_MapAlgebra_Reclass_Rendering"/>,
@@ -12232,21 +12354,52 @@ CROSS JOIN LATERAL (VALUES
                         <literal>'over'</literal> (Porter-Duff source-over),
                         <literal>'multiply'</literal>, <literal>'screen'</literal>,
                         <literal>'overlay'</literal>, <literal>'soft_light'</literal> (W3C SVG 1.2
-                        formulas on normalized band values), or <literal>'add'</literal>.
+                        formulas on normalized band values), <literal>'add'</literal>,
+                        <literal>'min_band'</literal>, or <literal>'max_band'</literal>.
                         <varname>opacity</varname> (default <literal>1.0</literal>) scales layer
                         alpha within <literal>[0.0, 1.0]</literal>.
+                    </para>
+                    <para>
+                        The quality-guided seam modes <literal>'min_band'</literal> and
+                        <literal>'max_band'</literal> treat the last band of each multi-band input
+                        raster as a per-pixel score (requires at least 2 bands: one or more data
+                        bands plus a trailing score band; when a source layer also carries an extra
+                        alpha band, <literal>src_nbands = dst_nbands + 1</literal>, the score band
+                        remains penultimate and the extra trailing band supplies layer alpha). At
+                        each pixel, <literal>'min_band'</literal> selects the layer with the smaller
+                        valid (non-NODATA, finite) score for best-GSD mosaicking, while
+                        <literal>'max_band'</literal> selects the layer with the larger valid score
+                        for best-clarity, confidence, or solar-elevation mosaicking. Score bands
+                        must share the same pixel type, widen losslessly between supported integer
+                        types (<literal>1BB</literal>/<literal>2BUI</literal>/<literal>4BUI</literal>/<literal>8BUI</literal>/<literal>8BSI</literal>
+                        into wider integer types with enough range such as
+                        <literal>16BSI</literal>, and
+                        <literal>16BUI</literal>/<literal>16BSI</literal> into
+                        <literal>32BSI</literal> or <literal>32BUI</literal> for
+                        <literal>16BUI</literal>; unsigned-to-signed widening requires strictly
+                        more bits and signed-to-unsigned is rejected), or write into
+                        <literal>64BF</literal> (float-to-float widening such as
+                        <literal>16BF</literal> into <literal>32BF</literal> is not accepted) so
+                        the winning score is stored without rounding;
+                        NODATA or non-finite scores (and all-NODATA data pixels) never overwrite
+                        valid pixels.
                     </para>
                     <para>
                         When <varname>feather</varname> (default <literal>0.0</literal>) is positive,
                         an exact 2D Euclidean distance transform over each source layer's valid
                         pixel mask smoothly attenuates alpha over <varname>feather</varname> pixels
-                        from the layer boundary and interior NODATA holes.
+                        from the layer boundary and interior NODATA holes. For
+                        <literal>'min_band'</literal> and <literal>'max_band'</literal>, feathering
+                        computes distance from the winning seamline so data bands blend smoothly
+                        across the transition without blurring interior pixels or outer canvas
+                        edges.
                     </para>
                     <para>
                         Input layers must share alignment and SRID. Supported band mappings from
                         each source layer onto the base canvas are 1-to-1
                         (<literal>src_nbands = dst_nbands</literal>), single-band broadcast
-                        (<literal>src_nbands = 1</literal>), and per-pixel alpha channel
+                        (<literal>src_nbands = 1</literal>, excluding <literal>'min_band'</literal>
+                        and <literal>'max_band'</literal>), and per-pixel alpha channel
                         (<literal>src_nbands = dst_nbands + 1</literal>, where the trailing band
                         is normalized by its pixel type range and multiplied by
                         <varname>opacity</varname> and feather weight). Source NODATA pixels leave
@@ -12257,6 +12410,7 @@ CROSS JOIN LATERAL (VALUES
                     </para>
 
                     <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+                    <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 Added <literal>'min_band'</literal> and <literal>'max_band'</literal> quality-guided seam compositing modes.</para>
                 </refsection>
 
                 <refsection>
@@ -12294,6 +12448,71 @@ ORDER BY ord;]]></programlisting>
  Feathered 2.5 px (ST_Composite) | PNG image, 400 x 300 pixels
 (2 rows)</screen>
 
+                    <para>Mosaic an oblique airplane-window photograph (<literal>batumi_window_photo.tif</literal>) dehazed with <xref linkend="RT_ST_Dehaze"/> and orthorectified live onto <literal>batumi_gebco.tif</literal> with <xref linkend="RT_ST_Orthorectify"/> (band 4 = <literal>gsd_perp_m</literal>, <literal>32BF</literal>, <literal>1.7–9.1 m/px</literal>) over a gamma-stretched Copernicus Sentinel-2 L2A base (<literal>72 m/px</literal>) using <literal>'min_band'</literal>, comparing a hard seam (<literal>feather = 0.0</literal>) against an 8-pixel feathered seamline (<literal>feather = 8.0</literal>) that smoothly blends the trapezoid edges and terrain-occlusion holes into the satellite surround.</para>
+                    <programlisting language="sql"><![CDATA[WITH dehazed AS MATERIALIZED (
+    SELECT ST_Dehaze(:visual_fixture_batumi_window_photo) AS rast
+), ortho AS MATERIALIZED (
+    SELECT ST_Band(
+        ST_Orthorectify(
+            d.rast,
+            :visual_fixture_batumi_gebco,
+            ST_SetSRID(ST_MakePoint(733136.898, 4639742.404, 3090.733), 32637),
+            342.84, -27.2644, 2253.1837, -3.8429,
+            80.0, 72.0, 'bilinear', 1, true, true
+        ),
+        ARRAY[1, 2, 3, 4]
+    ) AS r
+    FROM dehazed d
+), s2_crop AS MATERIALIZED (
+    SELECT ST_MapAlgebra(
+        ARRAY[ST_Clip(:visual_fixture_batumi_sentinel2_rgb,
+                      ST_Expand(ST_Envelope(o.r), 20 * 72), true)],
+        '8BUI',
+        ARRAY[
+            'CASE WHEN [rast1.1] IS NOT NULL THEN GREATEST(1, LEAST(255, round(power([rast1.1] / 255.0, 0.58) * 255))) ELSE NULL END',
+            'CASE WHEN [rast1.2] IS NOT NULL THEN GREATEST(1, LEAST(255, round(power([rast1.2] / 255.0, 0.58) * 255))) ELSE NULL END',
+            'CASE WHEN [rast1.3] IS NOT NULL THEN GREATEST(1, LEAST(255, round(power([rast1.3] / 255.0, 0.58) * 255))) ELSE NULL END'
+        ],
+        ARRAY[0]
+    ) AS r
+    FROM ortho o
+), s2_scored AS MATERIALIZED (
+    SELECT ST_AddBand(r, 4, '32BF', 72.0, -1) AS r FROM s2_crop
+), layers AS MATERIALIZED (
+    SELECT 1 AS z, r FROM s2_scored
+    UNION ALL
+    SELECT 2 AS z, r FROM ortho
+)
+SELECT ST_AsPNG((SELECT r FROM s2_crop)) AS "Sentinel-2 base (72 m/px)",
+       ST_AsPNG((SELECT ST_Band(ST_Composite(r, 'min_band', 1.0, 0.0 ORDER BY z), ARRAY[1,2,3]) FROM layers)) AS "Hard min_band (feather=0)",
+       ST_AsPNG((SELECT ST_Band(ST_Composite(r, 'min_band', 1.0, 8.0 ORDER BY z), ARRAY[1,2,3]) FROM layers)) AS "Feathered min_band (feather=8)";]]></programlisting>
+                    <screen xml:id="visual-st-composite-score-modes" role="visual-primary">PNG image, 181 x 294 pixels | PNG image, 181 x 294 pixels | PNG image, 181 x 294 pixels</screen>
+
+                    <para>Select the higher-confidence observation per pixel with <literal>'max_band'</literal>; <literal>NODATA</literal> (<literal>-1</literal>) and <literal>NaN</literal> scores never overwrite valid data.</para>
+                    <programlisting language="sql">WITH layers(z, rast) AS (
+    VALUES
+        (1, ST_SetValue(
+                ST_AddBand(
+                    ST_MakeEmptyRaster(4, 1, 0, 0, 1, -1, 0, 0, 0),
+                    ARRAY[ROW(1, '64BF', 100, -1), ROW(2, '64BF', 0.4, -1)]::addbandarg[]
+                ), 2, 3, 1, -1)),
+        (2, ST_SetValue(
+                ST_SetValue(
+                    ST_AddBand(
+                        ST_MakeEmptyRaster(4, 1, 0, 0, 1, -1, 0, 0, 0),
+                        ARRAY[ROW(1, '64BF', 200, -1), ROW(2, '64BF', 0.9, -1)]::addbandarg[]
+                    ), 2, 2, 1, 0.2),
+                2, 4, 1, 'NaN'::float8))
+), comp AS (
+    SELECT ST_Composite(rast, 'max_band' ORDER BY z) AS rast FROM layers
+)
+SELECT ST_DumpValues(rast, 1, false) AS values,
+       ST_DumpValues(rast, 2, false) AS scores
+FROM comp;</programlisting>
+<screen role="text-primary">       values        |       scores
+---------------------+---------------------
+ {{200,100,200,100}} | {{0.9,0.4,0.9,0.4}}</screen>
+
                     <para>Composite an overlapping layer over a base raster at 50% opacity using <literal>ORDER BY</literal>.</para>
                     <programlisting language="sql">WITH layers(z, rast) AS (
     VALUES
@@ -12328,6 +12547,425 @@ FROM layers;</programlisting>
                         <xref linkend="RT_ST_ResampleToGrid"/>,
                         <xref linkend="RT_ST_Resample"/>,
                         <xref linkend="RT_ST_HillShade"/>
+                    </para>
+                </refsection>
+            </refentry>
+
+            <refentry xml:id="RT_ST_Dehaze">
+                <refnamediv>
+                    <refname>ST_Dehaze</refname>
+                    <refpurpose>Removes atmospheric haze veil from an RGB or RGBA raster in linear light using an Ångström-monotonic per-channel dark-channel prior with highlight taper.</refpurpose>
+                </refnamediv>
+
+                <refsynopsisdiv>
+                    <funcsynopsis>
+                        <funcprototype>
+                            <funcdef>raster <function>ST_Dehaze</function></funcdef>
+                            <paramdef><type>raster </type> <parameter>rast</parameter></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>strength</parameter><initializer>0.80</initializer></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>min_transmission</parameter><initializer>0.15</initializer></paramdef>
+                            <paramdef choice="opt"><type>integer </type> <parameter>radius</parameter><initializer>15</initializer></paramdef>
+                            <paramdef choice="opt"><type>raster </type> <parameter>range_rast</parameter><initializer>NULL</initializer></paramdef>
+                            <paramdef choice="opt"><type>integer </type> <parameter>range_band</parameter><initializer>NULL</initializer></paramdef>
+                        </funcprototype>
+                    </funcsynopsis>
+                </refsynopsisdiv>
+
+                <refsection>
+                    <title>Description</title>
+                    <para>
+                        Removes additive atmospheric haze veil from a 3-band RGB or 4-band RGBA
+                        raster whose color bands share pixel type <literal>8BUI</literal>,
+                        <literal>16BUI</literal>, <literal>32BF</literal>, or
+                        <literal>64BF</literal>. Processing runs in linear light. Integer
+                        <literal>8BUI</literal> and <literal>16BUI</literal> inputs are
+                        linearized from sRGB; <literal>32BF</literal> and
+                        <literal>64BF</literal> inputs are treated as already linear-light HDR
+                        values (skipping sRGB transfer and internal dequantization), normalized
+                        internally by <literal>white_ref = 1.0</literal> when the 95th
+                        percentile of positive finite pixels is at most <literal>1.2</literal>
+                        or by the 99th percentile otherwise for scale invariance across
+                        <literal>[0..1]</literal>, <literal>[0..255]</literal>, and
+                        <literal>[0..10000]</literal> rasters. HDR highlights above
+                        <literal>1.0</literal> are never clipped at <literal>1.0</literal> and
+                        smoothly taper toward identity above the white knee; non-finite
+                        (<literal>NaN</literal>, <literal>Inf</literal>) and exact-sentinel
+                        <literal>NODATA</literal> pixels are excluded from fitting and preserved
+                        verbatim, while signed negative out-of-gamut scRGB channels are
+                        clamped only during fitting and preserved verbatim in the output. When
+                        <varname>range_rast</varname> is omitted or <literal>NULL</literal>,
+                        blind mode applies an Ångström-monotonic per-channel dark-channel prior:
+                        sRGB samples are linearized, global airlight
+                        <literal>A = (A_R, A_G, A_B)</literal> is estimated from the top 0.1%
+                        brightest valid pixels of the 3-channel dark channel, each channel's
+                        normalized dark floor <literal>min_patch(min(1, I_c / A_c))</literal> is
+                        smoothed with a masked luminance-guided box filter of radius
+                        <varname>radius</varname>, scaled by <varname>strength</varname>, and
+                        clamped to <literal>[0, 1 - min_transmission]</literal>. For
+                        <literal>8BUI</literal> rasters, <xref linkend="RT_ST_Dequantize"/>
+                        (<function>rt_raster_dequantize</function>) is applied internally before
+                        converting to linear light in both blind/hybrid and range-fit paths,
+                        reconstructing smooth 16-bit sub-code values to suppress banding
+                        amplification over smooth skies and water while keeping the
+                        <literal>8BUI</literal> output pixel type.
+                    </para>
+                    <para>
+                        Enforcing Ångström's law monotonicity
+                        (<literal>drop_R &lt;= drop_G &lt;= drop_B</literal>) removes
+                        wavelength-dependent Rayleigh blue haze while protecting green forests
+                        and warm roofs or soil from desaturation. Per-channel veil is capped at
+                        96% of observed linear light (retaining a 4% shadow floor), and blind
+                        radiance is recovered using the geometric-mean scalar transmission
+                        <literal>cbrt(t_R * t_G * t_B)</literal> with smooth highlight gain
+                        roll-off above the knee to preserve natural daylight hues.
+                    </para>
+                    <para>
+                        When <varname>range_rast</varname> is provided, it must match
+                        <varname>rast</varname>'s grid exactly (width, height, SRID, origin,
+                        and signed affine geotransform). Single-band range rasters default
+                        <varname>range_band</varname> to <literal>1</literal>; multiband range
+                        rasters require an explicit 1-based <varname>range_band</varname>. A
+                        deterministic Beer-Lambert estimator fits per-channel
+                        airlight and extinction across 32 normalized distance bins using the
+                        10th and 50th linear-light quantiles. Well-conditioned fits invert each
+                        channel by its own transmission using a shared removal factor; poorly
+                        conditioned fits with a clear distance trend fall back to the guided
+                        dark-channel estimator constrained by the empirical distance envelope
+                        with a shared RGB cap. Scenes with good distance spread but no
+                        convincing trend are returned unchanged, and insufficient distance
+                        spread falls back to masked blind mode. Zero distances leave pixels
+                        identical; negative, <literal>NaN</literal>, infinite, and
+                        <literal>NODATA</literal> depths (compared against the exact stored
+                        sentinel) are excluded from fitting and preserve the original RGB values.
+                    </para>
+                    <para>
+                        Bright white highlights such as snow and clouds smoothly taper toward
+                        identity so highlights do not clip or shift color. When a fourth band
+                        (alpha) is present, it is copied unchanged. Pixels that are
+                        <literal>NODATA</literal> in any RGB band are preserved verbatim.
+                    </para>
+                    <para>
+                        <varname>strength</varname> must be finite and within
+                        <literal>[0.0, 1.0]</literal> (<literal>0.0</literal> returns an exact
+                        copy). <varname>min_transmission</varname> must be finite and within
+                        <literal>[1e-6, 1.0]</literal>. <varname>radius</varname> must be
+                        non-negative. Out-db (offline) RGB bands and selected range bands are
+                        not supported.
+                    </para>
+
+                    <note>
+                        <title>Pipeline order and failure modes</title>
+                        <para>
+                            For best results, run the pipeline in the order
+                            <function>ST_Dequantize</function> (or start directly from 16-bit /
+                            high-dynamic-range input) → <function>ST_Dehaze</function> on the
+                            full uncropped scene → <xref linkend="RT_ST_Resize"/> or
+                            <xref linkend="RT_ST_Clip"/>, never the reverse.
+                        </para>
+                        <itemizedlist>
+                            <listitem>
+                                <para>
+                                    <emphasis>Cropping before <function>ST_Dehaze</function>:</emphasis>
+                                    drops dark reference pixels, so blind airlight estimation
+                                    calibrates on the bright sea or sky patch alone and magnifies
+                                    subtle compression or sensor variation several-fold.
+                                </para>
+                            </listitem>
+                            <listitem>
+                                <para>
+                                    <emphasis>Downscaling or lossy 4:2:0 JPEG encoding before
+                                    <function>ST_Dequantize</function>/<function>ST_Dehaze</function>:</emphasis>
+                                    <literal>16×16</literal> chroma macroblock boundaries often
+                                    jump by <literal>≥ 2</literal> codes, which
+                                    <function>ST_Dequantize</function> intentionally pins to
+                                    protect real edges; <function>ST_Dequantize</function>
+                                    removes 1-code quantization terraces, not lossy JPEG chroma
+                                    blocking.
+                                </para>
+                            </listitem>
+                        </itemizedlist>
+                    </note>
+
+                    <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+                </refsection>
+
+                <refsection>
+                    <title>Examples</title>
+                    <para>Remove atmospheric haze with default settings (<literal>strength = 0.80</literal>, using internal <xref linkend="RT_ST_Dequantize"/> for 8-bit anti-banding) on a real Batumi airplane-window photograph (<literal>batumi_window_photo.tif</literal>) showing the coastline, river sediment plume, and atmospheric haze veil.</para>
+                    <programlisting language="sql" role="example-test"><![CDATA[WITH src AS MATERIALIZED (
+    SELECT :visual_fixture_batumi_window_photo AS r
+)
+SELECT ST_AsPNG(ST_Resize(r, 450, 600, 'Bilinear')) AS "Original hazy photo",
+       ST_AsPNG(ST_Resize(ST_Dehaze(r), 450, 600, 'Bilinear')) AS "ST_Dehaze(r)"
+FROM src;]]></programlisting>
+                    <screen xml:id="visual-st-dehaze-batumi" role="visual-primary">PNG image, 450 x 600 pixels | PNG image, 450 x 600 pixels</screen>
+
+                    <para>Remove haze from a 3-band RGB raster using default safeguards.</para>
+                    <programlisting language="sql">SELECT ST_Width(out_r), ST_Height(out_r), ST_NumBands(out_r)
+FROM (
+    SELECT ST_Dehaze(
+        ST_AddBand(
+            ST_AddBand(
+                ST_AddBand(ST_MakeEmptyRaster(8, 8, 0, 0, 1, -1, 0, 0, 4326), 1, '8BUI', 175, NULL),
+                2, '8BUI', 188, NULL
+            ),
+            3, '8BUI', 172, NULL
+        )
+    ) AS out_r
+) AS q;</programlisting>
+<screen role="text-primary"> st_width | st_height | st_numbands
+----------+-----------+-------------
+        8 |         8 |           3
+(1 row)</screen>
+                </refsection>
+
+                <refsection>
+                    <title>See Also</title>
+                    <para>
+                        <xref linkend="RT_ST_Dequantize"/>,
+                        <xref linkend="RT_ST_Grayscale"/>,
+                        <xref linkend="RT_ST_ColorMap"/>,
+                        <xref linkend="RT_ST_Composite"/>
+                    </para>
+                </refsection>
+            </refentry>
+
+            <refentry xml:id="RT_ST_RadiometricNormalize">
+                <refnamediv>
+                    <refname>ST_RadiometricNormalize</refname>
+                    <refpurpose>Radiometrically normalize selected bands of a raster against a reference raster over their spatial overlap.</refpurpose>
+                </refnamediv>
+
+                <refsynopsisdiv>
+                    <funcsynopsis>
+                        <funcprototype>
+                            <funcdef>raster <function>ST_RadiometricNormalize</function></funcdef>
+                            <paramdef><type>raster</type> <parameter>rast</parameter></paramdef>
+                            <paramdef><type>raster</type> <parameter>ref</parameter></paramdef>
+                            <paramdef choice="opt"><type>text</type> <parameter>method</parameter><initializer>'linear'</initializer></paramdef>
+                            <paramdef choice="opt"><type>integer[]</type> <parameter>bands</parameter><initializer>NULL</initializer></paramdef>
+                        </funcprototype>
+                    </funcsynopsis>
+                </refsynopsisdiv>
+
+                <refsection>
+                    <title>Description</title>
+                    <para>
+                        Adjusts the radiometry of selected bands of <varname>rast</varname> to match
+                        <varname>ref</varname> independently per band using valid pixels in their
+                        spatial overlap. Each valid pixel center of <varname>rast</varname> is
+                        mapped through the inverse geotransform of <varname>ref</varname> using
+                        strict bilinear sampling; pixels where any contributing neighbor of
+                        <varname>ref</varname> is out of bounds, NODATA, or non-finite are skipped.
+                        Identical grids reduce automatically to 1:1 pixel matching, and tiles at
+                        different resolutions or rotations can be normalized directly without a
+                        separate <xref linkend="RT_ST_Resample"/> step.
+                    </para>
+                    <para>
+                        Supported <varname>method</varname> values (case-insensitive):
+                    </para>
+                    <itemizedlist>
+                        <listitem>
+                            <para>
+                                <literal>'linear'</literal> (default): robust Huber-weighted
+                                Reduced Major Axis (RMA) regression
+                                <inlineequation><mathphrase>y ≈ a·x + c</mathphrase></inlineequation>
+                                preserving reference contrast without OLS attenuation bias.
+                                Initialized from median and positive MAD ratio (or unweighted RMA
+                                when <inlineequation><mathphrase>MAD = 0</mathphrase></inlineequation>)
+                                and refined for up to 15 IRLS iterations using squared Huber weights
+                                <inlineequation><mathphrase>w_i = min(1, (δ / |r_i|)²)</mathphrase></inlineequation>
+                                (<inlineequation><mathphrase>δ = 1.345 · 1.4826 · MAD(r)</mathphrase></inlineequation>)
+                                so gross outliers remain strictly bounded. When weighted
+                                covariance or variance is non-positive or non-finite, falls back
+                                cleanly to a pure median shift
+                                (<inlineequation><mathphrase>a = 1, c = med(y) - med(x)</mathphrase></inlineequation>).
+                            </para>
+                        </listitem>
+                        <listitem>
+                            <para>
+                                <literal>'mean_std'</literal>: Welford online mean and standard
+                                deviation matching
+                                <inlineequation><mathphrase>(x - μ_x) · (σ_y / σ_x) + μ_y</mathphrase></inlineequation>.
+                                Falls back to a mean shift when <inlineequation><mathphrase>σ_x</mathphrase></inlineequation>
+                                is negligible.
+                            </para>
+                        </listitem>
+                        <listitem>
+                            <para>
+                                <literal>'histogram'</literal>: empirical CDF quantile matching via
+                                sorted overlap samples with midpoint ranks for tied values,
+                                piecewise-linear monotonic interpolation, and endpoint clamping to
+                                the observed reference range.
+                            </para>
+                        </listitem>
+                    </itemizedlist>
+                    <para>
+                        Band indices in <varname>bands</varname> are 1-based and must be unique,
+                        non-NULL, and within <literal>1 .. least(ST_NumBands(rast), ST_NumBands(ref))</literal>.
+                        When <varname>bands</varname> is <literal>NULL</literal> (the default), all
+                        bands from <literal>1</literal> through
+                        <literal>least(ST_NumBands(rast), ST_NumBands(ref))</literal> are
+                        normalized; extra trailing bands on <varname>rast</varname> (such as alpha
+                        or quality bands) are preserved verbatim.
+                    </para>
+                    <para>
+                        Selected bands must be in-db and use one of the supported pixel types:
+                        <literal>8BSI</literal>, <literal>8BUI</literal>, <literal>16BSI</literal>,
+                        <literal>16BUI</literal>, <literal>32BSI</literal>, <literal>32BUI</literal>,
+                        <literal>16BF</literal>, <literal>32BF</literal>, or <literal>64BF</literal>.
+                        Output rasters preserve the input geotransform, SRID, dimensions, pixel
+                        types, unselected bands, and NODATA flags/values verbatim. Integer outputs
+                        are rounded and clamped to the pixel type range and shifted by ±1 LSB when a
+                        valid output would otherwise equal the declared NODATA value; floating-point
+                        outputs are clamped to type bounds and shifted slightly away from the
+                        NODATA value when needed to avoid collision under PostGIS floating-point
+                        NODATA comparison tolerance. If no valid overlap pixels exist, an exact copy of
+                        <varname>rast</varname> is returned (inactive NODATA marker payloads follow
+                        PostGIS <function>rt_raster_clone()</function> normalization). For very large overlaps exceeding
+                        1,000,000 valid sample pairs, <literal>'linear'</literal> and
+                        <literal>'histogram'</literal> use deterministic strided subsampling to
+                        bound memory usage.
+                    </para>
+                    <para>
+                        Returns <literal>NULL</literal> if <varname>rast</varname>,
+                        <varname>ref</varname>, or <varname>method</varname> is
+                        <literal>NULL</literal>. Raises an error on SRID mismatch, unknown method,
+                        invalid <varname>bands</varname>, non-invertible <varname>ref</varname>
+                        geotransform, out-db selected bands, or unsupported selected pixel types.
+                    </para>
+
+                    <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+                </refsection>
+
+                <refsection>
+                    <title>Examples</title>
+                    <para>
+                        Dequantize a Batumi airplane-window photo to <literal>16BUI</literal> with
+                        <xref linkend="RT_ST_Dequantize"/>, orthorectify it live with
+                        <xref linkend="RT_ST_Orthorectify"/> (producing 7 bands: RGB plus four
+                        quality bands including <literal>slant_range</literal> as band 7), apply
+                        range-guided <xref linkend="RT_ST_Dehaze"/> along band 7, reattach the four
+                        quality bands, and normalize in <literal>16BUI</literal> against Copernicus
+                        Sentinel-2 L2A imagery scaled to <literal>16BUI</literal>. Omitting
+                        <varname>bands</varname> normalizes bands 1–3 and preserves bands 4–7
+                        verbatim; conversion back to <literal>8BUI</literal> happens only for final
+                        <xref linkend="RT_ST_AsPNG"/> output so 16-bit precision is preserved
+                        end-to-end.
+                    </para>
+                    <programlisting language="sql" role="example-test"><![CDATA[WITH s2_16 AS MATERIALIZED (
+    SELECT ST_MapAlgebra(
+               ARRAY[ST_Clip(
+                   :visual_fixture_batumi_sentinel2_rgb,
+                   ST_MakeEnvelope(715000, 4639000, 742000, 4662000, 32637),
+                   0,
+                   true
+               )],
+               '16BUI',
+               ARRAY[
+                   'CASE WHEN [rast1.1] = 0 THEN 0 ELSE [rast1.1] * 257 END',
+                   'CASE WHEN [rast1.2] = 0 THEN 0 ELSE [rast1.2] * 257 END',
+                   'CASE WHEN [rast1.3] = 0 THEN 0 ELSE [rast1.3] * 257 END'
+               ],
+               ARRAY[0, 0, 0]::double precision[]
+           ) AS base
+), ortho_raw AS MATERIALIZED (
+    SELECT ST_Orthorectify(
+               ST_Dequantize(:visual_fixture_batumi_window_photo, '16BUI'),
+               :visual_fixture_batumi_gebco,
+               ST_SetSRID(ST_MakePoint(733136.898, 4639742.404, 3090.733), 32637),
+               342.84, -27.2644, 2253.1837, -3.8429,
+               80.0, 72.0, 'bilinear', 1, true, true
+           ) AS img
+), ortho AS MATERIALIZED (
+    SELECT ST_AddBand(
+               ST_Dehaze(ST_Band(img, ARRAY[1,2,3]), 0.95, 0.10, 15, img, 7),
+               ARRAY[ST_Band(img, 4), ST_Band(img, 5), ST_Band(img, 6), ST_Band(img, 7)]
+           ) AS img
+    FROM ortho_raw
+), variants AS (
+    SELECT 1 AS ord, 'Sentinel-2 base' AS title, s2_16.base AS rast
+    FROM s2_16
+    UNION ALL
+    SELECT 2, 'Unnormalized ortho',
+           (SELECT ST_Composite(l.r, 'over' ORDER BY l.z)
+            FROM (VALUES (1, s2_16.base), (2, ST_Band(o.img, ARRAY[1,2,3]))) AS l(z, r))
+    FROM s2_16, ortho o
+    UNION ALL
+    SELECT 3, 'Linear (Huber RMA)',
+           (SELECT ST_Composite(l.r, 'over' ORDER BY l.z)
+            FROM (VALUES (1, s2_16.base),
+                         (2, ST_Band(ST_RadiometricNormalize(o.img, s2_16.base, 'linear'), ARRAY[1,2,3]))) AS l(z, r))
+    FROM s2_16, ortho o
+    UNION ALL
+    SELECT 4, 'Histogram (CDF)',
+           (SELECT ST_Composite(l.r, 'over' ORDER BY l.z)
+            FROM (VALUES (1, s2_16.base),
+                         (2, ST_Band(ST_RadiometricNormalize(o.img, s2_16.base, 'histogram'), ARRAY[1,2,3]))) AS l(z, r))
+    FROM s2_16, ortho o
+)
+SELECT title,
+       ST_AsPNG(
+           ST_MapAlgebra(
+               ARRAY[rast],
+               '8BUI',
+               ARRAY[
+                   'CASE WHEN [rast1.1] IS NULL THEN 0 ELSE GREATEST(1, round([rast1.1] / 257.0)) END',
+                   'CASE WHEN [rast1.2] IS NULL THEN 0 ELSE GREATEST(1, round([rast1.2] / 257.0)) END',
+                   'CASE WHEN [rast1.3] IS NULL THEN 0 ELSE GREATEST(1, round([rast1.3] / 257.0)) END'
+               ],
+               ARRAY[0, 0, 0]::double precision[]
+           )
+       ) AS image
+FROM variants
+ORDER BY ord;]]></programlisting>
+                    <screen xml:id="visual-st-radiometricnormalize-batumi" role="visual-primary"> title               | image
+---------------------+-----------------------------
+ Sentinel-2 base     | PNG image, 376 x 319 pixels
+ Unnormalized ortho  | PNG image, 376 x 319 pixels
+ Linear (Huber RMA)  | PNG image, 376 x 319 pixels
+ Histogram (CDF)     | PNG image, 376 x 319 pixels
+(4 rows)</screen>
+
+                    <para>Normalize only band 2 with <literal>'mean_std'</literal> while preserving band 1 verbatim.</para>
+                    <programlisting language="sql">WITH src AS (
+    SELECT ST_SetValues(
+               ST_SetValues(
+                   ST_AddBand(
+                       ST_AddBand(ST_MakeEmptyRaster(4, 1, 0, 0, 1, -1, 0, 0, 0), '8BUI'::text, 0, 0),
+                       '8BUI'::text, 0, 0),
+                   1, 1, 1, ARRAY[[10, 20, 30, 40]]::double precision[][]),
+               2, 1, 1, ARRAY[[10, 20, 30, 40]]::double precision[][]) AS r
+), ref AS (
+    SELECT ST_SetValues(
+               ST_SetValues(
+                   ST_AddBand(
+                       ST_AddBand(ST_MakeEmptyRaster(4, 1, 0, 0, 1, -1, 0, 0, 0), '8BUI'::text, 0, 0),
+                       '8BUI'::text, 0, 0),
+                   1, 1, 1, ARRAY[[50, 70, 90, 110]]::double precision[][]),
+               2, 1, 1, ARRAY[[30, 50, 70, 90]]::double precision[][]) AS r
+), norm AS (
+    SELECT ST_RadiometricNormalize(src.r, ref.r, 'mean_std', ARRAY[2]) AS r
+    FROM src, ref
+)
+SELECT ST_DumpValues(r, 1, false) AS band1,
+       ST_DumpValues(r, 2, false) AS band2
+FROM norm;</programlisting>
+<screen role="text-primary">      band1       |      band2
+------------------+------------------
+ {{10,20,30,40}}  | {{30,50,70,90}}</screen>
+                </refsection>
+
+                <refsection>
+                    <title>See Also</title>
+                    <para>
+                        <xref linkend="RT_ST_Dehaze"/>,
+                        <xref linkend="RT_ST_Orthorectify"/>,
+                        <xref linkend="RT_ST_Composite"/>,
+                        <xref linkend="RT_ST_Resample"/>,
+                        <xref linkend="RT_ST_Histogram"/>,
+                        <xref linkend="RT_ST_SummaryStats"/>,
+                        <xref linkend="RT_ST_MapAlgebra_expr"/>
                     </para>
                 </refsection>
             </refentry>
@@ -15785,7 +16423,7 @@ FROM rc;
                 <refsection>
                     <title>Description</title>
 
-                    <para>Returns the union of a set of raster tiles, two raster values, or an array of raster tiles into a single raster composed of at least one band.  The resulting raster's extent is the extent of all input rasters.  In the case of intersection, the resulting value is defined by <varname>uniontype</varname> which is one of the following: LAST (default), FIRST, MIN, MAX, COUNT, SUM, MEAN, RANGE.</para>
+                    <para>Returns the union of a set of raster tiles, two raster values, or an array of raster tiles into a single raster composed of at least one band.  The resulting raster's extent is the extent of all input rasters.  In the case of intersection, the resulting value is defined by <varname>uniontype</varname> which is one of the following: LAST (default), FIRST, MIN, MAX, COUNT, SUM, MEAN, RANGE, MEDIAN, STDDEV.</para>
                     <para>The two-raster variant uses <literal>LAST</literal> for all bands.
                     Where both rasters have a value, the value in <varname>rast2</varname> wins.
                     For other union types, pass an array to the <type>raster[]</type> variant,
@@ -15809,6 +16447,23 @@ FROM rc;
                     removes the marker when every pixel has a value. If gaps remain,
                     it may use a wider pixel type to keep the gaps distinct from valid pixels.</para>
 
+                    <para>For <literal>MEDIAN</literal> and <literal>STDDEV</literal>,
+                    the output band is always double precision (<literal>64BF</literal>)
+                    and excludes NoData pixels.
+                    <literal>MEDIAN</literal> computes the exact per-pixel median of all
+                    non-NoData values across overlapping rasters; for an even number of
+                    values it returns the mean of the two middle values.
+                    <literal>STDDEV</literal> computes the population standard deviation
+                    (<literal>sqrt(sum((x - mean)^2) / n)</literal>) using Welford's
+                    streaming online algorithm in O(1) memory per pixel, returning
+                    <literal>0</literal> when a pixel has only a single valid input.
+                    Both types support parallel aggregation: <literal>STDDEV</literal>
+                    combines partial states with Chan's parallel variance formula, while
+                    <literal>MEDIAN</literal> concatenates per-pixel sample arrays.
+                    If all inputs at a pixel are NoData, the output pixel is NoData
+                    (using <literal>NaN</literal> when available, or an unused finite
+                    marker if a valid pixel is <literal>NaN</literal>).</para>
+
                     <note>
                       <para>In order for rasters to be unioned, they must all have the same alignment.  Use <xref linkend="RT_ST_SameAlignment"/> and <xref linkend="RT_ST_NotSameAlignmentReason"/> for more details and help. One way to fix alignment issues is to use <xref linkend="RT_ST_Resample"/> and use the same reference raster for alignment.</para>
                     </note>
@@ -15820,6 +16475,7 @@ FROM rc;
                     <para role="enhanced" conformance="2.1.0">Enhanced: 2.1.0 ST_Union(rast, uniontype) (variant 4) unions all bands of all input rasters.</para>
                     <para role="availability" conformance="3.8.0">Availability: 3.8.0 ST_Union(rast1, rast2) and ST_Union(rasters, uniontype) variants were introduced.</para>
                     <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 Aggregate variants support parallel execution across workers. Add <literal>ORDER BY</literal> inside the aggregate call when deterministic <literal>FIRST</literal> or <literal>LAST</literal> ordering is required; parallel worker partial states are limited to PostgreSQL's 1 GB <type>bytea</type> serialization limit.</para>
+                    <para role="enhanced" conformance="3.8.0">Enhanced: 3.8.0 Added <literal>MEDIAN</literal> and <literal>STDDEV</literal> union types.</para>
                 </refsection>
                 <refsection>
                     <title>Examples</title>
@@ -17972,6 +18628,765 @@ FROM dems;</programlisting>
                 </refsection>
             </refentry>
 
+            <refentry xml:id="RT_ST_Dequantize">
+                <refnamediv>
+                    <refname>ST_Dequantize</refname>
+                    <refpurpose>Reconstructs continuous sub-code values from a quantized integer raster while preserving original rounding intervals and sharp edges.</refpurpose>
+                </refnamediv>
+
+                <refsynopsisdiv>
+                    <funcsynopsis>
+                        <funcprototype>
+                            <funcdef>raster <function>ST_Dequantize</function></funcdef>
+                            <paramdef><type>raster </type> <parameter>rast</parameter></paramdef>
+                            <paramdef choice="opt"><type>text </type> <parameter>pixeltype=32BF</parameter></paramdef>
+                            <paramdef choice="opt"><type>raster </type> <parameter>protect=NULL</parameter></paramdef>
+                        </funcprototype>
+                    </funcsynopsis>
+                </refsynopsisdiv>
+
+                <refsection>
+                    <title>Description</title>
+
+                    <para>Reconstructs smooth sub-code values on integer rasters without blurring sharp discontinuities. Every valid reconstructed sample stays strictly inside its original integer rounding interval (<literal>(q - 0.5, q + 0.5)</literal> in original code units) so rounding back reproduces the exact source code.</para>
+
+                    <para>The algorithm is deterministic fixed-point integer arithmetic: it builds a 4-connected graph of valid cardinal neighbors differing by at most 1 code (jointly across all three RGB channels for RGB/RGBA inputs), pins both endpoints of every jump of 2 or more codes as well as every valid nonzero <varname>protect</varname> pixel, initializes equal-value terraces with two multi-source geodesic BFS passes, leaves connected free components spanning fewer than 3 consecutive code levels (counting adjacent pinned boundary samples) untouched, and runs two simultaneous projected Jacobi relaxation passes.</para>
+
+                    <itemizedlist>
+                        <listitem><para><varname>rast</varname>: In-db raster with one band (<literal>8BUI</literal>, <literal>16BSI</literal>, or <literal>16BUI</literal>) or three/four bands sharing <literal>8BUI</literal> or <literal>16BUI</literal> (RGB or RGBA). Out-db bands are rejected.</para></listitem>
+                        <listitem><para><varname>pixeltype</varname> (default <literal>32BF</literal>): Output pixel type, case-insensitive. Supported conversions: single-band <literal>8BUI</literal>/<literal>16BSI</literal>/<literal>16BUI</literal> and 3-band RGB or 4-band RGBA <literal>8BUI</literal>/<literal>16BUI</literal> to <literal>32BF</literal> (preserving original code units, clamped near <literal>65535</literal> so float32 stays strictly inside <literal>(q - 0.5, q + 0.5)</literal>); single-band <literal>8BUI</literal> to <literal>16BUI</literal>; and 3-band RGB or 4-band RGBA <literal>8BUI</literal> to <literal>16BUI</literal> using exact full-range <literal>×257</literal> scaling (<literal>0→0</literal>, <literal>1→257</literal>, <literal>128→32896</literal>, <literal>255→65535</literal>). On RGBA inputs, band 4 (alpha) is copied verbatim as <literal>32BF</literal> or scaled by <literal>×257</literal> as <literal>16BUI</literal> with no inferred fractional opacity.</para></listitem>
+                        <listitem><para><varname>protect</varname> (default <literal>NULL</literal>): Optional single-band in-db mask raster sharing exact width, height, SRID, and signed affine geotransform with <varname>rast</varname>. Every valid nonzero mask pixel is pinned to its original code. To keep derivative products such as <xref linkend="RT_ST_Slope"/> or <xref linkend="RT_ST_HillShade"/> unchanged along a known shoreline or semantic contour, supply a mask expanded by 1 pixel.</para></listitem>
+                    </itemizedlist>
+
+                    <para>Georeferencing, dimensions, and NODATA masks are preserved; NODATA acts as a hard barrier and is never propagated across. For <literal>8BUI</literal> to <literal>16BUI</literal>, integer NODATA sentinels in <literal>[0, 255]</literal> map to <literal>257 × nodata</literal> with no valid-value collision.</para>
+
+                    <note><para><function>ST_Dequantize</function> is a raster-local operation. Because geodesic distance propagation spans entire connected terraces, processing tiled rasters independently can produce seams along tile boundaries; reconstruct an enlarged working extent with overlap before clipping back to final tiles.</para></note>
+
+                    <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+                </refsection>
+
+                <refsection>
+                    <title>Examples</title>
+                    <para>Compare <xref linkend="RT_ST_HillShade"/> before and after <function>ST_Dequantize</function> on a gentle 80×60 upland basin crop (1787–1851 m, 108 m pixels) of the <literal>batumi_gebco.tif</literal> DEM with vertical exaggeration (<literal>scale = 0.02</literal>) so 1 m integer staircasing is clearly visible. Dequantization smooths the diagonal banding across the basin floor while preserving sharp ridge and valley edges.</para>
+                    <programlisting language="sql"><![CDATA[
+WITH dem AS MATERIALIZED (
+    SELECT ST_Clip(
+        :visual_fixture_batumi_gebco,
+        ST_MakeEnvelope(
+            ST_RasterToWorldCoordX(:visual_fixture_batumi_gebco, 1401, 931),
+            ST_RasterToWorldCoordY(:visual_fixture_batumi_gebco, 1401, 991),
+            ST_RasterToWorldCoordX(:visual_fixture_batumi_gebco, 1481, 931),
+            ST_RasterToWorldCoordY(:visual_fixture_batumi_gebco, 1401, 931),
+            ST_SRID(:visual_fixture_batumi_gebco)
+        ),
+        true
+    ) AS r
+), panels AS (
+    SELECT 1 AS ord, 'ST_HillShade(dem)' AS title,
+           ST_Resize(
+               ST_SetBandNoDataValue(ST_HillShade(r, 1, '8BUI', 315.0, 30.0, 255.0, 0.02), 1, NULL),
+               320, 240, 'NearestNeighbor'
+           ) AS img
+    FROM dem
+    UNION ALL
+    SELECT 2, 'ST_HillShade(ST_Dequantize(dem))',
+           ST_Resize(
+               ST_SetBandNoDataValue(ST_HillShade(ST_Dequantize(r), 1, '8BUI', 315.0, 30.0, 255.0, 0.02), 1, NULL),
+               320, 240, 'NearestNeighbor'
+           ) AS img
+    FROM dem
+)
+SELECT title, ST_AsPNG(img) AS image
+FROM panels
+ORDER BY ord;
+]]></programlisting>
+                    <screen xml:id="visual-st-dequantize-hillshade" role="visual-primary"> title                           | image
+---------------------------------+-----------------------------
+ ST_HillShade(dem)               | PNG image, 320 x 240 pixels
+ ST_HillShade(ST_Dequantize(dem)) | PNG image, 320 x 240 pixels
+(2 rows)</screen>
+
+                    <para>When preparing an 8-bit photograph for resampling and downstream processing, dequantize to <literal>16BUI</literal> first and pass an interpolating kernel to <xref linkend="RT_ST_Resize"/>:</para>
+                    <programlisting language="sql" role="requires-external-state"><![CDATA[
+SELECT ST_Resize(
+    ST_Dequantize(photo, '16BUI'),
+    2250, 3000, 'Bilinear'
+)
+FROM photos;
+]]></programlisting>
+                </refsection>
+
+                <refsection>
+                    <title>See Also</title>
+                    <para>
+                        <xref linkend="RT_ST_HillShade"/>,
+                        <xref linkend="RT_ST_Slope"/>,
+                        <xref linkend="RT_ST_Contour"/>,
+                        <xref linkend="RT_ST_Resize"/>
+                    </para>
+                </refsection>
+            </refentry>
+
+            <refentry xml:id="RT_ST_CameraFromMetadata">
+                <refnamediv>
+                    <refname>ST_CameraFromMetadata</refname>
+                    <refpurpose>Parse camera position, orientation, focal length, and horizontal-flip state from EXIF/XMP jsonb metadata.</refpurpose>
+                </refnamediv>
+
+                <refsynopsisdiv>
+                    <funcsynopsis>
+                        <funcprototype>
+                            <funcdef>record <function>ST_CameraFromMetadata</function></funcdef>
+                            <paramdef><type>jsonb </type> <parameter>metadata</parameter></paramdef>
+                            <paramdef choice="opt"><type>raster </type> <parameter>rast</parameter> <initializer>NULL</initializer></paramdef>
+                            <paramdef choice="opt"><type>raster </type> <parameter>dsm</parameter> <initializer>NULL</initializer></paramdef>
+                            <paramdef choice="opt"><type>integer </type> <parameter>dsm_band</parameter> <initializer>1</initializer></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>altitude_offset</parameter> <initializer>0.0</initializer></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>yaw_override</parameter> <initializer>NULL</initializer></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>pitch_override</parameter> <initializer>NULL</initializer></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>roll_override</parameter> <initializer>NULL</initializer></paramdef>
+                            <paramdef choice="opt"><type>geometry </type> <parameter>camera_pos_override</parameter> <initializer>NULL</initializer></paramdef>
+                        </funcprototype>
+                    </funcsynopsis>
+                </refsynopsisdiv>
+
+                <refsection>
+                    <title>Description</title>
+                    <para>
+                        Extracts camera pose and intrinsic parameters from a GDAL
+                        <type>jsonb</type> metadata object or a complete
+                        <command>gdalinfo -json</command> document, returning a record with
+                        fields <varname>camera_pos</varname> (<type>geometry</type>,
+                        <varname>POINT Z</varname>), <varname>yaw</varname>,
+                        <varname>pitch</varname>, <varname>roll</varname>,
+                        <varname>focal_length</varname> (in pixels), and
+                        <varname>flip_x</varname> (<type>boolean</type>).
+                        For each EXIF tag it looks first at the metadata root, then in the
+                        <literal>EXIF</literal> domain, then in the default
+                        (<literal>''</literal>) domain, so flat and nested tags can be mixed.
+                        XMP packets come from <literal>xml:XMP</literal>, with
+                        <literal>XMP</literal> or the default domain as fallbacks.
+                    </para>
+                    <para>
+                        Three call levels are supported:
+                    </para>
+                    <itemizedlist>
+                        <listitem><para><literal>ST_CameraFromMetadata(metadata)</literal>:
+                        returns <varname>camera_pos</varname> in <literal>EPSG:4326</literal>
+                        with altitude in meters, true-north compass <varname>yaw</varname>,
+                        <varname>pitch</varname>, <varname>roll</varname>,
+                        <varname>focal_length</varname> (from
+                        <literal>drone-dji:CalibratedFocalLength</literal> or
+                        <literal>EXIF_FocalLength</literal> with
+                        <literal>EXIF_FocalPlaneXResolution</literal>, or
+                        <literal>NULL</literal> when only
+                        <literal>EXIF_FocalLengthIn35mmFilm</literal> or no focal length tag is
+                        present), and <varname>flip_x</varname>.</para></listitem>
+                        <listitem><para><literal>ST_CameraFromMetadata(metadata, rast)</literal>:
+                        additionally uses <varname>rast</varname>'s dimensions to resolve
+                        <literal>EXIF_FocalLengthIn35mmFilm</literal> via the 35 mm diagonal
+                        formula and to apply the HEIC pre-rotation guard for
+                        <literal>EXIF_Orientation</literal> values 5 through 8 when a
+                        rectangular image matches swapped
+                        <literal>EXIF_PixelYDimension</literal> and
+                        <literal>EXIF_PixelXDimension</literal>.</para></listitem>
+                        <listitem><para><literal>ST_CameraFromMetadata(metadata, rast, dsm, ...)</literal>:
+                        validates that <varname>dsm</varname> uses a projected CRS with linear
+                        horizontal units, resolves <literal>drone-dji:RelativeAltitude</literal>
+                        against <varname>dsm</varname> (<varname>dsm_band</varname>) when
+                        absolute altitude is absent, converts altitudes and
+                        <varname>altitude_offset</varname> to the DSM's linear units, transforms
+                        <varname>camera_pos</varname> into the DSM's SRID, and converts
+                        true-north metadata heading to projected grid <varname>yaw</varname> via
+                        geodesic <xref linkend="ST_Project"/>.</para></listitem>
+                    </itemizedlist>
+                    <para>
+                        Camera position comes from DJI XMP decimal coordinates (including
+                        <literal>drone-dji:GpsLongtitude</literal>) or EXIF GPS degrees,
+                        minutes and seconds. Altitude comes from XMP
+                        <literal>AbsoluteAltitude</literal>, EXIF <literal>GPSAltitude</literal>,
+                        or (when <varname>dsm</varname> is supplied) the DSM elevation at the
+                        camera position plus XMP <literal>RelativeAltitude</literal>.
+                        <varname>altitude_offset</varname> adjusts metadata-derived altitude and
+                        does not apply when <varname>camera_pos_override</varname> is given.
+                    </para>
+                    <para>
+                        Attitude comes from DJI XMP <literal>Gimbal*</literal> or Pix4D/ODM
+                        <literal>Camera:*</literal> tags, with EXIF
+                        <literal>GPSImgDirection</literal> as a yaw fallback (magnetic north
+                        <literal>EXIF_GPSImgDirectionRef='M'</literal> requires an explicit
+                        <varname>yaw_override</varname>). Pix4D's nadir pitch of 0° becomes
+                        -90°. The optional <varname>yaw_override</varname>,
+                        <varname>pitch_override</varname>, and
+                        <varname>roll_override</varname> replace metadata angles independently.
+                        <literal>EXIF_Orientation</literal> adjusts <varname>roll</varname> and
+                        sets <varname>flip_x</varname> for mirrored orientations
+                        (<literal>2</literal>, <literal>4</literal>, <literal>5</literal>,
+                        <literal>7</literal>).
+                    </para>
+                    <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+                </refsection>
+
+                <refsection>
+                    <title>Examples</title>
+                    <programlisting language="sql"><![CDATA[
+SELECT ST_AsText(c.camera_pos), c.yaw, c.pitch, c.roll,
+       round(c.focal_length::numeric, 1) AS focal_length, c.flip_x
+FROM ST_CameraFromMetadata(
+    '{"drone-dji:GpsLatitude":"+53.86",
+      "drone-dji:GpsLongitude":"+27.58",
+      "drone-dji:AbsoluteAltitude":"+120.0",
+      "drone-dji:GimbalYawDegree":"45.0",
+      "drone-dji:GimbalPitchDegree":"-60.0",
+      "drone-dji:GimbalRollDegree":"0.0",
+      "drone-dji:CalibratedFocalLength":"2500.0"}'::jsonb
+) AS c;
+]]></programlisting>
+                    <screen><![CDATA[         st_astext         | yaw | pitch | roll | focal_length | flip_x
+---------------------------+-----+-------+------+--------------+--------
+ POINT Z (27.58 53.86 120) |  45 |   -60 |    0 |       2500.0 | f]]></screen>
+                </refsection>
+
+                <refsection>
+                    <title>See Also</title>
+                    <para>
+                        <xref linkend="RT_ST_Orthorectify"/>,
+                        <xref linkend="ST_Project"/>
+                    </para>
+                </refsection>
+            </refentry>
+
+            <refentry xml:id="RT_ST_Orthorectify">
+                <refnamediv>
+                    <refname>ST_Orthorectify</refname>
+                    <refpurpose>Project a perspective camera or drone image onto a DSM using camera pose or EXIF/XMP metadata.</refpurpose>
+                </refnamediv>
+
+                <refsynopsisdiv>
+                    <funcsynopsis>
+                        <funcprototype>
+                            <funcdef>raster <function>ST_Orthorectify</function></funcdef>
+                            <paramdef><type>raster </type> <parameter>rast</parameter></paramdef>
+                            <paramdef><type>raster </type> <parameter>dsm</parameter></paramdef>
+                            <paramdef><type>geometry </type> <parameter>camera_pos</parameter></paramdef>
+                            <paramdef><type>double precision </type> <parameter>yaw</parameter></paramdef>
+                            <paramdef><type>double precision </type> <parameter>pitch</parameter></paramdef>
+                            <paramdef><type>double precision </type> <parameter>focal_length</parameter></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>roll</parameter> <initializer>0.0</initializer></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>max_pixel_size</parameter> <initializer>10.0</initializer></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>pixel_size</parameter> <initializer>NULL</initializer></paramdef>
+                            <paramdef choice="opt"><type>text </type> <parameter>algorithm</parameter> <initializer>'bilinear'</initializer></paramdef>
+                            <paramdef choice="opt"><type>integer </type> <parameter>dsm_band</parameter> <initializer>1</initializer></paramdef>
+                            <paramdef choice="opt"><type>boolean </type> <parameter>check_occlusion</parameter> <initializer>true</initializer></paramdef>
+                            <paramdef choice="opt"><type>boolean </type> <parameter>include_quality_bands</parameter> <initializer>false</initializer></paramdef>
+                        </funcprototype>
+                        <funcprototype>
+                            <funcdef>raster <function>ST_Orthorectify</function></funcdef>
+                            <paramdef><type>raster </type> <parameter>rast</parameter></paramdef>
+                            <paramdef><type>raster </type> <parameter>dsm</parameter></paramdef>
+                            <paramdef><type>jsonb </type> <parameter>metadata</parameter></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>max_pixel_size</parameter> <initializer>10.0</initializer></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>pixel_size</parameter> <initializer>NULL</initializer></paramdef>
+                            <paramdef choice="opt"><type>text </type> <parameter>algorithm</parameter> <initializer>'bilinear'</initializer></paramdef>
+                            <paramdef choice="opt"><type>integer </type> <parameter>dsm_band</parameter> <initializer>1</initializer></paramdef>
+                            <paramdef choice="opt"><type>boolean </type> <parameter>check_occlusion</parameter> <initializer>true</initializer></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>altitude_offset</parameter> <initializer>0.0</initializer></paramdef>
+                            <paramdef choice="opt"><type>boolean </type> <parameter>include_quality_bands</parameter> <initializer>false</initializer></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>yaw</parameter> <initializer>NULL</initializer></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>pitch</parameter> <initializer>NULL</initializer></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>roll</parameter> <initializer>NULL</initializer></paramdef>
+                            <paramdef choice="opt"><type>geometry </type> <parameter>camera_pos</parameter> <initializer>NULL</initializer></paramdef>
+                        </funcprototype>
+                    </funcsynopsis>
+                </refsynopsisdiv>
+
+                <refsection>
+                    <title>Description</title>
+                    <para>
+                        Orthorectifies a perspective image <varname>rast</varname> onto a digital surface model
+                        <varname>dsm</varname> (which must use a projected CRS whose horizontal units match
+                        altitude) by inverse projection from DSM cells into camera coordinates.
+                        Projection operates in the DSM's planar (X, Y, Z) Euclidean space, so use a locally
+                        conformal metric CRS (such as the local UTM zone) for accurate pitch and focal
+                        geometry rather than strongly scale-distorted global projections.
+                        All bands and pixel types of <varname>rast</varname> are preserved; cells outside the
+                        image frame, behind the camera, back-facing, occluded by foreground terrain (when
+                        <varname>check_occlusion</varname> is true), or coarser than
+                        <varname>max_pixel_size</varname> are masked to NODATA.
+                    </para>
+                    <para>
+                        When <varname>include_quality_bands</varname> is true, four
+                        <literal>32BF</literal> bands with NODATA <literal>-1</literal>
+                        follow the <literal>N</literal> source bands:
+                    </para>
+                    <itemizedlist>
+                        <listitem><para><literal>N+1</literal>, <varname>gsd_perp_m</varname>, is the
+                        smaller principal ground sampling distance.</para></listitem>
+                        <listitem><para><literal>N+2</literal>, <varname>gsd_para_m</varname>, is the
+                        larger principal ground sampling distance.</para></listitem>
+                        <listitem><para><literal>N+3</literal>, <varname>off_normal_deg</varname>, is the
+                        angle between the ray from the surface to the camera and the upward local
+                        surface normal, from 0° (normal incidence) to 90° (grazing incidence).</para></listitem>
+                        <listitem><para><literal>N+4</literal>, <varname>slant_range</varname>, is the
+                        Euclidean distance from the camera center to the intersected ground surface,
+                        in the common horizontal/vertical DSM linear units (independent of local
+                        surface tilt). This band can be passed directly to
+                        <xref linkend="RT_ST_Dehaze"/>
+                        (<literal>range_rast =&gt; ..., range_band =&gt; N+4</literal>) for
+                        range-guided atmospheric removal; for coastal DEMs that include negative
+                        bathymetry beneath the sea surface, clamp the DSM with
+                        <literal>GREATEST(z, 0)</literal> before orthorectifying so water rays
+                        terminate at sea level instead of the seafloor.</para></listitem>
+                    </itemizedlist>
+                    <para>
+                        The two ground sampling distances are the singular values of the local
+                        mapping from source image pixels to the full 3D surface tangent plane, and
+                        <varname>slant_range</varname> uses the same DSM linear units (meters for
+                        a metric DSM).
+                    </para>
+                    <para>
+                        Camera orientation follows common drone/EXIF conventions:
+                        <varname>yaw</varname> is degrees clockwise from North (+Y);
+                        <varname>pitch</varname> is degrees from horizontal (<literal>-90</literal> nadir straight down,
+                        <literal>0</literal> horizon, <literal>+90</literal> straight up);
+                        <varname>roll</varname> is degrees clockwise around the optical axis.
+                        <varname>focal_length</varname> is in source image pixels.
+                        <varname>camera_pos</varname> must be a 3D <varname>POINT Z</varname>; if its SRID
+                        differs from <varname>dsm</varname>, XY coordinates are transformed while preserving Z.
+                    </para>
+                    <para>
+                        The larger principal ground sampling distance determines
+                        <varname>max_pixel_size</varname> masking. The threshold defaults to
+                        <literal>10.0</literal> in DSM linear units per source pixel and prevents
+                        runaway output extents near the horizon. Pass <literal>NULL</literal> to
+                        disable the threshold. When <varname>pixel_size</varname> is
+                        <literal>NULL</literal>, the output aligns to the native
+                        <varname>dsm</varname> grid.
+                    </para>
+                    <para>
+                        The <type>jsonb</type> overload delegates metadata parsing to
+                        <xref linkend="RT_ST_CameraFromMetadata"/>, passing
+                        <varname>metadata</varname>, <varname>rast</varname>,
+                        <varname>dsm</varname>, <varname>dsm_band</varname>,
+                        <varname>altitude_offset</varname>, and the optional pose overrides
+                        (<varname>yaw</varname>, <varname>pitch</varname>,
+                        <varname>roll</varname>, <varname>camera_pos</varname>), and then
+                        requires a positive <varname>focal_length</varname>.
+                    </para>
+                    <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+                </refsection>
+
+                <refsection>
+                    <title>Examples</title>
+                    <para>
+                        Load overlapping RGB photos as one raster per frame. The
+                        pending <option>-m</option> loader option stores a <type>jsonb</type>
+                        metadata column that can be passed directly to
+                        <function>ST_Orthorectify</function>.
+                        This example assumes the metadata (for example loaded with
+                        <command>raster2pgsql</command> <option>-m</option>, provided by the
+                        raster metadata column option) supplies the camera pose and focal
+                        length and that <varname>public.site_dsm</varname> contains one raster
+                        in a locally conformal metric CRS with elevations in meters and the
+                        same vertical datum as the camera altitudes.
+                    </para>
+                    <programlisting language="bash">set -o pipefail
+raster2pgsql -m metadata frame1.jpg frame2.jpg public.drone_photos |
+  psql -v ON_ERROR_STOP=1 -d gisdb</programlisting>
+                    <para>
+                        This self-contained example compares a flat EXIF tag with the same
+                        tag in a GDAL-style nested domain. Both calls project the same image;
+                        the result reports whether they have valid pixels and match.
+                    </para>
+                    <programlisting language="sql"><![CDATA[
+WITH scene AS (
+    SELECT ST_AddBand(ST_MakeEmptyRaster(40, 30, 0, 0, 1),
+                      1, '8BUI', 99, 0) AS src,
+           ST_AddBand(ST_MakeEmptyRaster(40, 40, 538106, 5968140, 2, -2, 0, 0, 32635),
+                      1, '32BF', 80, -9999) AS dsm
+), projected AS (
+    SELECT ST_Orthorectify(src, dsm,
+               '{"EXIF_FocalLengthIn35mmFilm":"50"}'::jsonb,
+               yaw => 0, pitch => -90, roll => 0,
+               camera_pos => ST_SetSRID(ST_MakePoint(538146, 5968100, 120), 32635)) AS flat,
+           ST_Orthorectify(src, dsm,
+               '{"EXIF":{"EXIF_FocalLengthIn35mmFilm":"50"}}'::jsonb,
+               yaw => 0, pitch => -90, roll => 0,
+               camera_pos => ST_SetSRID(ST_MakePoint(538146, 5968100, 120), 32635)) AS nested
+    FROM scene
+)
+SELECT ST_Count(flat) > 0 AS has_pixels,
+       ST_AsBinary(flat) = ST_AsBinary(nested) AS same_result
+FROM projected;
+]]></programlisting>
+                    <para>
+                        Project both photos onto the native DSM grid. At each cell, count
+                        valid RGB observations as <varname>n_obs</varname> and retain all
+                        three channels from the frame with the smallest coarse-axis GSD,
+                        breaking ties by finer-axis GSD, incidence angle, then frame ID.
+                        Choosing one frame avoids the blur a per-channel median can introduce
+                        when frames are slightly misaligned.
+                    </para>
+                    <para>
+                        For 256-pixel Web Mercator tiles, ground resolution at latitude
+                        <literal>lat</literal> is approximately
+                        <literal>2 * pi() * 6378137 * cos(radians(lat)) / (256 * 2^zoom)</literal>
+                        meters per pixel. The mosaic stores the last zoom
+                        <varname>z_max</varname> whose map pixel is at least as large as
+                        both source sampling distances. Outside Web Mercator's latitude
+                        extent, <varname>z_max</varname> is NULL. This is a source-resolution
+                        limit. Use a DSM grid fine enough for the zooms you intend to serve.
+                    </para>
+                    <programlisting language="sql" role="requires-external-state"><![CDATA[
+CREATE TABLE public.ortho_mosaic AS
+WITH ortho AS MATERIALIZED (
+    -- Leave pixel_size unset to align every frame to the DSM.
+    SELECT p.rid, d.rast AS dsm,
+           ST_Orthorectify(p.rast, d.rast, p.metadata,
+                          include_quality_bands => true) AS rast
+    FROM public.drone_photos p CROSS JOIN public.site_dsm d
+),
+origins AS MATERIALIZED (
+    -- Locate the first cell of each nonempty crop on the DSM grid.
+    SELECT o.rid, o.rast, cell.columnx, cell.rowy
+    FROM ortho o
+    CROSS JOIN LATERAL ST_WorldToRasterCoord(o.dsm, ST_PixelAsCentroid(
+        CASE WHEN NOT ST_IsEmpty(o.rast) THEN o.rast END, 1, 1
+    )) AS cell
+    WHERE cell.columnx IS NOT NULL
+),
+samples AS (
+    -- ST_PixelTable omits cells with NODATA in any band.
+    SELECT o.rid, o.columnx + p.x - 1 AS x, o.rowy + p.y - 1 AS y,
+           p.vals[1:3] AS rgb, p.vals[4] AS gsd_perp_m,
+           p.vals[5] AS gsd_para_m, p.vals[6] AS off_normal_deg
+    FROM origins o CROSS JOIN LATERAL ST_PixelTable(ARRAY[o.rast]) AS p
+),
+best AS (
+    -- Count complete observations before keeping one winner per cell.
+    SELECT DISTINCT ON (x, y) samples.*,
+           count(*) OVER (PARTITION BY x, y) AS n_obs
+    FROM samples
+    WHERE gsd_perp_m > 0 AND gsd_para_m > 0
+    ORDER BY x, y, gsd_para_m, gsd_perp_m, off_normal_deg, rid
+),
+located AS (
+    SELECT best.*, ST_PixelAsCentroid(d.rast, x, y) AS geom
+    FROM best CROSS JOIN public.site_dsm d
+)
+-- Solve the ground-resolution inequality for integer zoom.
+SELECT x, y, geom, rid, rgb, gsd_perp_m, gsd_para_m, off_normal_deg, n_obs,
+       CASE WHEN abs(latitude) <= atan(sinh(pi()))
+            THEN floor(ln(2 * pi() * 6378137 * cos(latitude)
+                          / (256 * greatest(gsd_perp_m, gsd_para_m))) / ln(2.0))::integer
+       END AS z_max
+FROM located
+CROSS JOIN LATERAL (SELECT radians(ST_Y(ST_Transform(geom, 4326))) AS latitude) AS ll;
+
+-- Mask cells unsupported at the requested zoom, here 19.
+SELECT x, y, geom, rgb, n_obs, z_max
+FROM public.ortho_mosaic
+WHERE z_max >= 19;
+]]></programlisting>
+                    <para>
+                        Dehaze a real oblique airplane-window photograph with
+                        <xref linkend="RT_ST_Dehaze"/> on the full uncropped frame, then
+                        orthorectify it over Batumi (<literal>EPSG:32637</literal>) onto the
+                        Copernicus/GEBCO DEM with occlusion checking and quality bands enabled.
+                        Because the input image is 3-band RGB, quality bands
+                        <literal>gsd_perp_m</literal>, <literal>gsd_para_m</literal>,
+                        <literal>off_normal_deg</literal>, and <literal>slant_range</literal>
+                        appear at bands 4, 5, 6, and 7 (4-band RGBA inputs shift them to bands
+                        5, 6, 7, and 8). The raw photo is resized to match the map panel height
+                        for display.
+                    </para>
+                    <programlisting language="sql" role="example-test"><![CDATA[WITH dehazed AS MATERIALIZED (
+    SELECT ST_Dehaze(:visual_fixture_batumi_window_photo) AS rast
+),
+ortho AS (
+    SELECT ST_Orthorectify(
+        dehazed.rast,
+        :visual_fixture_batumi_gebco,
+        ST_SetSRID(ST_MakePoint(733136.898, 4639742.404, 3090.733), 32637),
+        342.84, -27.2644, 2253.1837, -3.8429,
+        80.0, 36.0, 'bilinear', 1, true, true
+    ) AS rast
+    FROM dehazed
+),
+bg_crop AS (
+    SELECT ST_Clip(
+        :visual_fixture_batumi_sentinel2_rgb,
+        ST_Expand(ST_Envelope(ortho.rast), 1500.0)
+    ) AS rast
+    FROM ortho
+),
+bg_bright AS (
+    SELECT ST_AddBand(
+        ST_AddBand(
+            ST_MapAlgebra(ST_Band(rast, 1), 1, '8BUI', 'round(255 * power(COALESCE([rast.val], 0) / 255.0, 0.58))'),
+            ST_MapAlgebra(ST_Band(rast, 2), 1, '8BUI', 'round(255 * power(COALESCE([rast.val], 0) / 255.0, 0.58))')
+        ),
+        ST_MapAlgebra(ST_Band(rast, 3), 1, '8BUI', 'round(255 * power(COALESCE([rast.val], 0) / 255.0, 0.58))')
+    ) AS rast
+    FROM bg_crop
+),
+bg_rgb AS (
+    SELECT ST_Clip(
+        ST_Resample(
+            ST_SetBandNoDataValue(
+                ST_SetBandNoDataValue(ST_SetBandNoDataValue(bg_bright.rast, 1, NULL), 2, NULL),
+                3, NULL
+            ),
+            36.0, -36.0,
+            ST_UpperLeftX(ortho.rast), ST_UpperLeftY(ortho.rast),
+            0, 0, 'Bilinear'
+        ),
+        ST_Expand(ST_Envelope(ortho.rast), 650.0)
+    ) AS rast
+    FROM bg_bright, ortho
+),
+fg_rgba AS (
+    SELECT ST_Resample(
+        ST_AddBand(
+            ST_Band(ortho.rast, ARRAY[1, 2, 3]),
+            ST_MapAlgebra(ST_Band(ortho.rast, 4), 1, '8BUI', 'CASE WHEN [rast.val] > 0 THEN 255 ELSE 0 END', 0)
+        ),
+        bg_rgb.rast
+    ) AS rast
+    FROM ortho, bg_rgb
+),
+drape AS (
+    SELECT ST_Composite(rast, 'over' ORDER BY ord) AS rast
+    FROM (
+        SELECT 1 AS ord, bg_rgb.rast FROM bg_rgb
+        UNION ALL
+        SELECT 2 AS ord, fg_rgba.rast FROM fg_rgba
+    ) layers
+)
+SELECT
+    ST_AsPNG(ST_Resize(:visual_fixture_batumi_window_photo, 424, 566, 'Bilinear')) AS "Raw oblique photo",
+    ST_AsPNG(drape.rast) AS "Dehazed & orthorectified over Sentinel-2",
+    ST_AsPNG(ST_ColorMap(ST_Band(ortho.rast, 4), 'pseudocolor')) AS "gsd_perp_m (band 4)",
+    ST_AsPNG(ST_ColorMap(ST_Band(ortho.rast, 6), 'pseudocolor')) AS "off_normal_deg (band 6)"
+FROM ortho, drape;]]></programlisting>
+                    <screen xml:id="visual-st-orthorectify-batumi" role="visual-primary">PNG image, 424 x 566 pixels | PNG image, 319 x 566 pixels | PNG image, 282 x 548 pixels | PNG image, 282 x 548 pixels</screen>
+                </refsection>
+
+                <refsection>
+                    <title>See Also</title>
+                    <para>
+                        <xref linkend="RT_ST_CameraFromMetadata"/>,
+                        <xref linkend="RT_ST_Dehaze"/>,
+                        <xref linkend="RT_ST_Resample"/>,
+                        <xref linkend="RT_ST_CastShadow"/>,
+                        <xref linkend="RT_ST_SkyViewFactor"/>,
+                        <xref linkend="using_raster_dataman"/>
+                    </para>
+                </refsection>
+            </refentry>
+
+            <refentry xml:id="RT_ST_Correlate">
+                <refnamediv>
+                    <refname>ST_Correlate</refname>
+                    <refpurpose>Computes masked subpixel normalized cross-correlation between two raster bands.</refpurpose>
+                </refnamediv>
+
+                <refsynopsisdiv>
+                    <funcsynopsis>
+                        <funcprototype>
+                            <funcdef>table(dx double precision, dy double precision, score double precision, overlap_pixels bigint) <function>ST_Correlate</function></funcdef>
+                            <paramdef><type>raster</type> <parameter>rast1</parameter></paramdef>
+                            <paramdef><type>raster</type> <parameter>rast2</parameter></paramdef>
+                            <paramdef choice="opt"><type>integer</type> <parameter>max_shift</parameter><initializer>16</initializer></paramdef>
+                            <paramdef choice="opt"><type>integer</type> <parameter>band1</parameter><initializer>1</initializer></paramdef>
+                            <paramdef choice="opt"><type>integer</type> <parameter>band2</parameter><initializer>1</initializer></paramdef>
+                        </funcprototype>
+                    </funcsynopsis>
+                </refsynopsisdiv>
+
+                <refsection>
+                    <title>Description</title>
+
+                    <para>Computes masked Normalized Cross-Correlation (NCC) in pixel coordinates
+                    (ignoring georeferencing offsets and scales) between reference band
+                    <varname>band1</varname> of <varname>rast1</varname> and moving band
+                    <varname>band2</varname> of <varname>rast2</varname> over integer pixel shifts
+                    in <literal>[-max_shift, +max_shift]</literal> along X and Y.
+                    Pixels marked as NODATA or containing non-finite values (<literal>NaN</literal>,
+                    <literal>Infinity</literal>) are excluded from the correlation and overlap count.</para>
+
+                    <para>A positive returned shift <literal>(dx, dy)</literal> indicates that features
+                    located at pixel <literal>(x, y)</literal> in <varname>rast1</varname> appear at
+                    <literal>(x + dx, y + dy)</literal> in <varname>rast2</varname>.
+                    Around the best interior integer shift, separable 2D parabolic refinement estimates
+                    subpixel <literal>(dx, dy)</literal> offsets and clamps <literal>score</literal> to
+                    <literal>[-1, 1]</literal>. When <varname>max_shift</varname> is <literal>0</literal>,
+                    only the exact zero-shift correlation is evaluated.</para>
+
+                    <para>Returns one row with <literal>NULL</literal> values for <literal>dx</literal>,
+                    <literal>dy</literal>, and <literal>score</literal> alongside the observed
+                    <literal>overlap_pixels</literal> count when either raster is <literal>NULL</literal>
+                    or empty, when valid overlap is fewer than 4 pixels, or when overlapping pixels have
+                    zero variance. Raises an error if <varname>max_shift</varname> is negative or if
+                    <varname>band1</varname> / <varname>band2</varname> is out of range for a non-empty raster.</para>
+
+                    <note>
+                        <para>For multi-sensor, lighting-invariant, or cross-modal registration where raw
+                        intensities differ nonlinearly, correlate edge magnitudes produced by
+                        <literal>ST_EdgeDetect(r, 'Sobel')</literal> instead of raw band values.</para>
+                    </note>
+
+                    <note>
+                        <para>Applying <literal>(dx, dy)</literal> directly with
+                        <xref linkend="RT_ST_SetUpperLeft"/> is valid for sensor-space burst alignment or
+                        already-orthorectified flat-terrain imagery (such as two satellite scenes). For an
+                        oblique camera frame projected onto terrain with <xref linkend="RT_ST_Orthorectify"/>,
+                        a camera position error casts rays onto the wrong elevation and occlusion geometry;
+                        feed <literal>(-dx * scale_x, -dy * scale_y)</literal> back into the camera position
+                        and re-run <xref linkend="RT_ST_Orthorectify"/> onto the DSM instead of shifting the
+                        projected raster.</para>
+                    </note>
+
+                    <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+                </refsection>
+
+                <refsection>
+                    <title>Examples</title>
+
+                    <para>Recover a simulated <literal>(-864 m E, -360 m N)</literal> camera GPS drift perpendicular to the coastline on a live <xref linkend="RT_ST_Dehaze"/> + <xref linkend="RT_ST_Orthorectify"/> Batumi airplane-window frame (projected onto <literal>batumi_gebco.tif</literal> at <literal>72 m/px</literal>, with trapezoidal <literal>NODATA</literal> border and occlusion holes) against a gamma-stretched Copernicus Sentinel-2 L2A reference (<literal>72 m/px</literal>) by correlating Sobel edge magnitudes with <function>ST_Correlate</function>, then feed the recovered offset back into the camera position and re-run <xref linkend="RT_ST_Orthorectify"/>.</para>
+                    <programlisting language="sql"><![CDATA[WITH dehazed AS MATERIALIZED (
+    SELECT ST_Dehaze(:visual_fixture_batumi_window_photo) AS rast
+), drifted_cam AS (
+    SELECT ST_SetSRID(ST_MakePoint(733136.898 - 864.0, 4639742.404 - 360.0, 3090.733), 32637) AS pos
+), ortho_drifted AS MATERIALIZED (
+    SELECT ST_Orthorectify(
+        dehazed.rast,
+        :visual_fixture_batumi_gebco,
+        drifted_cam.pos,
+        342.84, -27.2644, 2253.1837, -3.8429,
+        80.0, 72.0, 'bilinear', 1, true, false
+    ) AS r
+    FROM dehazed, drifted_cam
+), ref AS MATERIALIZED (
+    SELECT ST_MapAlgebra(
+        ARRAY[ST_Clip(:visual_fixture_batumi_sentinel2_rgb,
+                      ST_Expand(ST_Envelope(o.r), 20 * 72), true)],
+        '8BUI',
+        ARRAY[
+            'CASE WHEN [rast1.1] IS NOT NULL THEN GREATEST(1, LEAST(255, round(power([rast1.1] / 255.0, 0.58) * 255))) ELSE NULL END',
+            'CASE WHEN [rast1.2] IS NOT NULL THEN GREATEST(1, LEAST(255, round(power([rast1.2] / 255.0, 0.58) * 255))) ELSE NULL END',
+            'CASE WHEN [rast1.3] IS NOT NULL THEN GREATEST(1, LEAST(255, round(power([rast1.3] / 255.0, 0.58) * 255))) ELSE NULL END'
+        ],
+        ARRAY[0]
+    ) AS r
+    FROM ortho_drifted o
+), canvas_empty AS MATERIALIZED (
+    SELECT ST_AddBand(
+        ST_MakeEmptyRaster(ref.r),
+        ARRAY[ROW(1,'8BUI',0,0), ROW(2,'8BUI',0,0), ROW(3,'8BUI',0,0)]::addbandarg[]
+    ) AS r
+    FROM ref
+), drifted_on_ref AS MATERIALIZED (
+    SELECT ST_Clip(
+        (SELECT ST_Composite(x.r, 'over' ORDER BY x.z)
+         FROM (SELECT 1 AS z, r FROM canvas_empty UNION ALL SELECT 2, r FROM ortho_drifted) x),
+        ST_Envelope(ref.r), true
+    ) AS r
+    FROM ref
+), corr AS MATERIALIZED (
+    SELECT c.dx, c.dy, c.score, c.overlap_pixels
+    FROM ref, drifted_on_ref,
+         LATERAL ST_Correlate(
+             ST_EdgeDetect(ST_Band(ref.r, 1), 'Sobel'),
+             ST_EdgeDetect(ST_Band(drifted_on_ref.r, 1), 'Sobel'),
+             20
+         ) AS c
+), aligned AS MATERIALIZED (
+    SELECT ST_Orthorectify(
+        dehazed.rast,
+        :visual_fixture_batumi_gebco,
+        ST_SetSRID(ST_MakePoint(
+            ST_X(drifted_cam.pos) - c.dx * ST_ScaleX(ref.r),
+            ST_Y(drifted_cam.pos) - c.dy * ST_ScaleY(ref.r),
+            ST_Z(drifted_cam.pos)
+        ), 32637),
+        342.84, -27.2644, 2253.1837, -3.8429,
+        80.0, 72.0, 'bilinear', 1, true, false
+    ) AS r
+    FROM dehazed, drifted_cam, ref, corr c
+)
+SELECT ST_AsPNG((SELECT ST_Composite(x.r, 'over' ORDER BY x.z)
+                 FROM (SELECT 1 AS z, r FROM ref UNION ALL SELECT 2, r FROM ortho_drifted) x)) AS "Before (camera GPS -864 m E, -360 m N)",
+       ST_AsPNG((SELECT ST_Composite(x.r, 'over' ORDER BY x.z)
+                 FROM (SELECT 1 AS z, r FROM ref UNION ALL SELECT 2, r FROM aligned) x)) AS "Re-orthorectified after ST_Correlate";]]></programlisting>
+                    <screen xml:id="visual-st-correlate-batumi" role="visual-primary">PNG image, 182 x 299 pixels | PNG image, 182 x 299 pixels</screen>
+
+                    <para>Inspect the recovered subpixel shift, correlation score, and valid overlap count for the same drifted Batumi camera.</para>
+                    <programlisting language="sql"><![CDATA[WITH dehazed AS MATERIALIZED (
+    SELECT ST_Dehaze(:visual_fixture_batumi_window_photo) AS rast
+), ortho_drifted AS MATERIALIZED (
+    SELECT ST_Orthorectify(
+        dehazed.rast,
+        :visual_fixture_batumi_gebco,
+        ST_SetSRID(ST_MakePoint(733136.898 - 864.0, 4639742.404 - 360.0, 3090.733), 32637),
+        342.84, -27.2644, 2253.1837, -3.8429,
+        80.0, 72.0, 'bilinear', 1, true, false
+    ) AS r
+    FROM dehazed
+), ref AS MATERIALIZED (
+    SELECT ST_MapAlgebra(
+        ARRAY[ST_Clip(:visual_fixture_batumi_sentinel2_rgb,
+                      ST_Expand(ST_Envelope(o.r), 20 * 72), true)],
+        '8BUI',
+        ARRAY[
+            'CASE WHEN [rast1.1] IS NOT NULL THEN GREATEST(1, LEAST(255, round(power([rast1.1] / 255.0, 0.58) * 255))) ELSE NULL END',
+            'CASE WHEN [rast1.2] IS NOT NULL THEN GREATEST(1, LEAST(255, round(power([rast1.2] / 255.0, 0.58) * 255))) ELSE NULL END',
+            'CASE WHEN [rast1.3] IS NOT NULL THEN GREATEST(1, LEAST(255, round(power([rast1.3] / 255.0, 0.58) * 255))) ELSE NULL END'
+        ],
+        ARRAY[0]
+    ) AS r
+    FROM ortho_drifted o
+), canvas_empty AS MATERIALIZED (
+    SELECT ST_AddBand(
+        ST_MakeEmptyRaster(ref.r),
+        ARRAY[ROW(1,'8BUI',0,0), ROW(2,'8BUI',0,0), ROW(3,'8BUI',0,0)]::addbandarg[]
+    ) AS r
+    FROM ref
+), drifted_on_ref AS MATERIALIZED (
+    SELECT ST_Clip(
+        (SELECT ST_Composite(x.r, 'over' ORDER BY x.z)
+         FROM (SELECT 1 AS z, r FROM canvas_empty UNION ALL SELECT 2, r FROM ortho_drifted) x),
+        ST_Envelope(ref.r), true
+    ) AS r
+    FROM ref
+)
+SELECT round(c.dx::numeric, 2) AS dx,
+       round(c.dy::numeric, 2) AS dy,
+       round(c.score::numeric, 4) AS score,
+       c.overlap_pixels
+FROM ref, drifted_on_ref,
+     LATERAL ST_Correlate(
+         ST_EdgeDetect(ST_Band(ref.r, 1), 'Sobel'),
+         ST_EdgeDetect(ST_Band(drifted_on_ref.r, 1), 'Sobel'),
+         20
+     ) AS c;]]></programlisting>
+<screen role="text-primary">   dx   |  dy  | score  | overlap_pixels
+--------+------+--------+----------------
+ -11.85 | 5.07 | 0.5187 |          18812
+(1 row)</screen>
+                </refsection>
+
+                <refsection>
+                    <title>See Also</title>
+                    <para>
+                        <xref linkend="RT_ST_EdgeDetect"/>,
+                        <xref linkend="RT_ST_Orthorectify"/>,
+                        <xref linkend="RT_ST_SameAlignment"/>,
+                        <xref linkend="RT_ST_MapAlgebra"/>
+                    </para>
+                </refsection>
+            </refentry>
+
             <refentry xml:id="RT_ST_Sharpen">
                 <refnamediv>
                     <refname>ST_Sharpen</refname>
@@ -18269,6 +19684,608 @@ FROM foo;</programlisting>
                         <xref linkend="RT_ST_ColorMap"/>,
                         <xref linkend="RT_ST_Draw"/>,
                         <xref linkend="ST_Letters"/>
+                    </para>
+                </refsection>
+            </refentry>
+
+            <refentry xml:id="RT_ST_CameraRay">
+                <refnamediv>
+                    <refname>ST_CameraRay</refname>
+                    <refpurpose>Returns the 3D ground intersection point of a camera pixel ray against a DSM raster band.</refpurpose>
+                </refnamediv>
+
+                <refsynopsisdiv>
+                    <funcsynopsis>
+                        <funcprototype>
+                            <funcdef>geometry <function>ST_CameraRay</function></funcdef>
+                            <paramdef><type>raster </type> <parameter>dsm</parameter></paramdef>
+                            <paramdef><type>geometry </type> <parameter>camera_pos</parameter></paramdef>
+                            <paramdef><type>double precision </type> <parameter>yaw</parameter></paramdef>
+                            <paramdef><type>double precision </type> <parameter>pitch</parameter></paramdef>
+                            <paramdef><type>double precision </type> <parameter>focal_length</parameter></paramdef>
+                            <paramdef><type>double precision </type> <parameter>u</parameter></paramdef>
+                            <paramdef><type>double precision </type> <parameter>v</parameter></paramdef>
+                            <paramdef><type>integer </type> <parameter>width</parameter></paramdef>
+                            <paramdef><type>integer </type> <parameter>height</parameter></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>roll=0.0</parameter></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>k1=0.0</parameter></paramdef>
+                            <paramdef choice="opt"><type>integer </type> <parameter>dsm_band=1</parameter></paramdef>
+                        </funcprototype>
+                    </funcsynopsis>
+                </refsynopsisdiv>
+
+                <refsection>
+                    <title>Description</title>
+                    <para>Casts a ray from <parameter>camera_pos</parameter> through upright image pixel (<parameter>u</parameter>, <parameter>v</parameter>) of a <parameter>width</parameter>×<parameter>height</parameter> pinhole camera with principal point at (<literal>width/2</literal>, <literal>height/2</literal>), <parameter>focal_length</parameter> in pixels, and Brown radial distortion coefficient <parameter>k1</parameter>, and intersects it with <parameter>dsm_band</parameter> of <parameter>dsm</parameter>. <parameter>camera_pos</parameter> (including Z) and <parameter>dsm</parameter> elevation values must share the same coordinate system and units.</para>
+                    <para>Orientation angles are in degrees: <parameter>yaw</parameter> clockwise from North (<literal>+Y</literal>), <parameter>pitch</parameter> elevation from horizontal (<literal>-90</literal> nadir, <literal>0</literal> horizon), and <parameter>roll</parameter> clockwise around the optical forward axis. Uses O(1)-memory direct 2D Amanatides-Woo DDA traversal with exact bilinear quad intersection and Newton refinement.</para>
+                    <para>Returns a <literal>POINT Z</literal> in the DSM SRID, or <literal>POINT Z EMPTY</literal> when the ray misses the DSM, hits NODATA, points into the sky, or lies outside the invertible radial distortion range.</para>
+                    <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+                </refsection>
+
+                <refsection>
+                    <title>Examples</title>
+                    <para>Cast nine rays from the calibrated oblique airplane-window pose over Batumi onto the Copernicus/GEBCO DEM (<literal>EPSG:32637</literal>).</para>
+                    <programlisting language="sql" role="example-test"><![CDATA[WITH cam AS (
+    SELECT ST_SetSRID(ST_MakePoint(733136.898, 4639742.404, 3090.733), 32637) AS pos,
+           342.84 AS yaw, -27.2644 AS pitch, -3.8429 AS roll, 2253.1837 AS fpx,
+           1125 AS w, 1500 AS h
+),
+uv(name, u, v) AS (
+    VALUES
+        ('bottom-left',  125.0, 1400.0),
+        ('bottom-mid',   575.0, 1400.0),
+        ('bottom-right',1025.0, 1400.0),
+        ('mid-left',     125.0, 1000.0),
+        ('center',       575.0, 1000.0),
+        ('mid-right',   1025.0, 1000.0),
+        ('upper-left',   125.0,  600.0),
+        ('upper-mid',    575.0,  600.0),
+        ('upper-right', 1025.0,  600.0)
+),
+hits AS (
+    SELECT uv.name, uv.u, uv.v,
+           ST_CameraRay(:visual_fixture_batumi_gebco, cam.pos, cam.yaw, cam.pitch, cam.fpx, uv.u, uv.v, cam.w, cam.h, cam.roll) AS pt
+    FROM cam, uv
+)
+SELECT name, u, v, round(ST_X(pt)::numeric, 1) AS x, round(ST_Y(pt)::numeric, 1) AS y, round(ST_Z(pt)::numeric, 1) AS z
+FROM hits
+ORDER BY v DESC, u ASC;]]></programlisting>
+                    <screen role="text-primary">     name     |   u   |   v    |    x     |     y     |  z
+--------------+-------+--------+----------+-----------+------
+ bottom-left  | 125.0 | 1400.0 | 731484.6 | 4642577.7 |  3.0
+ bottom-mid   | 575.0 | 1400.0 | 732273.3 | 4642903.6 |  4.0
+ bottom-right | 1025.0 | 1400.0 | 733088.3 | 4643240.6 |  4.9
+ mid-left     | 125.0 | 1000.0 | 730834.2 | 4643766.7 |  2.3
+ center       | 575.0 | 1000.0 | 731833.3 | 4644207.9 |  5.0
+ mid-right    | 1025.0 | 1000.0 | 732874.2 | 4644667.9 |  7.6
+ upper-left   | 125.0 |  600.0 | 729693.2 | 4645853.3 |  9.0
+ upper-mid    | 575.0 |  600.0 | 731047.3 | 4646537.5 |  8.0
+ upper-right  | 1025.0 |  600.0 | 732488.3 | 4647234.6 | 19.1
+(9 rows)</screen>
+
+                    <para>Compare a 5×5 grid of photo pixels (left; orange corners <literal>A–D</literal>, center <literal>O</literal>, cyan interior grid) with their projected 3D DSM ray intersections and frustum sightlines over native 10 m Sentinel-2 imagery (right; <literal>CAM</literal> = camera position).</para>
+                    <programlisting language="sql" role="example-test"><![CDATA[WITH cam AS (
+    SELECT ST_SetSRID(ST_MakePoint(733136.898, 4639742.404, 3090.733), 32637) AS pos,
+           342.84 AS yaw, -27.2644 AS pitch, -3.8429 AS roll, 2253.1837 AS fpx,
+           1125 AS w, 1500 AS h
+),
+uv(u, v) AS (
+    SELECT gx::double precision, gy::double precision
+    FROM generate_series(125, 1025, 225) AS gx,
+         generate_series(600, 1400, 200) AS gy
+),
+valid_hits AS (
+    SELECT u, v,
+           (u IN (125, 1025) AND v IN (600, 1400)) AS is_corner,
+           CASE
+               WHEN u = 125  AND v = 600  THEN 'A'
+               WHEN u = 1025 AND v = 600  THEN 'B'
+               WHEN u = 1025 AND v = 1400 THEN 'C'
+               WHEN u = 125  AND v = 1400 THEN 'D'
+               WHEN u = 575  AND v = 1000 THEN 'O'
+           END AS lbl,
+           ST_CameraRay(:visual_fixture_batumi_gebco, cam.pos, cam.yaw, cam.pitch, cam.fpx, u, v, cam.w, cam.h, cam.roll) AS pt
+    FROM cam, uv
+),
+corner_pts AS (
+    SELECT (SELECT pt FROM valid_hits WHERE lbl = 'A') AS tl,
+           (SELECT pt FROM valid_hits WHERE lbl = 'B') AS tr,
+           (SELECT pt FROM valid_hits WHERE lbl = 'C') AS br,
+           (SELECT pt FROM valid_hits WHERE lbl = 'D') AS bl
+),
+photo_base AS (
+    SELECT ST_AddBand(
+        ST_SetBandNoDataValue(
+            ST_SetBandNoDataValue(
+                ST_SetBandNoDataValue(
+                    ST_SetScale(ST_SetUpperLeft(:visual_fixture_batumi_window_photo, 0.0, 0.0), 1.0, -1.0),
+                    1, NULL),
+                2, NULL),
+            3, NULL),
+        '8BUI'::text, 255
+    ) AS rast
+),
+photo_lines AS (
+    SELECT ST_MakeLine(ARRAY[
+        ST_MakePoint(125, -1400), ST_MakePoint(1025, -1400),
+        ST_MakePoint(1025, -600), ST_MakePoint(125, -600),
+        ST_MakePoint(125, -1400)
+    ]) AS geom
+),
+photo_corners AS (
+    SELECT ST_Union(ST_Buffer(ST_MakePoint(u, -v), 13.0)) AS geom FROM valid_hits WHERE is_corner
+),
+photo_inner AS (
+    SELECT ST_Union(ST_Buffer(ST_MakePoint(u, -v), 9.0)) AS geom FROM valid_hits WHERE NOT is_corner
+),
+photo_lbls AS (
+    SELECT ST_Union(g) AS text_geom,
+           ST_Union(ST_Buffer(ST_Envelope(g), 11.0)) AS pill_geom
+    FROM valid_hits v,
+    LATERAL (
+        SELECT ST_Translate(ST_Scale(ST_Letters(v.lbl), 0.55, 0.55),
+            v.u + CASE v.lbl WHEN 'A' THEN -18 WHEN 'D' THEN 24 WHEN 'B' THEN -20 WHEN 'C' THEN -56 ELSE 22 END,
+            -v.v + CASE v.lbl WHEN 'A' THEN 28 WHEN 'B' THEN 28 WHEN 'C' THEN 24 WHEN 'D' THEN 24 ELSE 22 END) AS g
+    ) s
+    WHERE v.lbl IS NOT NULL
+),
+photo_panel AS (
+    SELECT ST_Composite(rast, 'over' ORDER BY ord) AS rast
+    FROM (
+        SELECT 1 AS ord, photo_base.rast FROM photo_base
+        UNION ALL SELECT 2, ST_AsRaster(ST_Union(ARRAY[
+            (SELECT ST_Buffer(geom, 5.8) FROM photo_lines),
+            (SELECT ST_Buffer(geom, 4.5) FROM photo_corners),
+            (SELECT ST_Buffer(geom, 3.6) FROM photo_inner)
+        ]), photo_base.rast, ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[15,20,28,215], ARRAY[0,0,0,0]) FROM photo_base
+        UNION ALL SELECT 3, ST_AsRaster(ST_Buffer(photo_lines.geom, 3.2), photo_base.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[255,220,40,245], ARRAY[0,0,0,0]) FROM photo_lines, photo_base
+        UNION ALL SELECT 4, ST_AsRaster(photo_inner.geom, photo_base.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[40,230,255,255], ARRAY[0,0,0,0]) FROM photo_inner, photo_base
+        UNION ALL SELECT 5, ST_AsRaster(photo_corners.geom, photo_base.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[255,135,30,255], ARRAY[0,0,0,0]) FROM photo_corners, photo_base
+        UNION ALL SELECT 6, ST_AsRaster(photo_lbls.pill_geom, photo_base.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[15,20,28,220], ARRAY[0,0,0,0]) FROM photo_lbls, photo_base
+        UNION ALL SELECT 7, ST_AsRaster(ST_Buffer(photo_lbls.text_geom, 1.8), photo_base.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[255,255,255,255], ARRAY[0,0,0,0]) FROM photo_lbls, photo_base
+    ) layers
+),
+crop AS (
+    SELECT ST_Clip(
+        :visual_fixture_batumi_coast_s2,
+        ST_Intersection(
+            ST_Envelope(:visual_fixture_batumi_coast_s2),
+            ST_Expand(ST_Envelope(ST_Collect(ARRAY[
+                (SELECT ST_Collect(pt) FROM valid_hits),
+                (SELECT pos FROM cam)
+            ])), 2200.0)
+        )
+    ) AS rast
+),
+bg AS (
+    SELECT ST_AddBand(
+        ST_AddBand(
+            ST_MapAlgebra(ST_Band(rast, 1), 1, '8BUI', 'round(255 * power(COALESCE([rast.val], 0) / 255.0, 0.58))'),
+            ST_MapAlgebra(ST_Band(rast, 2), 1, '8BUI', 'round(255 * power(COALESCE([rast.val], 0) / 255.0, 0.58))')
+        ),
+        ST_MapAlgebra(ST_Band(rast, 3), 1, '8BUI', 'round(255 * power(COALESCE([rast.val], 0) / 255.0, 0.58))')
+    ) AS rast
+    FROM crop
+),
+bg_rgba AS (
+    SELECT ST_AddBand(
+        ST_SetBandNoDataValue(
+            ST_SetBandNoDataValue(ST_SetBandNoDataValue(rast, 1, NULL), 2, NULL),
+            3, NULL
+        ),
+        '8BUI'::text, 255
+    ) AS rast
+    FROM bg
+),
+map_lines AS (
+    SELECT ST_Union(ARRAY[
+        ST_Force2D(ST_MakeLine(ARRAY[c.bl, c.br, c.tr, c.tl, c.bl])),
+        ST_Force2D(ST_MakeLine(cam.pos, c.bl)),
+        ST_Force2D(ST_MakeLine(cam.pos, c.br)),
+        ST_Force2D(ST_MakeLine(cam.pos, c.tr)),
+        ST_Force2D(ST_MakeLine(cam.pos, c.tl))
+    ]) AS geom
+    FROM corner_pts c, cam
+),
+map_corners AS (
+    SELECT ST_Union(ST_Buffer(ST_Force2D(pt), 80.0)) AS geom FROM valid_hits WHERE is_corner
+),
+map_inner AS (
+    SELECT ST_Union(ST_Buffer(ST_Force2D(pt), 55.0)) AS geom FROM valid_hits WHERE NOT is_corner
+),
+map_lbls AS (
+    SELECT ST_SetSRID(ST_Union(g), 32637) AS text_geom,
+           ST_SetSRID(ST_Union(ST_Buffer(ST_Envelope(g), 80.0)), 32637) AS pill_geom
+    FROM (
+        SELECT ST_Translate(ST_Scale(ST_Letters(v.lbl), 3.8, 3.8),
+            ST_X(v.pt) + CASE v.lbl WHEN 'A' THEN -520 WHEN 'D' THEN -540 WHEN 'B' THEN 180 WHEN 'C' THEN 190 ELSE -85 END,
+            ST_Y(v.pt) + CASE v.lbl WHEN 'A' THEN 120 WHEN 'B' THEN 120 WHEN 'C' THEN -340 WHEN 'D' THEN -300 ELSE 145 END) AS g
+        FROM valid_hits v WHERE v.lbl IS NOT NULL
+        UNION ALL
+        SELECT ST_Translate(ST_Scale(ST_Letters('CAM'), 3.8, 3.8),
+            ST_X(cam.pos) - 360, ST_Y(cam.pos) - 660)
+        FROM cam
+    ) s
+),
+map_panel AS (
+    SELECT ST_Composite(rast, 'over' ORDER BY ord) AS rast
+    FROM (
+        SELECT 1 AS ord, bg_rgba.rast FROM bg_rgba
+        UNION ALL SELECT 2, ST_AsRaster(ST_Union(ARRAY[
+            (SELECT ST_Buffer(geom, 34.0) FROM map_lines),
+            (SELECT ST_Buffer(geom, 26.0) FROM map_corners),
+            (SELECT ST_Buffer(geom, 22.0) FROM map_inner),
+            (SELECT ST_Buffer(ST_Force2D(pos), 165.0) FROM cam)
+        ]), bg_rgba.rast, ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[15,20,28,215], ARRAY[0,0,0,0]) FROM bg_rgba
+        UNION ALL SELECT 3, ST_AsRaster(ST_Buffer(map_lines.geom, 18.0), bg_rgba.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[255,220,40,245], ARRAY[0,0,0,0]) FROM map_lines, bg_rgba
+        UNION ALL SELECT 4, ST_AsRaster(map_inner.geom, bg_rgba.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[40,230,255,255], ARRAY[0,0,0,0]) FROM map_inner, bg_rgba
+        UNION ALL SELECT 5, ST_AsRaster(map_corners.geom, bg_rgba.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[255,135,30,255], ARRAY[0,0,0,0]) FROM map_corners, bg_rgba
+        UNION ALL SELECT 6, ST_AsRaster(ST_Buffer(ST_Force2D(cam.pos), 135.0), bg_rgba.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[255,255,255,255], ARRAY[0,0,0,0]) FROM cam, bg_rgba
+        UNION ALL SELECT 7, ST_AsRaster(ST_Buffer(ST_Force2D(cam.pos), 92.0), bg_rgba.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[235,50,50,255], ARRAY[0,0,0,0]) FROM cam, bg_rgba
+        UNION ALL SELECT 8, ST_AsRaster(map_lbls.pill_geom, bg_rgba.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[15,20,28,225], ARRAY[0,0,0,0]) FROM map_lbls, bg_rgba
+        UNION ALL SELECT 9, ST_AsRaster(ST_Buffer(map_lbls.text_geom, 12.0), bg_rgba.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[255,255,255,255], ARRAY[0,0,0,0]) FROM map_lbls, bg_rgba
+    ) layers
+)
+SELECT ST_AsPNG(photo_panel.rast) AS "1. Input: photo pixels (u, v)",
+       ST_AsPNG(map_panel.rast) AS "2. Output: 3D DSM ray hits"
+FROM photo_panel, map_panel;]]></programlisting>
+                    <screen xml:id="visual-st-cameraray-batumi" role="visual-primary">PNG image, 1125 x 1500 pixels | PNG image, 785 x 1190 pixels</screen>
+                </refsection>
+
+                <refsection>
+                    <title>See Also</title>
+                    <para>
+                        <xref linkend="RT_ST_SolveCamera"/>,
+                        <xref linkend="RT_ST_CameraFromMetadata"/>,
+                        <xref linkend="RT_ST_Orthorectify"/>,
+                        <xref linkend="RT_ST_Correlate"/>,
+                        <xref linkend="RT_ST_Dehaze"/>,
+                        <xref linkend="RT_ST_RadiometricNormalize"/>,
+                        <xref linkend="RT_ST_Value"/>
+                    </para>
+                </refsection>
+            </refentry>
+
+            <refentry xml:id="RT_ST_SolveCamera">
+                <refnamediv>
+                    <refname>ST_SolveCamera</refname>
+                    <refpurpose>Solves camera exterior orientation (and optionally focal length and radial distortion k1) from 2D-to-3D ground control points.</refpurpose>
+                </refnamediv>
+
+                <refsynopsisdiv>
+                    <funcsynopsis>
+                        <funcprototype>
+                            <funcdef>setof record <function>ST_SolveCamera</function></funcdef>
+                            <paramdef><type>geometry[] </type> <parameter>image_pts</parameter></paramdef>
+                            <paramdef><type>geometry[] </type> <parameter>world_pts</parameter></paramdef>
+                            <paramdef><type>integer </type> <parameter>width</parameter></paramdef>
+                            <paramdef><type>integer </type> <parameter>height</parameter></paramdef>
+                            <paramdef choice="opt"><type>geometry </type> <parameter>initial_pos=NULL</parameter></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>yaw=NULL</parameter></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>pitch=NULL</parameter></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>roll=0.0</parameter></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>focal_length=NULL</parameter></paramdef>
+                            <paramdef choice="opt"><type>double precision </type> <parameter>k1=0.0</parameter></paramdef>
+                            <paramdef choice="opt"><type>boolean </type> <parameter>solve_focal=false</parameter></paramdef>
+                            <paramdef choice="opt"><type>boolean </type> <parameter>solve_distortion=false</parameter></paramdef>
+                        </funcprototype>
+                    </funcsynopsis>
+                </refsynopsisdiv>
+
+                <refsection>
+                    <title>Description</title>
+                    <para>Estimates camera position, orientation (<varname>yaw</varname>, <varname>pitch</varname>, <varname>roll</varname> in degrees), and optionally <varname>focal_length</varname> (in pixels, bounded to <literal>[1, 1e8]</literal>) and Brown radial distortion <varname>k1</varname> (bounded to <literal>[-1, 1]</literal>) from at least 4 non-degenerate matching 2D <parameter>image_pts</parameter> (in pixels) and 3D <parameter>world_pts</parameter> sharing a single coordinate system/units using damped Levenberg-Marquardt optimization with analytic Jacobians.</para>
+                    <para>When initial pose parameters are omitted (<literal>NULL</literal>), automatic initialization is computed via 3D DLT or planar homography; an omitted <parameter>focal_length</parameter> defaults to a 35 mm full-frame equivalent (<literal>hypot(width, height) * 35 / hypot(36, 24)</literal> pixels). Output columns from <xref linkend="RT_ST_CameraFromMetadata"/> (<varname>camera_pos</varname>, <varname>yaw</varname>, <varname>pitch</varname>, <varname>roll</varname>, and <varname>focal_length</varname>) can seed the initial pose arguments directly. Raises an error when the solver fails to converge or when requested parameters are unidentifiable (for example, solving <parameter>focal_length</parameter> from a fronto-parallel planar scene). Returns one row containing <varname>camera_pos</varname> (<literal>POINT Z</literal>), <varname>yaw</varname>, <varname>pitch</varname>, <varname>roll</varname>, <varname>focal_length</varname>, <varname>k1</varname>, and reprojection <varname>rms_px</varname> in pixels.</para>
+                    <para role="availability" conformance="3.8.0">Availability: 3.8.0</para>
+                </refsection>
+
+                <refsection>
+                    <title>Examples</title>
+                    <para>Recover the calibrated oblique Batumi camera pose and focal length from eleven ground control points sampled on the Copernicus/GEBCO DEM starting from a perturbed initial guess.</para>
+                    <programlisting language="sql" role="example-test"><![CDATA[WITH cam AS (
+    SELECT ST_SetSRID(ST_MakePoint(733136.898, 4639742.404, 3090.733), 32637) AS pos,
+           342.84 AS yaw, -27.2644 AS pitch, -3.8429 AS roll, 2253.1837 AS fpx,
+           1125 AS w, 1500 AS h
+),
+uv(u, v) AS (
+    VALUES
+        (150.0, 1400.0), (575.0, 1400.0), (1000.0, 1400.0),
+        (150.0, 1000.0), (575.0, 1000.0), (1000.0, 1000.0),
+        (150.0,  600.0), (575.0,  600.0), (1000.0,  600.0),
+        (350.0, 1200.0), (800.0,  800.0)
+),
+gcps AS (
+    SELECT array_agg(ST_MakePoint(u, v) ORDER BY v, u) AS ipts,
+           array_agg(ST_CameraRay(:visual_fixture_batumi_gebco, cam.pos, cam.yaw, cam.pitch, cam.fpx, u, v, cam.w, cam.h, cam.roll) ORDER BY v, u) AS wpts
+    FROM cam, uv
+)
+SELECT round(ST_X(s.camera_pos)::numeric, 2) AS cam_x,
+       round(ST_Y(s.camera_pos)::numeric, 2) AS cam_y,
+       round(ST_Z(s.camera_pos)::numeric, 2) AS cam_z,
+       round(s.yaw::numeric, 3) AS yaw,
+       round(s.pitch::numeric, 3) AS pitch,
+       round(s.roll::numeric, 3) AS roll,
+       round(s.focal_length::numeric, 2) AS focal_px,
+       round(s.rms_px::numeric, 5) AS rms_px
+FROM gcps,
+     LATERAL ST_SolveCamera(gcps.ipts, gcps.wpts, 1125, 1500,
+         ST_SetSRID(ST_MakePoint(733200, 4639650, 3150), 32637),
+         339.0, -29.0, -2.0, 2200.0, 0.0, true, false) AS s;]]></programlisting>
+                    <screen role="text-primary">   cam_x   |   cam_y    |  cam_z  |   yaw   |  pitch  |  roll  | focal_px | rms_px
+-----------+------------+---------+---------+---------+--------+----------+---------
+ 733136.90 | 4639742.40 | 3090.73 | 342.840 | -27.264 | -3.843 |  2253.18 | 0.00000
+(1 row)</screen>
+
+                    <para>Compare the full photo bounding box (cyan border) and six 2D image GCPs (<literal>1–6</literal>) on the oblique photo (left) with the optimization result over native 10 m Sentinel-2 imagery (right): the perturbed initial pose (<literal>GUESS</literal>, orange photo bbox and camera ring) slides along the arrow to the converged pose (<literal>SOLVED</literal>, red camera dot and cyan photo bbox), placing every reprojected cyan dot dead-center inside its matching yellow GCP ring <literal>1–6</literal>.</para>
+                    <programlisting language="sql" role="example-test"><![CDATA[WITH cam AS (
+    SELECT ST_SetSRID(ST_MakePoint(733136.898, 4639742.404, 3090.733), 32637) AS pos,
+           342.84 AS yaw, -27.2644 AS pitch, -3.8429 AS roll, 2253.1837 AS fpx,
+           1125 AS w, 1500 AS h,
+           ST_SetSRID(ST_MakePoint(734500.0, 4638700.0, 3300.0), 32637) AS init_pos,
+           349.0 AS init_yaw, -30.5 AS init_pitch, -9.0 AS init_roll, 2200.0 AS init_fpx
+),
+uv(id, u, v, ox, oy, mx, my) AS (
+    VALUES
+        (1, 150.0,  620.0,  28,  20, -900,  120),
+        (2, 990.0,  560.0, -72,  20, -820,  140),
+        (3, 480.0,  780.0,  28,  20, -900,  160),
+        (4, 290.0, 1080.0,  28,  20, -920, -240),
+        (5, 830.0, 1060.0, -72,  20,  490,  120),
+        (6, 610.0, 1395.0,  28,  20,  430, -340)
+),
+frame_uv(ord, u, v) AS (
+    VALUES (1, 10.0, 1490.0), (2, 1115.0, 1490.0), (3, 1115.0, 10.0), (4, 10.0, 10.0)
+),
+dsm AS (SELECT :visual_fixture_batumi_gebco AS rast),
+gcp_rows AS (
+    SELECT uv.id, uv.u, uv.v, uv.ox, uv.oy, uv.mx, uv.my,
+           ST_CameraRay(dsm.rast, cam.pos, cam.yaw, cam.pitch, cam.fpx, uv.u, uv.v, cam.w, cam.h, cam.roll) AS wpt
+    FROM dsm, cam, uv
+),
+solved AS (
+    SELECT s.*
+    FROM (
+        SELECT array_agg(ST_MakePoint(u, v) ORDER BY id) AS ipts,
+               array_agg(wpt ORDER BY id) AS wpts
+        FROM gcp_rows
+    ) g, cam,
+    LATERAL ST_SolveCamera(g.ipts, g.wpts, 1125, 1500, cam.init_pos,
+        cam.init_yaw, cam.init_pitch, cam.init_roll, cam.init_fpx, 0.0, true, false) AS s
+),
+reproj AS (
+    SELECT g.id,
+           ST_CameraRay(dsm.rast, s.camera_pos, s.yaw, s.pitch, s.focal_length, g.u, g.v, 1125, 1500, s.roll, s.k1) AS pt
+    FROM dsm, solved s, gcp_rows g
+),
+guess_corners AS (
+    SELECT f.ord,
+           ST_CameraRay(dsm.rast, cam.init_pos, cam.init_yaw, cam.init_pitch, cam.init_fpx, f.u, f.v, cam.w, cam.h, cam.init_roll) AS pt
+    FROM dsm, cam, frame_uv f
+),
+solved_corners AS (
+    SELECT f.ord,
+           ST_CameraRay(dsm.rast, s.camera_pos, s.yaw, s.pitch, s.focal_length, f.u, f.v, 1125, 1500, s.roll, s.k1) AS pt
+    FROM dsm, solved s, frame_uv f
+),
+photo_base AS (
+    SELECT ST_AddBand(
+        ST_SetBandNoDataValue(
+            ST_SetBandNoDataValue(
+                ST_SetBandNoDataValue(
+                    ST_SetScale(ST_SetUpperLeft(:visual_fixture_batumi_window_photo, 0.0, 0.0), 1.0, -1.0),
+                    1, NULL),
+                2, NULL),
+            3, NULL),
+        '8BUI'::text, 255
+    ) AS rast
+),
+photo_frame AS (
+    SELECT ST_MakeLine(ARRAY[
+        ST_MakePoint(10, -1490), ST_MakePoint(1115, -1490),
+        ST_MakePoint(1115, -10), ST_MakePoint(10, -10),
+        ST_MakePoint(10, -1490)
+    ]) AS geom
+),
+photo_rings AS (
+    SELECT ST_Union(ST_Difference(ST_Buffer(ST_MakePoint(u, -v), 19.0), ST_Buffer(ST_MakePoint(u, -v), 11.0))) AS geom FROM gcp_rows
+),
+photo_dots AS (
+    SELECT ST_Union(ST_Buffer(ST_MakePoint(u, -v), 5.0)) AS geom FROM gcp_rows
+),
+photo_lbls AS (
+    SELECT ST_Union(g) AS text_geom,
+           ST_Union(ST_Buffer(ST_Envelope(g), 11.0)) AS pill_geom
+    FROM gcp_rows r,
+    LATERAL (SELECT ST_Translate(ST_Scale(ST_Letters(r.id::text), 0.55, 0.55), r.u + r.ox, -r.v + r.oy) AS g) s
+),
+photo_panel AS (
+    SELECT ST_Composite(rast, 'over' ORDER BY ord) AS rast
+    FROM (
+        SELECT 1 AS ord, photo_base.rast FROM photo_base
+        UNION ALL SELECT 2, ST_AsRaster(ST_Union(ARRAY[
+            (SELECT ST_Buffer(geom, 7.5) FROM photo_frame),
+            (SELECT ST_Buffer(geom, 4.2) FROM photo_rings),
+            (SELECT ST_Buffer(geom, 2.8) FROM photo_dots)
+        ]), photo_base.rast, ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[15,20,28,215], ARRAY[0,0,0,0]) FROM photo_base
+        UNION ALL SELECT 3, ST_AsRaster(ST_Buffer(photo_frame.geom, 4.5), photo_base.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[40,235,255,250], ARRAY[0,0,0,0]) FROM photo_frame, photo_base
+        UNION ALL SELECT 4, ST_AsRaster(photo_rings.geom, photo_base.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[255,215,35,250], ARRAY[0,0,0,0]) FROM photo_rings, photo_base
+        UNION ALL SELECT 5, ST_AsRaster(photo_dots.geom, photo_base.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[40,235,255,255], ARRAY[0,0,0,0]) FROM photo_dots, photo_base
+        UNION ALL SELECT 6, ST_AsRaster(photo_lbls.pill_geom, photo_base.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[15,20,28,225], ARRAY[0,0,0,0]) FROM photo_lbls, photo_base
+        UNION ALL SELECT 7, ST_AsRaster(ST_Buffer(photo_lbls.text_geom, 1.8), photo_base.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[255,255,255,255], ARRAY[0,0,0,0]) FROM photo_lbls, photo_base
+    ) layers
+),
+guess_frustum AS (
+    SELECT ST_Union(ARRAY[
+        ST_Force2D((SELECT ST_MakeLine(ARRAY_AGG(pt ORDER BY ord)) FROM guess_corners)),
+        ST_Force2D(ST_MakeLine((SELECT pt FROM guess_corners WHERE ord = 4), (SELECT pt FROM guess_corners WHERE ord = 1))),
+        ST_Force2D(ST_MakeLine(cam.init_pos, (SELECT pt FROM guess_corners WHERE ord = 1))),
+        ST_Force2D(ST_MakeLine(cam.init_pos, (SELECT pt FROM guess_corners WHERE ord = 2)))
+    ]) AS geom
+    FROM cam
+),
+solved_frustum AS (
+    SELECT ST_Union(ARRAY[
+        ST_Force2D((SELECT ST_MakeLine(ARRAY_AGG(pt ORDER BY ord)) FROM solved_corners)),
+        ST_Force2D(ST_MakeLine((SELECT pt FROM solved_corners WHERE ord = 4), (SELECT pt FROM solved_corners WHERE ord = 1))),
+        ST_Force2D(ST_MakeLine(s.camera_pos, (SELECT pt FROM solved_corners WHERE ord = 1))),
+        ST_Force2D(ST_MakeLine(s.camera_pos, (SELECT pt FROM solved_corners WHERE ord = 2)))
+    ]) AS geom
+    FROM solved s
+),
+crop AS (
+    SELECT ST_Clip(
+        :visual_fixture_batumi_coast_s2,
+        ST_Intersection(
+            ST_Envelope(:visual_fixture_batumi_coast_s2),
+            ST_Expand(ST_Envelope(ST_Collect(ARRAY[
+                (SELECT ST_Collect(wpt) FROM gcp_rows),
+                (SELECT ST_Collect(pt) FROM guess_corners),
+                (SELECT ST_Collect(pt) FROM solved_corners),
+                (SELECT camera_pos FROM solved),
+                (SELECT init_pos FROM cam)
+            ])), 1500.0)
+        )
+    ) AS rast
+),
+bg AS (
+    SELECT ST_AddBand(
+        ST_AddBand(
+            ST_MapAlgebra(ST_Band(rast, 1), 1, '8BUI', 'round(255 * power(COALESCE([rast.val], 0) / 255.0, 0.58))'),
+            ST_MapAlgebra(ST_Band(rast, 2), 1, '8BUI', 'round(255 * power(COALESCE([rast.val], 0) / 255.0, 0.58))')
+        ),
+        ST_MapAlgebra(ST_Band(rast, 3), 1, '8BUI', 'round(255 * power(COALESCE([rast.val], 0) / 255.0, 0.58))')
+    ) AS rast
+    FROM crop
+),
+bg_rgba AS (
+    SELECT ST_AddBand(
+        ST_SetBandNoDataValue(
+            ST_SetBandNoDataValue(ST_SetBandNoDataValue(rast, 1, NULL), 2, NULL),
+            3, NULL
+        ),
+        '8BUI'::text, 255
+    ) AS rast
+    FROM bg
+),
+cam_arrow AS (
+    SELECT ST_SetSRID(ST_Union(
+        ST_Buffer(ST_MakeLine(ST_Force2D(c.init_pos), end_pt), 48.0),
+        ST_MakePolygon(ST_MakeLine(ARRAY[
+            ST_Translate(end_pt, 320.0 * ux, 320.0 * uy),
+            ST_Translate(end_pt, -230.0 * ux - 230.0 * uy, -230.0 * uy + 230.0 * ux),
+            ST_Translate(end_pt, -230.0 * ux + 230.0 * uy, -230.0 * uy - 230.0 * ux),
+            ST_Translate(end_pt, 320.0 * ux, 320.0 * uy)
+        ]))
+    ), 32637) AS geom
+    FROM cam c, solved s,
+    LATERAL (
+        SELECT ST_X(s.camera_pos) - ST_X(c.init_pos) AS dx,
+               ST_Y(s.camera_pos) - ST_Y(c.init_pos) AS dy,
+               sqrt(power(ST_X(s.camera_pos) - ST_X(c.init_pos), 2) + power(ST_Y(s.camera_pos) - ST_Y(c.init_pos), 2)) AS d
+    ) v,
+    LATERAL (
+        SELECT dx / d AS ux, dy / d AS uy,
+               ST_SetSRID(ST_MakePoint(ST_X(s.camera_pos) - 560.0 * (dx / d), ST_Y(s.camera_pos) - 560.0 * (dy / d)), 32637) AS end_pt
+    ) u
+),
+gcp_rings AS (
+    SELECT ST_Union(ST_Difference(ST_Buffer(ST_Force2D(wpt), 260.0), ST_Buffer(ST_Force2D(wpt), 155.0))) AS geom FROM gcp_rows
+),
+reproj_dots AS (
+    SELECT ST_Union(ST_Buffer(ST_Force2D(pt), 95.0)) AS geom FROM reproj
+),
+init_ring AS (
+    SELECT ST_Difference(ST_Buffer(ST_Force2D(init_pos), 300.0), ST_Buffer(ST_Force2D(init_pos), 190.0)) AS geom FROM cam
+),
+gcp_lbls AS (
+    SELECT ST_SetSRID(ST_Union(g), 32637) AS text_geom,
+           ST_SetSRID(ST_Union(ST_Buffer(ST_Envelope(g), 160.0)), 32637) AS pill_geom
+    FROM gcp_rows r,
+    LATERAL (SELECT ST_Translate(ST_Scale(ST_Letters(r.id::text), 7.6, 7.6), ST_X(r.wpt) + r.mx, ST_Y(r.wpt) + r.my) AS g) s
+),
+guess_lbl AS (
+    SELECT ST_SetSRID(g, 32637) AS text_geom, ST_SetSRID(ST_Buffer(ST_Envelope(g), 175.0), 32637) AS pill_geom
+    FROM cam c,
+    LATERAL (SELECT ST_Translate(ST_Scale(ST_Letters('GUESS'), 7.6, 7.6), ST_X(c.init_pos) - 920, ST_Y(c.init_pos) - 1080) AS g) s
+),
+solved_lbl AS (
+    SELECT ST_SetSRID(g, 32637) AS text_geom, ST_SetSRID(ST_Buffer(ST_Envelope(g), 175.0), 32637) AS pill_geom
+    FROM solved s,
+    LATERAL (SELECT ST_Translate(ST_Scale(ST_Letters('SOLVED'), 7.6, 7.6), ST_X(s.camera_pos) - 3350, ST_Y(s.camera_pos) - 1180) AS g) t
+),
+map_panel AS (
+    SELECT ST_Composite(rast, 'over' ORDER BY ord) AS rast
+    FROM (
+        SELECT 1 AS ord, bg_rgba.rast FROM bg_rgba
+        UNION ALL SELECT 2, ST_AsRaster(ST_Union(ARRAY[
+            (SELECT ST_Buffer(geom, 76.0) FROM guess_frustum),
+            (SELECT ST_Buffer(geom, 76.0) FROM solved_frustum),
+            (SELECT ST_Buffer(geom, 42.0) FROM cam_arrow),
+            (SELECT ST_Buffer(geom, 54.0) FROM gcp_rings),
+            (SELECT ST_Buffer(geom, 58.0) FROM init_ring),
+            (SELECT ST_Buffer(ST_Force2D(camera_pos), 340.0) FROM solved)
+        ]), bg_rgba.rast, ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[15,20,28,220], ARRAY[0,0,0,0]) FROM bg_rgba
+        UNION ALL SELECT 3, ST_AsRaster(ST_Buffer(guess_frustum.geom, 42.0), bg_rgba.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[255,135,30,245], ARRAY[0,0,0,0]) FROM guess_frustum, bg_rgba
+        UNION ALL SELECT 4, ST_AsRaster(ST_Buffer(solved_frustum.geom, 42.0), bg_rgba.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[40,235,255,245], ARRAY[0,0,0,0]) FROM solved_frustum, bg_rgba
+        UNION ALL SELECT 5, ST_AsRaster(cam_arrow.geom, bg_rgba.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[255,145,35,255], ARRAY[0,0,0,0]) FROM cam_arrow, bg_rgba
+        UNION ALL SELECT 6, ST_AsRaster(init_ring.geom, bg_rgba.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[255,145,35,255], ARRAY[0,0,0,0]) FROM init_ring, bg_rgba
+        UNION ALL SELECT 7, ST_AsRaster(gcp_rings.geom, bg_rgba.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[255,215,35,255], ARRAY[0,0,0,0]) FROM gcp_rings, bg_rgba
+        UNION ALL SELECT 8, ST_AsRaster(reproj_dots.geom, bg_rgba.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[40,235,255,255], ARRAY[0,0,0,0]) FROM reproj_dots, bg_rgba
+        UNION ALL SELECT 9, ST_AsRaster(ST_Buffer(ST_Force2D(camera_pos), 280.0), bg_rgba.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[255,255,255,255], ARRAY[0,0,0,0]) FROM solved, bg_rgba
+        UNION ALL SELECT 10, ST_AsRaster(ST_Buffer(ST_Force2D(camera_pos), 195.0), bg_rgba.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[235,50,50,255], ARRAY[0,0,0,0]) FROM solved, bg_rgba
+        UNION ALL SELECT 11, ST_AsRaster(ST_Union(ARRAY[
+            (SELECT pill_geom FROM gcp_lbls),
+            (SELECT pill_geom FROM guess_lbl),
+            (SELECT pill_geom FROM solved_lbl)
+        ]), bg_rgba.rast, ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[15,20,28,230], ARRAY[0,0,0,0]) FROM bg_rgba
+        UNION ALL SELECT 12, ST_AsRaster(ST_Buffer(gcp_lbls.text_geom, 24.0), bg_rgba.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[255,255,255,255], ARRAY[0,0,0,0]) FROM gcp_lbls, bg_rgba
+        UNION ALL SELECT 13, ST_AsRaster(ST_Buffer(guess_lbl.text_geom, 24.0), bg_rgba.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[255,165,65,255], ARRAY[0,0,0,0]) FROM guess_lbl, bg_rgba
+        UNION ALL SELECT 14, ST_AsRaster(ST_Buffer(solved_lbl.text_geom, 24.0), bg_rgba.rast,
+            ARRAY['8BUI','8BUI','8BUI','8BUI'], ARRAY[110,245,255,255], ARRAY[0,0,0,0]) FROM solved_lbl, bg_rgba
+    ) layers
+)
+SELECT ST_AsPNG(photo_panel.rast) AS "1. Input: photo bbox (cyan) & 6 GCPs",
+       ST_AsPNG(map_panel.rast) AS "2. Output: guess (orange) vs solved (cyan) photo bbox"
+FROM photo_panel, map_panel;]]></programlisting>
+                    <screen xml:id="visual-st-solvecamera-batumi" role="visual-primary">PNG image, 1125 x 1500 pixels | PNG image, 1478 x 2566 pixels</screen>
+                </refsection>
+
+                <refsection>
+                    <title>See Also</title>
+                    <para>
+                        <xref linkend="RT_ST_CameraRay"/>,
+                        <xref linkend="RT_ST_CameraFromMetadata"/>,
+                        <xref linkend="RT_ST_Orthorectify"/>,
+                        <xref linkend="RT_ST_Correlate"/>,
+                        <xref linkend="RT_ST_Dehaze"/>,
+                        <xref linkend="RT_ST_RadiometricNormalize"/>
                     </para>
                 </refsection>
             </refentry>

@@ -2122,13 +2122,16 @@ typedef enum
 	RT_BLEND_SCREEN,
 	RT_BLEND_OVERLAY,
 	RT_BLEND_SOFT_LIGHT,
-	RT_BLEND_ADD
+	RT_BLEND_ADD,
+	RT_BLEND_MIN_BAND,
+	RT_BLEND_MAX_BAND
 } rt_blend_mode;
 
 /**
  * Parse a blend mode name (case-insensitive) into an rt_blend_mode value.
  *
- * Supported names: 'over', 'multiply', 'screen', 'overlay', 'soft_light', 'add'.
+ * Supported names: 'over', 'multiply', 'screen', 'overlay', 'soft_light', 'add',
+ * 'min_band', 'max_band'.
  *
  * @param str  : NUL-terminated blend mode name
  * @param mode : output parameter receiving parsed blend mode
@@ -2136,6 +2139,28 @@ typedef enum
  * @return true on success, false if str or mode is NULL or name is unknown
  */
 bool rt_blend_mode_from_string(const char *str, rt_blend_mode *mode);
+
+/**
+ * Allocate and initialize per-band validity masks (1 = valid pixel,
+ * 0 = empty/NODATA) from rast so multi-layer compositing tracks validity
+ * without mutating band pixel types or colliding with NODATA sentinels.
+ *
+ * @param rast            : source canvas raster
+ * @param valid_masks_out : receives array of numBands masks (each w * h bytes)
+ *
+ * @return true on success, false after raising an error via rterror()
+ */
+bool rt_raster_composite_init_valid_masks(rt_raster rast, uint8_t ***valid_masks_out);
+
+/**
+ * Free an array of per-band validity masks returned by
+ * rt_raster_composite_init_valid_masks() or
+ * rt_raster_composite_expand_masked().
+ *
+ * @param valid_masks : mask array (may be NULL)
+ * @param nbands      : number of bands
+ */
+void rt_raster_composite_free_valid_masks(uint8_t **valid_masks, uint16_t nbands);
 
 /**
  * Expand dst raster to the union grid extent of dst and src if src extends
@@ -2152,19 +2177,175 @@ bool rt_blend_mode_from_string(const char *str, rt_blend_mode *mode);
 bool rt_raster_composite_expand(rt_raster dst, rt_raster src, rt_raster *out_rast);
 
 /**
+ * Expand dst raster and its per-band validity masks to the union grid extent
+ * of dst and src without promoting pixel types or synthesizing in-band NODATA
+ * sentinels during accumulation.
+ *
+ * @param dst           : current canvas raster
+ * @param src           : incoming aligned layer raster
+ * @param valid_masks   : current per-band validity masks (length dst nbands)
+ * @param out_rast      : receives dst (unchanged) or newly allocated union raster
+ * @param new_valid_out : receives valid_masks (unchanged) or newly allocated
+ *                        union validity masks
+ *
+ * @return true on success, false after raising an error via rterror()
+ */
+bool rt_raster_composite_expand_masked(rt_raster dst,
+				       rt_raster src,
+				       uint8_t *const *valid_masks,
+				       rt_raster *out_rast,
+				       uint8_t ***new_valid_out);
+
+/**
  * Composite src raster onto aligned dst raster in place over their pixel
  * intersection using the specified blend mode, opacity, and edge feathering.
  *
  * @param dst     : target raster modified in place
  * @param src     : source layer raster (same alignment and SRID as dst)
- * @param mode    : Porter-Duff / W3C blend mode
+ * @param mode    : Porter-Duff / W3C blend mode, or quality-guided seam mode
+ *                  (RT_BLEND_MIN_BAND / RT_BLEND_MAX_BAND) using the last band
+ *                  as a per-pixel score (requires at least 2 bands)
  * @param opacity : layer opacity in [0.0, 1.0]
- * @param feather : distance-transform edge feather width in pixels (>= 0.0)
+ * @param feather : distance-transform edge/seam feather width in pixels (>= 0.0)
  *
  * @return true on success (including empty, 0-band, or disjoint rasters),
  *   false after raising an error via rterror()
  */
 bool rt_raster_composite(rt_raster dst, rt_raster src, rt_blend_mode mode, double opacity, double feather);
+
+/* Normalization methods for ST_RadiometricNormalize */
+typedef enum
+{
+	RT_RADNORM_LINEAR = 0,
+	RT_RADNORM_MEAN_STD = 1,
+	RT_RADNORM_HISTOGRAM = 2
+} rt_radnorm_method;
+
+/**
+ * Parse a radiometric normalization method name (case-insensitive).
+ *
+ * Supported names: 'linear', 'mean_std', 'histogram'.
+ *
+ * @param str    : NUL-terminated method name
+ * @param method : output parameter receiving parsed method
+ *
+ * @return true on success, false if str or method is NULL or name is unknown
+ */
+bool rt_radnorm_method_from_string(const char *str, rt_radnorm_method *method);
+
+/**
+ * Check whether a pixel type is supported for selected bands in
+ * rt_raster_radiometric_normalize().
+ *
+ * Supported types: 8BSI, 8BUI, 16BSI, 16BUI, 32BSI, 32BUI, 16BF, 32BF, 64BF.
+ */
+bool rt_radnorm_is_supported_pixtype(rt_pixtype pixtype);
+
+/**
+ * Validate finiteness and invert a 6-element GDAL geotransform without
+ * emitting rterror().
+ *
+ * @param gt  : input 6-element geotransform
+ * @param igt : optional output 6-element inverse geotransform
+ *
+ * @return true if finite and invertible, false otherwise
+ */
+bool rt_radnorm_invert_geotransform(const double gt[6], double igt[6]);
+
+/**
+ * Radiometrically normalize selected bands of rast against ref over their
+ * spatial overlap.
+ *
+ * Unselected bands, geotransform, SRID, dimensions, pixel types, and NODATA
+ * flags/values of rast are preserved verbatim. When no valid overlap pixels
+ * exist for a band, that band is left unchanged.
+ *
+ * @param rast     : input raster to normalize (not modified)
+ * @param ref      : reference raster providing target radiometry
+ * @param method   : normalization method (linear, mean_std, histogram)
+ * @param bands    : optional 1-based band indices (NULL = 1..min(nbands))
+ * @param nbands   : number of entries in bands (ignored when bands is NULL)
+ * @param out_rast : receives newly allocated normalized raster on success
+ *
+ * @return true on success, false on error or interrupt
+ */
+bool rt_raster_radiometric_normalize(rt_raster rast,
+				     rt_raster ref,
+				     rt_radnorm_method method,
+				     const int32_t *bands,
+				     uint32_t nbands,
+				     rt_raster *out_rast);
+
+/**
+ * Remove atmospheric haze veil from a 3-band RGB or 4-band RGBA raster (8BUI or
+ * 16BUI) in linear light.
+ *
+ * When range_rast is NULL, runs blind mode using an Angstrom-monotonic
+ * per-channel dark channel prior smoothed with a luminance-guided box filter,
+ * 8-bit 3x3 neighborhood anti-banding dequantization (when radius > 0),
+ * highlight taper, and geometric-mean transmission recovery.
+ *
+ * When range_rast is non-NULL, requires an exact grid match (dimensions, SRID,
+ * and signed affine geotransform) and fits a deterministic Beer-Lambert model
+ * in linear light with hybrid range-envelope fallback when the scene does not
+ * support a well-conditioned unconstrained fit.
+ *
+ * When a 4th band (alpha) is present it is copied verbatim. NODATA pixels in
+ * any RGB band are preserved verbatim.
+ *
+ * @param src              : input raster (3-band RGB or 4-band RGBA, 8BUI/16BUI)
+ * @param strength         : haze removal strength in [0.0, 1.0]
+ * @param min_transmission : lower bound on transmission in [1e-6, 1.0]
+ * @param radius           : dark-channel and smoothing filter radius (>= 0)
+ * @param range_rast       : optional aligned range/distance raster, or NULL
+ * @param range_band       : 0-based band index into range_rast (ignored when NULL)
+ *
+ * @return newly allocated rt_raster on success, or NULL after calling rterror()
+ */
+rt_raster rt_raster_dehaze(rt_raster src,
+			   double strength,
+			   double min_transmission,
+			   int32_t radius,
+			   rt_raster range_rast,
+			   int32_t range_band);
+
+/**
+ * Composite src raster onto aligned dst raster in place using explicit
+ * per-band destination validity masks so valid pixels never collide with
+ * declared or synthesized NODATA values during accumulation.
+ *
+ * @param dst             : target raster modified in place
+ * @param src             : source layer raster (same alignment and SRID as dst)
+ * @param mode            : blend mode or quality-guided seam mode
+ * @param opacity         : layer opacity in [0.0, 1.0]
+ * @param feather         : distance-transform edge/seam feather width (>= 0.0)
+ * @param dst_valid_masks : per-band validity masks (length dst nbands), updated
+ *                          in place for written pixels
+ *
+ * @return true on success, false after raising an error via rterror()
+ */
+bool rt_raster_composite_masked(rt_raster dst,
+				rt_raster src,
+				rt_blend_mode mode,
+				double opacity,
+				double feather,
+				uint8_t *const *dst_valid_masks);
+
+/**
+ * Materialize per-band NODATA sentinels onto rast from valid_masks without
+ * destroying rast's validity invariants across repeated window-aggregate calls.
+ * When any band requires metadata changes or promotion (only if gaps remain and
+ * every representable value in the band's domain is occupied), returns a newly
+ * allocated raster in *out_rast; otherwise fills gap cells in place and sets
+ * *out_rast = rast.
+ *
+ * @param rast        : accumulated canvas raster
+ * @param valid_masks : per-band validity masks (length rast nbands)
+ * @param out_rast    : receives rast or a newly allocated finalized raster
+ *
+ * @return true on success, false after raising an error via rterror()
+ */
+bool rt_raster_composite_finalize_masked(rt_raster rast, uint8_t *const *valid_masks, rt_raster *out_rast);
 
 /**
  * Burn and alpha-blend a WKB geometry across the first nvals bands of rast in place.
@@ -2604,6 +2785,19 @@ bool rt_band_elevation_extent(rt_band src,
 			      bool *nodata_1bb);
 
 /**
+ * Reconstruct continuous sub-code values from a quantized integer raster using
+ * deterministic fixed-point geodesic distance initialization and two projected
+ * Jacobi passes while preserving exact original-code round-trip intervals and
+ * pinning |delta q| >= 2 edges and optional nonzero protect mask cells.
+ *
+ * @param src : input raster (1 band 8BUI/16BSI/16BUI, or 3/4-band 8BUI/16BUI RGB/RGBA)
+ * @param output_type : target pixel type (PT_32BF or PT_16BUI)
+ * @param protect : optional single-band mask raster matching exact grid
+ * @return new dequantized raster or NULL on error/interrupt
+ */
+rt_raster rt_raster_dequantize(rt_raster src, rt_pixtype output_type, rt_raster protect);
+
+/**
  * Compute directional cast-shadow illumination on an elevation band by marching
  * rays along azimuth (degrees clockwise from North) up to max_distance (NULL
  * for full raster diagonal). Output values are in [0, max_bright], with
@@ -2654,6 +2848,157 @@ bool rt_band_sky_view_factor(rt_band src,
 			     const double *max_distance,
 			     double scale,
 			     bool *nodata_exhausted);
+
+typedef struct rt_ortho_camera_t {
+	double cam_x;
+	double cam_y;
+	double cam_z;
+	double yaw_deg;        /* clockwise from North (+Y) */
+	double pitch_deg;      /* elevation from horizontal: -90 nadir, 0 horizon */
+	double roll_deg;       /* clockwise around optical forward axis */
+	double focal_px;       /* focal length in source pixels (> 0) */
+	double max_pixel_size; /* max tangent-plane GSD per source pixel (0 = disable) */
+	double out_pixel_size; /* output pixel size in DSM units (0 = DSM native grid) */
+	rt_resample_type resample;
+	bool check_occlusion;
+	bool include_quality_bands; /* append PT_32BF gsd_perp_m, gsd_para_m, off_normal_deg, and slant_range
+				       (NODATA=-1) */
+	bool flip_x;                /* reflect the image horizontally after roll */
+} rt_ortho_camera;
+
+/**
+ * Orthorectify a perspective camera raster onto a DSM using inverse projection,
+ * optional terrain occlusion raymarching, and a ground-sampling-distance
+ * threshold (max_pixel_size) that masks grazing/horizon pixels.
+ */
+rt_raster rt_raster_orthorectify(rt_raster src,
+				 rt_raster dsm,
+				 int dsm_band_idx,
+				 const rt_ortho_camera *cam,
+				 bool *failed,
+				 char *err_msg,
+				 size_t err_msg_sz);
+
+typedef struct rt_correlate_result_t {
+	double dx;
+	double dy;
+	double score;
+	int64_t overlap_pixels;
+	bool has_result;
+} rt_correlate_result;
+
+/**
+ * Compute masked Normalized Cross-Correlation (NCC) between two raster bands
+ * over integer pixel shifts in [-max_shift, +max_shift] in X and Y, with 2D
+ * parabolic subpixel refinement around the best interior shift.
+ *
+ * Shift convention: positive (dx, dy) means features at (x, y) in rast1 appear
+ * at (x + dx, y + dy) in rast2.
+ *
+ * @param rast1 : reference raster
+ * @param rast2 : moving raster
+ * @param max_shift : maximum absolute pixel shift (>= 0)
+ * @param band1 : 0-based band index into rast1
+ * @param band2 : 0-based band index into rast2
+ * @param result : output correlation peak and overlap count
+ * @return true on success (inspect result->has_result for valid peak), false
+ *         on invalid arguments, OOM, or interrupt
+ */
+bool rt_raster_correlate(rt_raster rast1,
+			 rt_raster rast2,
+			 int32_t max_shift,
+			 uint16_t band1,
+			 uint16_t band2,
+			 rt_correlate_result *result);
+
+typedef struct rt_camera_pose_t
+{
+	double cam_x;
+	double cam_y;
+	double cam_z;
+	double yaw_deg;
+	double pitch_deg;
+	double roll_deg;
+	double focal_px;
+	double k1;
+	double rms_px;
+} rt_camera_pose;
+
+typedef struct rt_camera_gcp_t
+{
+	double u;
+	double v;
+	double x;
+	double y;
+	double z;
+} rt_camera_gcp;
+
+/**
+ * Intersect a camera pixel ray with a DSM elevation band using O(1)-memory
+ * direct 2D Amanatides-Woo DDA traversal, exact bilinear quad intersection,
+ * and Newton refinement.
+ *
+ * Uses the upright pixel camera convention: yaw clockwise from North (+Y),
+ * pitch elevation from horizontal (-90 nadir, 0 horizon), roll clockwise
+ * around the optical forward axis, principal point at (width/2, height/2),
+ * and Brown radial distortion k1.
+ *
+ * @param dsm : input DSM raster
+ * @param dsm_band : 0-based elevation band index
+ * @param cam : camera pose and intrinsics
+ * @param u : horizontal pixel coordinate
+ * @param v : vertical pixel coordinate
+ * @param width : image width in pixels (> 0)
+ * @param height : image height in pixels (> 0)
+ * @param hit_out : set true if the ray hits valid terrain, false for sky/off-DSM/NODATA
+ * @param x_out : world X coordinate of hit (when *hit_out is true)
+ * @param y_out : world Y coordinate of hit (when *hit_out is true)
+ * @param z_out : world Z coordinate of hit (when *hit_out is true)
+ * @return true on success, false on invalid arguments, error, or interrupt
+ */
+bool rt_camera_ray(rt_raster dsm,
+		   int32_t dsm_band,
+		   const rt_camera_pose *cam,
+		   double u,
+		   double v,
+		   uint32_t width,
+		   uint32_t height,
+		   bool *hit_out,
+		   double *x_out,
+		   double *y_out,
+		   double *z_out);
+
+/**
+ * Solve camera resection (exterior orientation and optionally focal length and
+ * radial distortion k1) from >= 4 matching 2D image / 3D world GCPs using
+ * damped Levenberg-Marquardt with analytic Jacobians.
+ *
+ * @param gcps : array of GCP correspondences
+ * @param ngcps : number of GCPs (>= 4)
+ * @param width : image width in pixels (> 0)
+ * @param height : image height in pixels (> 0)
+ * @param has_initial_pos : true if initial->cam_{x,y,z} are supplied
+ * @param has_initial_yaw : true if initial->yaw_deg is supplied
+ * @param has_initial_pitch : true if initial->pitch_deg is supplied
+ * @param has_initial_focal : true if initial->focal_px is supplied
+ * @param solve_focal : true to refine focal_px
+ * @param solve_distortion : true to refine k1
+ * @param initial : initial values (roll_deg and k1 are always read)
+ * @param pose_out : solved camera pose, intrinsics, and reprojection RMS (px)
+ * @return true on success, false on invalid/degenerate inputs, failure, or interrupt
+ */
+bool rt_solve_camera(const rt_camera_gcp *gcps,
+		     size_t ngcps,
+		     uint32_t width,
+		     uint32_t height,
+		     bool has_initial_pos,
+		     bool has_initial_yaw,
+		     bool has_initial_pitch,
+		     bool has_initial_focal,
+		     bool solve_focal,
+		     bool solve_distortion,
+		     const rt_camera_pose *initial,
+		     rt_camera_pose *pose_out);
 
 #if POSTGIS_GEOS_VERSION >= 31400
 /**

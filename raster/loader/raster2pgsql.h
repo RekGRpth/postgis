@@ -41,10 +41,12 @@
 
 #include "librtcore.h"
 #include "gdalwarper.h"
+#include "rtloader_hdr.h"
 
 #include "../../postgis_config.h"
 #include "../raster_config.h"
 #include "../../loader/loader_actions.h"
+#include "rtloader_jpeg_pocs.h"
 
 static inline int
 csequal(const char *a, const char *b)
@@ -95,6 +97,11 @@ typedef struct raster_loader_config {
 	int32_t file_id_start;
 	char *file_column_name;
 
+	/* optional raster GDAL metadata column name */
+	char *metadata_column_name;
+	bool no_metadata;
+	bool fast;
+
 	/* overview factor */
 	uint32_t overview_count;
 	int *overview;
@@ -119,6 +126,14 @@ typedef struct raster_loader_config {
 
 	/* output pixel type */
 	rt_pixtype pixtype;
+
+	/* Ultra HDR / ISO 21496-1 / Apple HDR gain-map decoding mode */
+	rt_hdr_mode hdr_mode;
+	int hdr_auto;
+	int hdr_explicit;
+	int hdr_disabled;
+	int hdr_dequantize;
+	int hdr_p3_convert;
 
 	/* tile size */
 	int tile_size[2];
@@ -168,6 +183,19 @@ typedef struct raster_loader_config {
 	/** max tiles per copy */
 	uint32_t max_tiles_per_copy;
 
+	/* video, Motion Photo, and Live Photo import */
+	int motion_frames;
+	int motion_frame_limit;
+	int standalone_frame_limit;
+	int frames_set;
+	int motion_limit_set;
+	double video_fps;
+
+	/* JPEG DCT-POCS decoding */
+	rt_jpeg_pocs_mode jpeg_pocs;
+	int jpeg_pocs_explicit;
+	int jpeg_pocs_disabled;
+
 } RTLOADERCFG;
 
 typedef struct rasterinfo_t {
@@ -176,6 +204,9 @@ typedef struct rasterinfo_t {
 
 	/* srs of raster */
 	char *srs;
+
+	/* GDAL metadata JSON escaped for the selected COPY or INSERT format */
+	char *metadata;
 
 	/* width, height */
 	uint32_t dim[2];
